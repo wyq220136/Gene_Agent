@@ -133,12 +133,25 @@ def test_observed_door_targets_use_zero_angle_geometry_once(tmp_path):
         result = build_observed_door_skill_targets(shadow, skill_id=skill_id)
         old = [phase for phase in viewer.phases if phase.skill_id == skill_id]
         from dataclasses import replace
-        # 真机新增990端点余量；还原宽度后核对原阶段/位姿指纹。
+        actual_phases = result["phases"]
+        if skill_id == "handle_pull":
+            # 真机只在松爪后拆分撤离；反算原抬升目标，再保留完整共享几何指纹。
+            assert len(actual_phases) == len(old) + 1
+            release, outward, up = actual_phases[-3:]
+            offset = outward.tcp_pose_world[:3, 3] - release.tcp_pose_world[:3, 3]
+            assert np.isclose(np.linalg.norm(offset[:2]), .05)
+            assert np.isclose(offset[2], 0.)
+            np.testing.assert_allclose(outward.tcp_pose_world[:3, :3], release.tcp_pose_world[:3, :3])
+            original_retreat = up.tcp_pose_world.copy()
+            original_retreat[:3, 3] -= offset
+            actual_phases = (*actual_phases[:-2], replace(up,
+                phase_id=old[-1].phase_id, name=old[-1].name, tcp_pose_world=original_retreat))
+        # 真机990端点余量；还原宽度后核对原阶段/位姿指纹。
         geometry = tuple(replace(actual, gripper_width_m=expected.gripper_width_m)
-                         for actual, expected in strict_zip(result["phases"], old))
+                         for actual, expected in strict_zip(actual_phases, old))
         assert _signature(geometry) == EXPECTED[skill_id]
-        assert len(result["phases"]) == len(old)
-        for actual, expected in strict_zip(result["phases"], old):
+        assert len(actual_phases) == len(old)
+        for actual, expected in strict_zip(actual_phases, old):
             np.testing.assert_allclose(actual.tcp_pose_world,
                                        expected.tcp_pose_world, atol=1e-9)
         assert result["observed_door_angle_rad"] == np.deg2rad(start_deg)

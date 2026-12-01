@@ -803,3 +803,13 @@ data/task_1/realworld/door_strategy.json 与 operation_strategy.json；
 本轮日志改动重新启动主流程即生效，无需为日志单独重做标定；旧运行可只读解析已有字段，不能补造未采集的视频或测量。肩腕伸展界通过只是必要条件；失败候选无碰撞也不能推出目标可行。诊断不输出未经校准的置信度百分比。
 
 相机图片与 Viser 截图均可作为可视化日志：`visual_index.jsonl` 索引同帧真实 RGB-D（主流程打印 RGB/depth 路径）；Viser 中“保存当前 Viser 视图截图”调用浏览器实际渲染，保存 PNG、相机位姿、视图/帧号及来源 JSON。主流程命令带 `--capture-output <run>/diagnosis/viser_captures`；手工启动未指定目录时放 `runs/tmp/realworld_visuals`。截图来源标记 `viser_reconstruction`，不能冒充真实相机或连续执行录像。视频抽帧应保留原视频路径、时间/帧号及 actual/planned 来源。
+
+### 松爪后先水平退离门板
+
+真机 `handle_pull/07_release` 后，`08_retreat` 保持松手姿态先水平向门外侧退 5 cm，
+再由 `09_retract_up` 执行原来的抬升/撤离增量。方向参考 AffordToolAct 的
+`make_clearance_intermediate_pose`，优先使用 pregrasp 相对松手位置的水平向量；
+不是沿近乎竖直的 TCP 局部 -Z 增大距离。该真机适配不更改共享仿真 Knowledge。
+撤离沿用把手阶段原有的接触策略，之后 `push_open/00_pre_contact` 保持正常门碰撞检查；
+不增加阶段内的物体重感知或新的退出条件。沿用原运行命令，重启进程后生效。
+此为源代码与几何修复，实际门是否脱离及完整任务仍需真机验证。
