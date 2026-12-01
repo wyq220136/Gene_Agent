@@ -7,6 +7,22 @@ from dataclasses import dataclass
 import numpy as np
 
 
+DEFAULT_LINEAR_PATH_LIMITS = {
+    "lateral_m": .005, "backward_step_m": .001,
+    "cumulative_backward_m": .002, "overshoot_m": .002,
+}
+
+
+def resolve_linear_path_limits(value="default"):
+    """默认保留原复核；None关闭路径形状复核，单项None不限制该指标。"""
+    if value == "default":
+        return DEFAULT_LINEAR_PATH_LIMITS.copy()
+    if value is None:
+        return None
+    return {key: None if value[key] is None else float(value[key])
+            for key in DEFAULT_LINEAR_PATH_LIMITS}
+
+
 @dataclass(frozen=True)
 class LinearPathMetrics:
     path_length_m: float
@@ -22,13 +38,13 @@ class LinearPathMetrics:
         # 旧 path_length_m 实为起终点直距；保留其值，另明确记录实际路程。
         return {**vars(self), "direct_distance_m": self.path_length_m}
 
-    def satisfies(self, *, lateral_m: float, backward_step_m: float,
-                  cumulative_backward_m: float, overshoot_m: float,
+    def satisfies(self, *, lateral_m: float | None, backward_step_m: float | None,
+                  cumulative_backward_m: float | None, overshoot_m: float | None,
                   endpoint_m: float) -> bool:
-        return (self.max_lateral_deviation_m <= lateral_m
-                and self.max_backward_step_m <= backward_step_m
-                and self.cumulative_backward_motion_m <= cumulative_backward_m
-                and self.max_overshoot_m <= overshoot_m
+        return ((lateral_m is None or self.max_lateral_deviation_m <= lateral_m)
+                and (backward_step_m is None or self.max_backward_step_m <= backward_step_m)
+                and (cumulative_backward_m is None or self.cumulative_backward_motion_m <= cumulative_backward_m)
+                and (overshoot_m is None or self.max_overshoot_m <= overshoot_m)
                 and self.start_error_m <= endpoint_m
                 and self.goal_error_m <= endpoint_m)
 

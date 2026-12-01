@@ -15,7 +15,7 @@ from typing import Sequence
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from ..path_metrics import measure_linear_tcp_path, measure_pivot_tcp_path
+from ..path_metrics import measure_linear_tcp_path, measure_pivot_tcp_path, resolve_linear_path_limits
 from ..configuration import CollisionMode, resolve_collision_mode, collision_mode_metadata
 from .approximate import ApproximateIKBudget, plan_with_approximate_ik
 from .config_io import load_robot_yaml
@@ -502,6 +502,7 @@ class SynchronousPlanner:
                  planner_mode: PlannerMode | str = PlannerMode.CUDA_GRAPH_BENCHMARK,
                  random_seed: int = 123,
                  optimizer_collision_activation_distance: float = .01,
+                 linear_path_limits: dict | None | str = "default",
                  collision_mode: CollisionMode | str | None = None,
                  robot_protection_scene: dict | None = None,
                  diagnostic_output_dir: str | Path | None = None):
@@ -509,6 +510,7 @@ class SynchronousPlanner:
                 or optimizer_collision_activation_distance < 0):
             raise ValueError('优化器软避障距离必须是非负有限米数')
         self.optimizer_collision_activation_distance = float(optimizer_collision_activation_distance)
+        self.linear_path_limits = resolve_linear_path_limits(linear_path_limits)
         self.collision_mode = resolve_collision_mode(collision_mode)
         if self.collision_mode is CollisionMode.ROBOT_ONLY:
             scene_model = copy.deepcopy(robot_protection_scene or {})
@@ -1876,12 +1878,15 @@ class SynchronousPlanner:
                             tcp_points, start_tcp_world[:3, 3], np.asarray(target)[:3, 3])
                         result["linear_path_metrics"] = metrics.to_dict()
                         result["linear_path_metrics"]["goal_orientation_error_rad"] = final_orientation_error
-                        # 平移阶段逐段检查偏离、后退和越界；终点也必须接近目标。
-                        if (not metrics.satisfies(
-                            lateral_m=.005, backward_step_m=.001,
-                            cumulative_backward_m=.002, overshoot_m=.002,
-                            endpoint_m=.005,
-                        ) or final_orientation_error > .05):
+                        # 路径形状复核按阶段启用；无论是否启用，终点位置/姿态要求保留。
+                        limits = self.linear_path_limits
+                        effective = limits or {key: None for key in (
+                            "lateral_m", "backward_step_m", "cumulative_backward_m", "overshoot_m")}
+                        result["linear_path_validation_enabled"] = limits is not None
+                        result["linear_path_limits"] = {**effective,
+                            "endpoint_m": .005, "goal_orientation_rad": .05}
+                        if (not metrics.satisfies(**effective, endpoint_m=.005)
+                                or final_orientation_error > .05):
                             result.update(
                                 success=False, status="linear_path_rejected",
                                 message="TCP轨迹未通过直线度/单向性/端点复核",

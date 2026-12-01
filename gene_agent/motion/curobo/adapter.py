@@ -180,12 +180,12 @@ class CuroboPlannerAdapter:
                 metrics[key] = raw[key]
         if raw.get("linear_path_metrics") is not None:
             metrics["linear_path_metrics"] = raw["linear_path_metrics"]
-            metrics["linear_path_limits"] = {
+            metrics["linear_path_limits"] = raw.get("linear_path_limits", {
                 "lateral_m": .005, "backward_step_m": .001,
                 "cumulative_backward_m": .002, "overshoot_m": .002,
-                "endpoint_m": .005,
-                "goal_orientation_rad": .05,
-            }
+                "endpoint_m": .005, "goal_orientation_rad": .05,
+            })
+            metrics["linear_path_validation_enabled"] = raw.get("linear_path_validation_enabled", True)
         if request.collision_policy.policy_id == "finger_object_contact":
             metrics["effective_collision_policy"] = "strict_conservative"
             metrics["collision_policy_note"] = (

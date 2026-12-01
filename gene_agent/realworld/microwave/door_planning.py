@@ -47,6 +47,16 @@ _DEFAULT_CONFIG = _ROOT / "data/task_1/realworld/door_strategy.json"
 _SKILLS = frozenset({"handle_pull", "push_open", "push_close"})
 
 
+def _linear_path_limits_for_phase(phase):
+    """对齐AffordToolAct _execute_push_plan/_move_stage_three_linear实际启用范围。"""
+    if (phase.skill_id in {"push_open", "push_close"}
+            and (phase.name in {"contact", "retreat"}
+                 or phase.name.startswith(("push_", "retract_")))):
+        return {"lateral_m": .01, "backward_step_m": None,
+                "cumulative_backward_m": None, "overshoot_m": .01}
+    return None
+
+
 def _microwave_anchor(collision_scene: dict) -> dict:
     """固定门 Skill 目标所依赖的微波炉刚体 pose 与资产版本。"""
     snapshot = collision_scene["snapshot"]
@@ -347,6 +357,7 @@ def plan_observed_door_stage(
     context = prepare_plan_only_context(
         stage_scene, group=base["active_group"], planner_pool=planner_pool,
         scene_revision=scene_revision, seed=seed, planner_mode=mode,
+        linear_path_limits=_linear_path_limits_for_phase(phase),
     )
     planner = context["planner"].planner
     start = context["start"]
@@ -369,7 +380,8 @@ def plan_observed_door_stage(
             source_frame_number=collision_scene.get('provenance',{}).get('source_frame_number'),
             door_state_rad=collision_scene.get('provenance',{}).get('door_angle_rad'),
             target_door_angle_rad=phase.door_angle_rad, approximate_budget=budget_data,
-            local_rotation_search=local_search)
+            local_rotation_search=local_search,
+            linear_path_limits=_linear_path_limits_for_phase(phase))
         planning_context['resolved_config'] = targets.get('resolved_config')
         planning_context['knowledge_tuning'] = targets.get('knowledge_tuning')
         (output/'planning_context.json').write_text(json.dumps(planning_context,ensure_ascii=False,indent=2,default=_json_value)+'\n',encoding='utf-8')

@@ -12,7 +12,7 @@ import numpy as np
 from .core import SynchronousPlanner, load_realman_motion_config
 from .session import CuroboPlannerPool
 from ..model import JointTrajectory, PlannerMode
-from ..path_metrics import measure_linear_tcp_path
+from ..path_metrics import measure_linear_tcp_path, resolve_linear_path_limits, DEFAULT_LINEAR_PATH_LIMITS
 from .approximate import ApproximateIKBudget, _pose_error, plan_with_approximate_ik
 from .scene import (
     export_collision_scene, export_self_collision_only_snapshot,
@@ -172,10 +172,11 @@ class CuroboRuntimeBridge:
                 np.asarray(target, dtype=float)[:3, 3],
             )
             checks["linear_path_metrics"] = metrics.to_dict()
-            success = bool(success and metrics.satisfies(
-                lateral_m=.005, backward_step_m=.001,
-                cumulative_backward_m=.002, overshoot_m=.002, endpoint_m=.005,
-            ))
+            limits = resolve_linear_path_limits(getattr(planner, "linear_path_limits", "default"))
+            effective = limits or {key: None for key in DEFAULT_LINEAR_PATH_LIMITS}
+            checks["linear_path_validation_enabled"] = limits is not None
+            checks["linear_path_limits"] = {**effective, "endpoint_m": .005}
+            success = bool(success and metrics.satisfies(**effective, endpoint_m=.005))
         return {
             "success": success,
             "status": "success" if success else "preferred_trajectory_rejected",

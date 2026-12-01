@@ -233,6 +233,7 @@ def plan_observed_bowl_grasp_stages(
         selected = plan_bowl_grasp_stages(
             case, settings, seed=seed, enforce_table_angle=False,
             proposals=ordered_proposals,
+            linear_path_limits=None,
         )
     except Exception as error:
         evidence["failure"] = {"type": type(error).__name__, "message": str(error)}

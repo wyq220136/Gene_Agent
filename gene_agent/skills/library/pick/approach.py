@@ -10,7 +10,7 @@ from gene_agent.motion.model import (
     CollisionPolicy, JointState, JointTrajectory, MotionFailure, MotionFailureKind,
     MotionOperation, MotionResult, PivotLimits, PoseTarget,
 )
-from gene_agent.motion.path_metrics import measure_linear_tcp_path
+from gene_agent.motion.path_metrics import measure_linear_tcp_path, resolve_linear_path_limits, DEFAULT_LINEAR_PATH_LIMITS
 
 
 def plan_aligned_approach(strict_planner, contact_planner, request, strict_scene):
@@ -113,22 +113,22 @@ def plan_aligned_approach(strict_planner, contact_planner, request, strict_scene
     rotation_error = float(Rotation.from_matrix(
         request.target.matrix[:3, :3].T @ poses[-1, :3, :3]
     ).magnitude())
+    backend = getattr(contact_planner, "planner", contact_planner)
+    limits = resolve_linear_path_limits(getattr(backend, "linear_path_limits", "default"))
+    effective = limits or {key: None for key in DEFAULT_LINEAR_PATH_LIMITS}
     checks = {
         "composition": details["composition"],
         "junction_max_joint_error_rad": junction_error,
         "linear_path_metrics": {**metrics.to_dict(),
                                 "goal_orientation_error_rad": rotation_error},
-        "linear_path_limits": {"lateral_m": .005, "backward_step_m": .001,
-                               "cumulative_backward_m": .002, "overshoot_m": .002,
-                               "endpoint_m": .005, "rotation_rad": .05},
+        "linear_path_validation_enabled": limits is not None,
+        "linear_path_limits": {**effective, "endpoint_m": .005, "rotation_rad": .05},
         "segment_scene_sha256": [
             row["request"]["scene"]["snapshot_sha256"]
             for row in details["segments"]
         ],
     }
-    if (not metrics.satisfies(lateral_m=.005, backward_step_m=.001,
-                              cumulative_backward_m=.002, overshoot_m=.002,
-                              endpoint_m=.005)
+    if (not metrics.satisfies(**effective, endpoint_m=.005)
             or rotation_error > .05):
         return failure("完整接近轨迹未通过原直线、单向性或终点合同", metrics=checks)
     trajectory = JointTrajectory(

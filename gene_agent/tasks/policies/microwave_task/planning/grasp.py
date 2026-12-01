@@ -432,6 +432,7 @@ def plan_bowl_grasp_stages(
     case: PickBowlCase, profile, *, seed: int = 123,
     enforce_table_angle: bool = True,
     proposals: Sequence[GraspProposal] | None = None,
+    linear_path_limits: dict | None | str = "default",
 ) -> BowlGraspStageSelection:
     """从当前 GT、实际开口快照按旧候选顺序筛 grasp 和 pregrasp。
 
@@ -472,6 +473,7 @@ def plan_bowl_grasp_stages(
         settings = load_realman_motion_config(
             "right", robot, gripper_snapshot=stage_snapshot.get("gripper_snapshot"),
         )
+        settings["linear_path_limits"] = linear_path_limits
         planner = create_planner(
             _baseline_factory=SynchronousPlanner,
             **settings, **planner_scene_options(stage_snapshot),
@@ -512,6 +514,7 @@ def plan_bowl_grasp_stages(
             base_position_world=base_position,
             attachment_profile=attachment_profile, pool=lift_pool, seed=seed,
             output=case.output_dir / "predicted_lift" / f"{check_index:03d}_{proposal.candidate_id}",
+            linear_path_limits=linear_path_limits,
         )
 
     from gene_agent.skills.library.pick.pregrasp_search import PregraspRequestCache

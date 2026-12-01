@@ -188,6 +188,9 @@ class ReusablePlanner(SynchronousPlanner):
 
     def activate(self, s):
         validate_settings(s)
+        from ..path_metrics import resolve_linear_path_limits
+        # 纯CPU后验规则逐句柄完整替换，不改变CUDA Graph缓冲区，也不跨阶段遗留。
+        self.linear_path_limits = resolve_linear_path_limits(s.get("linear_path_limits", "default"))
         started = time.perf_counter()
         pointers = self.buffers()
         if identity(s) != self.fixed_identity:

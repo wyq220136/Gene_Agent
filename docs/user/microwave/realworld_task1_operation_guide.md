@@ -803,3 +803,12 @@ data/task_1/realworld/door_strategy.json 与 operation_strategy.json；
 本轮日志改动重新启动主流程即生效，无需为日志单独重做标定；旧运行可只读解析已有字段，不能补造未采集的视频或测量。肩腕伸展界通过只是必要条件；失败候选无碰撞也不能推出目标可行。诊断不输出未经校准的置信度百分比。
 
 相机图片与 Viser 截图均可作为可视化日志：`visual_index.jsonl` 索引同帧真实 RGB-D（主流程打印 RGB/depth 路径）；Viser 中“保存当前 Viser 视图截图”调用浏览器实际渲染，保存 PNG、相机位姿、视图/帧号及来源 JSON。主流程命令带 `--capture-output <run>/diagnosis/viser_captures`；手工启动未指定目录时放 `runs/tmp/realworld_visuals`。截图来源标记 `viser_reconstruction`，不能冒充真实相机或连续执行录像。视频抽帧应保留原视频路径、时间/帧号及 actual/planned 来源。
+
+
+### 真机路径形状复核的启用范围
+
+按 AffordToolAct 的实际调用对齐：普通真机直线段（抓碗、拉把手、松爪后退离/上抬、放入取出、旋钮及默认 TCP 过渡等）不启用横向偏离、反向步长、累计回退及越界的硬路径形状拒绝。路径指标仍记录，终点位置/姿态、IK、碰撞和执行检查保留。
+
+仅推门流程的 contact、push_*、retreat/retract_* 显式启用路径形状复核：横向偏离 1 cm、越界 1 cm；按 AffordToolAct 不检查单步和累计反向移动。pre_contact 普通接近不启用。
+
+日志中 linear_path_validation_enabled 与 linear_path_limits 记录本阶段实际设置，未启用的形状门限为 null；不再统一写成5mm。仿真默认策略保持原样。

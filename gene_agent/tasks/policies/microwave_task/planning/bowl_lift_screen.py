@@ -15,7 +15,8 @@ from .bowl_lift import make_bowl_lift_candidates
 
 
 def screen_bowl_lift(case, proposal, approach_result, *, fk, distance_m,
-                     base_position_world, attachment_profile, pool, seed, output):
+                     base_position_world, attachment_profile, pool, seed, output,
+                     linear_path_limits: dict | None | str = "default"):
     """用预测 approach 终点检查下一阶段合同，不声明物理夹持成功。"""
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
@@ -45,6 +46,7 @@ def screen_bowl_lift(case, proposal, approach_result, *, fk, distance_m,
     settings = load_realman_motion_config(
         "right", robot, gripper_snapshot=snapshot["gripper_snapshot"],
     )
+    settings["linear_path_limits"] = linear_path_limits
     world_link = tcp @ np.linalg.inv(np.asarray(settings["link_from_tcp"]))
     link_world = np.linalg.inv(world_link)
     centers_link = (link_world[:3, :3] @ centers.T).T + link_world[:3, 3]

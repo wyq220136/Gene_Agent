@@ -153,6 +153,26 @@ def test_gpu_realworld_policy_reaches_ik_and_trajectory_on_supported_curobo(tmp_
         planner.close()
 
 
+def test_gpu_reuse_switches_linear_path_policy_without_cross_stage_leak(tmp_path):
+    torch=pytest.importorskip('torch');pytest.importorskip('curobo')
+    if not torch.cuda.is_available():pytest.skip('需要CUDA规划器复用检查')
+    from gene_agent.motion.curobo import create_planner,optimization_scope
+    from gene_agent.motion.path_metrics import resolve_linear_path_limits
+    settings,q=_settings(tmp_path)
+    options={'scene_model':{'cuboid':{}},'scene_scope':'linear policy control',
+             'mounting_contact_policy':{'scene_collision_ignore_links':['base_link','link_1']}}
+    push={'lateral_m':.01,'backward_step_m':None,'cumulative_backward_m':None,'overshoot_m':.01}
+    with optimization_scope('single_reuse'):
+        off=create_planner(**settings,**options,linear_path_limits=None)
+        on=create_planner(**settings,**options,linear_path_limits=push)
+        default=create_planner(**settings,**options)
+        for planner,expected in [(off,None),(on,push),(off,None),
+                                 (default,resolve_linear_path_limits()),(on,push),(off,None)]:
+            assert np.isfinite(planner.fk(planner.joint_names,q)).all()
+            assert planner.linear_path_limits==expected
+        assert off._start_configuration_check(q)['valid']
+
+
 def test_gpu_reuse_keeps_exact_geometry_and_buffers_across_attachment_and_world_updates(tmp_path):
     torch = pytest.importorskip('torch')
     pytest.importorskip('curobo')

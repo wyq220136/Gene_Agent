@@ -19,6 +19,7 @@ def prepare_plan_only_context(
     attachment_spheres_tool: Sequence[Sequence[float]] | None = None,
     path_orientation_constraint: dict | None = None,
     optimizer_collision_activation_distance: float | None = None,
+    linear_path_limits: dict | None = None,
 ) -> dict:
     """复用当前 cuRobo 配置与 pool，返回 Skill 所需的 planner/起点/场景。
 
@@ -63,6 +64,9 @@ def prepare_plan_only_context(
     settings = load_realman_motion_config(
         group, robot, gripper_snapshot=gripper,
     )
+    # AffordToolAct真机普通直线段不启用路径形状硬复核；需要时由具体阶段显式传入。
+    # 配置进入pool身份；不会把真机关闭策略复用到仿真默认或其他启用阶段。
+    settings["linear_path_limits"] = None if linear_path_limits is None else dict(linear_path_limits)
     collision_mode = resolve_collision_mode(snapshot.get("collision_mode"))
     if attachment_spheres_tool is not None and collision_mode is CollisionMode.FULL:
         spheres = np.asarray(attachment_spheres_tool, dtype=float)
