@@ -11,7 +11,7 @@ from gene_agent.skills.runtime.planning import SkillStage
 from gene_agent.skills.library.door.sequence import DoorPhase
 from gene_agent.realworld.microwave import door
 from gene_agent.realworld.microwave.door_clearance import (
-    opened_door_geometry, outward_retreat_pose, door_wrap_poses)
+    opened_door_geometry, outward_retreat_pose, outward_retreat_candidates, door_wrap_poses)
 
 
 def _door_records():
@@ -26,8 +26,13 @@ def _door_records():
     return records
 
 
-@pytest.mark.parametrize('mode,success',[(None,True),('development',True),(None,False)])
-def test_handoff_uses_real_motion_types_and_runtime_signature(tmp_path,monkeypatch,mode,success):
+@pytest.mark.parametrize('mode,success_at,failure_kind,execution_success',[
+    (None,0,'goal_ik_no_solution',True),('development',0,'goal_ik_no_solution',True),
+    (None,None,'start_collision',True),(None,1,'goal_ik_no_solution',True),
+    (None,2,'goal_ik_no_solution',True),(None,None,'goal_ik_no_solution',True),
+    (None,1,'goal_ik_no_solution',False)])
+def test_handoff_uses_real_motion_types_and_runtime_signature(
+        tmp_path,monkeypatch,mode,success_at,failure_kind,execution_success):
     import gene_agent.realworld.planning as planning
     import gene_agent.tasks.policies.microwave_task.planning.door_scene as scenes
     tcp=np.eye(4);tcp[:3,:3]=np.diag([1.,-1.,-1.]);tcp[:3,3]=[.25,.3,.18]
@@ -55,25 +60,29 @@ def test_handoff_uses_real_motion_types_and_runtime_signature(tmp_path,monkeypat
         assert request.planner_mode is resolved and request.seed==123
         target=request.target.matrix
         assert target[2,3]==tcp[2,3]
-        assert np.isclose(np.linalg.norm(target[:2,3]-tcp[:2,3]),.05)
-        np.testing.assert_allclose(target[:2,3]-tcp[:2,3],[0.,-.05])
+        normal,tangent=((.05,0.),(.03,0.),(.03,.03),(.02,.03),(.02,0.))[len(received)]
+        np.testing.assert_allclose(target[:2,3]-tcp[:2,3],[tangent,-normal])
         np.testing.assert_array_equal(target[:3,:3],tcp[:3,:3])
+        assert request.start is start and request.approximate_ik_budget is None
+        success=len(received)==success_at
         received.append(request);events.append('plan')
         return MotionResult(request.request_id,request.operation,success,'curobo',resolved,.1,
             goal_state=start if success else None,
             trajectory=JointTrajectory(start.joint_names,(0.,1.),(start.positions_rad,start.positions_rad)) if success else None,
-            failure=None if success else MotionFailure(MotionFailureKind.START_COLLISION,'blocked'))
+            failure=None if success else MotionFailure(MotionFailureKind(failure_kind),'blocked'))
     def context(actual,*,group,planner_pool,seed,planner_mode):
         assert group=='right' and planner_mode is resolved
         assert actual['snapshot']['snapshot_sha256']==ref.snapshot_sha256
+        events.append('context')
         return {'start':start,'scene':ref,'planner':SimpleNamespace(plan=plan)}
     class Runtime:
         def run_motion_stage(self,stage:SkillStage,*,execute=False):
             assert isinstance(stage,SkillStage) and isinstance(stage.result,MotionResult)
-            assert stage.request is received[0] and stage.result.request_id==stage.request.request_id
+            assert stage.request is received[-1] and stage.result.request_id==stage.request.request_id
             assert execute is True and stage.status=='planned'
             events.append('execute')
-            return {'success':True,'status':'executed'}
+            return {'success':execution_success,'status':'executed' if execution_success else 'failed',
+                    **({} if execution_success else {'failure':{'code':'execution_failed'}})}
     def runtime(snapshot):
         assert snapshot=='handoff'
         return Runtime()
@@ -82,8 +91,13 @@ def test_handoff_uses_real_motion_types_and_runtime_signature(tmp_path,monkeypat
     result=door._run_pre_lift_retreat(scene=scene,handle_result={'stages':[
         {'phase_id':'handle_pull/01_pregrasp','plan':{'requested_tcp_pose_world':reference.tolist()}}]},
         make_runtime=runtime,planner_pool=object(),output_dir=tmp_path,seed=123,planner_mode=mode)
+    expected_count=success_at+1 if success_at is not None else (1 if failure_kind=='start_collision' else 5)
+    success=success_at is not None and execution_success
     assert result['success'] is success
-    assert events==(['export','plan','execute'] if success else ['export','plan'])
+    assert events==['export','context']+['plan']*expected_count+(['execute'] if success_at is not None else [])
+    assert len(result['candidate_attempts'])==expected_count
+    assert len({request.request_id for request in received})==expected_count
+    assert result['selected_candidate_index']==success_at
     assert json.loads((tmp_path/'transition_result.json').read_text())['success'] is success
     assert scene==before
 
@@ -101,6 +115,14 @@ def test_retreat_and_wrap_follow_current_door_not_world_or_pregrasp(angle):
     tcp = np.eye(4); tcp[:3,3] = [.4,.29,.2]; tcp = transform @ tcp
     inner = np.eye(4); inner[:3,3] = [.38,.35,.21]; inner = transform @ inner
     outward, geometry = outward_retreat_pose(scene,tcp)
+    candidates,_=outward_retreat_candidates(scene,tcp)
+    assert len({tuple(row['target'].ravel()) for row in candidates})==5
+    for row in candidates:
+        step=row['target'][:2,3]-tcp[:2,3]
+        assert np.dot(step,geometry['outward_xy']) >= .02-1e-12
+        assert np.dot(step,geometry['toward_free_edge_xy']) >= -1e-12
+        assert row['target'][2,3]==tcp[2,3]
+        np.testing.assert_array_equal(row['target'][:3,:3],tcp[:3,:3])
     n, tangent = geometry['outward_xy'], geometry['toward_free_edge_xy']
     assert np.dot(outward[:2,3]-tcp[:2,3],n) == pytest.approx(.05)
     assert np.dot(n,np.asarray(records[1]['T_world_geom'])[:2,3]-geometry['center_xy']) < 0.

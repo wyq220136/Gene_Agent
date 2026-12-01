@@ -46,6 +46,19 @@ def outward_retreat_pose(scene: dict, tcp: np.ndarray) -> tuple[np.ndarray, dict
     return target, geometry
 
 
+def outward_retreat_candidates(scene: dict, tcp: np.ndarray) -> tuple[tuple[dict, ...], dict]:
+    """同一起点的有限撤离目标；始终外退，斜退只朝自由边，不改变高度/姿态。"""
+    geometry = opened_door_geometry(scene)
+    candidates = []
+    for normal_m, tangent_m in ((.05, 0.), (.03, 0.), (.03, .03), (.02, .03), (.02, 0.)):
+        target = np.asarray(tcp, dtype=float).copy()
+        target[:2, 3] += (normal_m * geometry["outward_xy"]
+                          + tangent_m * geometry["toward_free_edge_xy"])
+        candidates.append({"target": target, "outward_m": normal_m,
+                           "toward_free_edge_m": tangent_m})
+    return tuple(candidates), geometry
+
+
 def door_wrap_poses(scene: dict, tcp: np.ndarray, inner_target: np.ndarray,
                     *, edge_clearance_m: float = .08) -> tuple[tuple[np.ndarray, ...], dict]:
     """先到自由边外侧，再在自由边之外跨到内侧；保持当前高度与姿态。"""

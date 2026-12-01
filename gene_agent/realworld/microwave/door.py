@@ -407,23 +407,25 @@ def run_observed_door_skill(
 
 def _run_pre_lift_retreat(*, scene, handle_result, make_runtime,
                                 planner_pool, output_dir, seed, planner_mode):
-    """松爪后先沿当前门板外法向退5cm，禁止朝旧预抓取点推门。"""
+    """松爪后筛选可达的外退目标，首个规划成功即执行；不朝旧预抓取点推门。"""
     from gene_agent.realworld.scene import observed_tcp_pose
-    from .door_clearance import outward_retreat_pose, geometry_record
+    from .door_clearance import outward_retreat_candidates, geometry_record
 
-    target, geometry = outward_retreat_pose(scene, observed_tcp_pose(scene))
+    candidates, geometry = outward_retreat_candidates(scene, observed_tcp_pose(scene))
     last_plan = next((row["plan"] for row in reversed(handle_result.get("stages", ()))
                       if row.get("plan")), {})
     return _run_clearance_motion(
-        scene=scene, target=target, phase_id="handle_pull/08_retreat_outward",
+        scene=scene, target=candidates[0]["target"], phase_id="handle_pull/08_retreat_outward",
         contact_policy="door_contact", make_runtime=make_runtime,
         planner_pool=planner_pool, output_dir=output_dir, seed=seed,
         planner_mode=planner_mode or last_plan.get("planner_mode"),
-        details={"source": "post_release_before_lift", "door_geometry": geometry_record(geometry)})
+        details={"source": "post_release_before_lift", "door_geometry": geometry_record(geometry)},
+        target_candidates=candidates)
 
 
 def _run_clearance_motion(*, scene, target, phase_id, contact_policy, make_runtime,
-                          planner_pool, output_dir, seed, planner_mode, details):
+                          planner_pool, output_dir, seed, planner_mode, details,
+                          target_candidates=None):
     """使用原真机运动合同执行换位段；碰撞和执行检查保持原样。"""
     from gene_agent.motion.model import CollisionPolicy, MotionOperation, MotionRequest, PoseTarget
     from gene_agent.realworld.planning import prepare_plan_only_context
@@ -441,11 +443,33 @@ def _run_clearance_motion(*, scene, target, phase_id, contact_policy, make_runti
     mode = PlannerMode(planner_mode or PlannerMode.CUDA_GRAPH_BENCHMARK)
     context = prepare_plan_only_context(stage_scene, group=group, planner_pool=planner_pool,
                                         seed=seed, planner_mode=mode)
-    request = MotionRequest(f"{phase_id}:{stage_scene['snapshot']['snapshot_sha256'][:12]}",
-        MotionOperation.LINEAR_TCP, group, context["start"],
-        PoseTarget("world_tcp", target), context["scene"], CollisionPolicy(),
-        seed=seed, planner_mode=mode)
-    planned = context["planner"].plan(request)
+    candidates = target_candidates or ({"target": target},)
+    attempts = []; seen = set()
+    for candidate in candidates:
+        matrix = np.asarray(candidate["target"], dtype=float)
+        key = tuple(matrix.ravel())
+        if key in seen:
+            continue
+        seen.add(key)
+        suffix = f":candidate_{len(attempts):02d}" if target_candidates is not None else ""
+        request = MotionRequest(f"{phase_id}:{stage_scene['snapshot']['snapshot_sha256'][:12]}{suffix}",
+            MotionOperation.LINEAR_TCP, group, context["start"],
+            PoseTarget("world_tcp", matrix), context["scene"], CollisionPolicy(),
+            seed=seed, planner_mode=mode)
+        planned = context["planner"].plan(request)
+        attempts.append({"request_id": request.request_id, "target_tcp_world": matrix.tolist(),
+            **{key: value for key, value in candidate.items() if key != "target"},
+            "planning_success": bool(planned.success),
+            "failure_kind": None if planned.failure is None else planned.failure.kind.value,
+            "failure_summary": None if planned.failure is None else planned.failure.summary})
+        # 起点失败与目标无关；执行一旦开始也不会换目标再试。
+        if (planned.success or (planned.failure is not None and
+                planned.failure.kind.value == "start_collision") or
+                not planned.metrics.get("start_state_check", {}).get("valid", True)):
+            break
+    if target_candidates is not None:
+        details = {**details, "candidate_index": len(attempts) - 1,
+                   "selected_retreat": attempts[-1] if planned.success else None}
     stage = SkillStage(phase_id, "planned" if planned.success else "failed",
                        request.target, request, planned, details)
     execution = (make_runtime(stage_scene["snapshot"]["snapshot_sha256"]).run_motion_stage(
@@ -453,6 +477,9 @@ def _run_clearance_motion(*, scene, target, phase_id, contact_policy, make_runti
     report = {"phase_id": phase_id, "success": bool(execution.get("success")),
               "status": execution.get("status", "failed"), "plan": stage.to_dict(),
               "execution": execution}
+    if target_candidates is not None:
+        report.update(candidate_attempts=attempts,
+                      selected_candidate_index=len(attempts)-1 if planned.success else None)
     (output / "transition_result.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return report
