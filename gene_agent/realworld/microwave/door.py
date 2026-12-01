@@ -418,11 +418,11 @@ def run_observed_door_skill(
 
 def _run_pre_lift_retreat(*, scene, handle_result, make_runtime,
                                 planner_pool, output_dir, seed, planner_mode):
-    """松爪后筛选可达的外退目标，首个规划成功即执行；不朝旧预抓取点推门。"""
+    """松爪后朝机器人基座水平后撤，首个规划成功即执行。"""
     from gene_agent.realworld.scene import observed_tcp_pose
-    from .door_clearance import outward_retreat_candidates, geometry_record
+    from .door_clearance import base_retreat_candidates, geometry_record
 
-    candidates, geometry = outward_retreat_candidates(scene, observed_tcp_pose(scene))
+    candidates, geometry = base_retreat_candidates(scene, observed_tcp_pose(scene))
     last_plan = next((row["plan"] for row in reversed(handle_result.get("stages", ()))
                       if row.get("plan")), {})
     return _run_clearance_motion(
@@ -430,7 +430,7 @@ def _run_pre_lift_retreat(*, scene, handle_result, make_runtime,
         contact_policy="door_contact", make_runtime=make_runtime,
         planner_pool=planner_pool, output_dir=output_dir, seed=seed,
         planner_mode=planner_mode or last_plan.get("planner_mode"),
-        details={"source": "post_release_before_lift", "door_geometry": geometry_record(geometry)},
+        details={"source": "post_release_before_lift", "retreat_geometry": geometry_record(geometry)},
         target_candidates=candidates)
 
 

@@ -11,7 +11,12 @@ from gene_agent.skills.runtime.planning import SkillStage
 from gene_agent.skills.library.door.sequence import DoorPhase
 from gene_agent.realworld.microwave import door
 from gene_agent.realworld.microwave.door_clearance import (
-    opened_door_geometry, outward_retreat_pose, outward_retreat_candidates, door_wrap_poses)
+    opened_door_geometry, base_retreat_pose, base_retreat_candidates, door_wrap_poses)
+
+
+def _base_pose():
+    pose=np.eye(4);pose[:3,3]=[.65,.55,.4]
+    return pose
 
 
 def _door_records():
@@ -37,7 +42,8 @@ def test_handoff_uses_real_motion_types_and_runtime_signature(
     import gene_agent.tasks.policies.microwave_task.planning.door_scene as scenes
     tcp=np.eye(4);tcp[:3,:3]=np.diag([1.,-1.,-1.]);tcp[:3,3]=[.25,.3,.18]
     reference=tcp.copy();reference[:3,3]=[.4,.2,.19]
-    scene={'snapshot':{'active_group':'right','snapshot_sha256':'source','records':_door_records()},
+    scene={'snapshot':{'active_group':'right','snapshot_sha256':'source','records':_door_records(),
+                       'base_from_world':np.linalg.inv(_base_pose()).tolist()},
            'provenance':{'tcp_poses_world':{'right':tcp.tolist()},
                          'gripper_widths_m':{'right':.0792},'door_angle_rad':.5}}
     before=deepcopy(scene)
@@ -60,8 +66,9 @@ def test_handoff_uses_real_motion_types_and_runtime_signature(
         assert request.planner_mode is resolved and request.seed==123
         target=request.target.matrix
         assert target[2,3]==tcp[2,3]
-        normal,tangent=((.05,0.),(.03,0.),(.03,.03),(.02,.03),(.02,0.))[len(received)]
-        np.testing.assert_allclose(target[:2,3]-tcp[:2,3],[tangent,-normal])
+        distance=(.05,.03,.02)[len(received)]
+        direction=_base_pose()[:2,3]-tcp[:2,3];direction/=np.linalg.norm(direction)
+        np.testing.assert_allclose(target[:2,3]-tcp[:2,3],distance*direction)
         np.testing.assert_array_equal(target[:3,:3],tcp[:3,:3])
         assert request.start is start and request.approximate_ik_budget is None
         success=len(received)==success_at
@@ -91,7 +98,7 @@ def test_handoff_uses_real_motion_types_and_runtime_signature(
     result=door._run_pre_lift_retreat(scene=scene,handle_result={'stages':[
         {'phase_id':'handle_pull/01_pregrasp','plan':{'requested_tcp_pose_world':reference.tolist()}}]},
         make_runtime=runtime,planner_pool=object(),output_dir=tmp_path,seed=123,planner_mode=mode)
-    expected_count=success_at+1 if success_at is not None else (1 if failure_kind=='start_collision' else 5)
+    expected_count=success_at+1 if success_at is not None else (1 if failure_kind=='start_collision' else 3)
     success=success_at is not None and execution_success
     assert result['success'] is success
     assert events==['export','context']+['plan']*expected_count+(['execute'] if success_at is not None else [])
@@ -103,28 +110,35 @@ def test_handoff_uses_real_motion_types_and_runtime_signature(
 
 
 @pytest.mark.parametrize('angle',[0., .5, -1.2, np.pi])
-def test_retreat_and_wrap_follow_current_door_not_world_or_pregrasp(angle):
+def test_retreat_follows_base_and_wrap_follows_door_under_world_transform(angle):
     records = _door_records()
     c, s = np.cos(angle), np.sin(angle)
     transform = np.eye(4); transform[:2,:2] = [[c,-s],[s,c]]
     transform[:3,3] = [.3,-.2,.1]
     for row in records:
         row['T_world_geom'] = (transform @ row['T_world_geom']).tolist()
-    scene = {'snapshot':{'records':records}}
+    scene = {'snapshot':{'records':records,
+                         'base_from_world':np.linalg.inv(transform@_base_pose()).tolist()}}
     before = deepcopy(scene)
     tcp = np.eye(4); tcp[:3,3] = [.4,.29,.2]; tcp = transform @ tcp
     inner = np.eye(4); inner[:3,3] = [.38,.35,.21]; inner = transform @ inner
-    outward, geometry = outward_retreat_pose(scene,tcp)
-    candidates,_=outward_retreat_candidates(scene,tcp)
-    assert len({tuple(row['target'].ravel()) for row in candidates})==5
+    outward, retreat_geometry = base_retreat_pose(scene,tcp)
+    candidates,_=base_retreat_candidates(scene,tcp)
+    assert len({tuple(row['target'].ravel()) for row in candidates})==3
+    base_xy=(transform@_base_pose())[:2,3]
+    direction=base_xy-tcp[:2,3];direction/=np.linalg.norm(direction)
+    np.testing.assert_allclose(retreat_geometry['toward_base_xy'],direction)
     for row in candidates:
         step=row['target'][:2,3]-tcp[:2,3]
-        assert np.dot(step,geometry['outward_xy']) >= .02-1e-12
-        assert np.dot(step,geometry['toward_free_edge_xy']) >= -1e-12
+        np.testing.assert_allclose(step,row['toward_base_m']*direction)
+        assert np.linalg.norm(row['target'][:2,3]-base_xy)<np.linalg.norm(tcp[:2,3]-base_xy)
         assert row['target'][2,3]==tcp[2,3]
         np.testing.assert_array_equal(row['target'][:3,:3],tcp[:3,:3])
+    # 后撤不读取门几何；门的朝向不会改变朝基座的方向。
+    without_door={'snapshot':{'base_from_world':scene['snapshot']['base_from_world']}}
+    np.testing.assert_array_equal(base_retreat_pose(without_door,tcp)[0],outward)
+    geometry=opened_door_geometry(scene)
     n, tangent = geometry['outward_xy'], geometry['toward_free_edge_xy']
-    assert np.dot(outward[:2,3]-tcp[:2,3],n) == pytest.approx(.05)
     assert np.dot(n,np.asarray(records[1]['T_world_geom'])[:2,3]-geometry['center_xy']) < 0.
     waypoints, _ = door_wrap_poses(scene,outward,inner)
     outer, inside = waypoints

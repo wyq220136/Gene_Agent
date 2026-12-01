@@ -39,23 +39,29 @@ def opened_door_geometry(scene: dict) -> dict:
             "free_edge_xy": center + edge_offset, "toward_free_edge_xy": tangent}
 
 
-def outward_retreat_pose(scene: dict, tcp: np.ndarray) -> tuple[np.ndarray, dict]:
-    geometry = opened_door_geometry(scene)
+def base_retreat_pose(scene: dict, tcp: np.ndarray) -> tuple[np.ndarray, dict]:
+    """沿夹爪指向活动臂基座的水平向量后撤，不使用门板法向。"""
+    base_world = np.linalg.inv(np.asarray(scene["snapshot"]["base_from_world"], dtype=float))
+    base_xy = base_world[:2, 3]
+    direction = base_xy - np.asarray(tcp, dtype=float)[:2, 3]
+    length = float(np.linalg.norm(direction))
+    if length <= 1e-8:
+        raise ValueError("夹爪与基座的水平位置重合，无法定义朝基座的后撤方向")
+    direction /= length
+    geometry = {"base_xy": base_xy.copy(), "toward_base_xy": direction}
     target = np.asarray(tcp, dtype=float).copy()
-    target[:2, 3] += .05 * geometry["outward_xy"]
+    target[:2, 3] += .05 * direction
     return target, geometry
 
 
-def outward_retreat_candidates(scene: dict, tcp: np.ndarray) -> tuple[tuple[dict, ...], dict]:
-    """同一起点的有限撤离目标；始终外退，斜退只朝自由边，不改变高度/姿态。"""
-    geometry = opened_door_geometry(scene)
+def base_retreat_candidates(scene: dict, tcp: np.ndarray) -> tuple[tuple[dict, ...], dict]:
+    """只调整朝基座的后撤距离，不再混入门板法向或自由边分量。"""
+    _, geometry = base_retreat_pose(scene, tcp)
     candidates = []
-    for normal_m, tangent_m in ((.05, 0.), (.03, 0.), (.03, .03), (.02, .03), (.02, 0.)):
+    for distance_m in (.05, .03, .02):
         target = np.asarray(tcp, dtype=float).copy()
-        target[:2, 3] += (normal_m * geometry["outward_xy"]
-                          + tangent_m * geometry["toward_free_edge_xy"])
-        candidates.append({"target": target, "outward_m": normal_m,
-                           "toward_free_edge_m": tangent_m})
+        target[:2, 3] += distance_m * geometry["toward_base_xy"]
+        candidates.append({"target": target, "toward_base_m": distance_m})
     return tuple(candidates), geometry
 
 
