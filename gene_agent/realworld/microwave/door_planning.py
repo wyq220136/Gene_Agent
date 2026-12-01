@@ -351,9 +351,14 @@ def plan_observed_door_stage(
     planner = context["planner"].planner
     start = context["start"]
     names, q = start.joint_names, start.positions_rad
-    budget_data = approximate_ik_budget_for(config, phase)
+    if phase.phase_id in targets.get("fixed_orientation_phase_ids", ()):
+        # 已经退离门后只做定姿态上抬；不再用局部旋转候选扫向门板。
+        budget_data = None
+        local_search = None
+    else:
+        budget_data = approximate_ik_budget_for(config, phase)
+        local_search = local_rotation_search_for(config, phase)
     budget = ApproximateIKBudget(**budget_data) if budget_data is not None else None
-    local_search = local_rotation_search_for(config, phase)
     from gene_agent.feedback.realworld_progress import emit, emit_lazy
     context_error = None
     try:

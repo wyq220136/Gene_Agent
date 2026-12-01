@@ -264,3 +264,64 @@ def test_closed_contact_rebuilds_remaining_targets_from_new_cabinet_anchor(tmp_p
     assert report["success"], report.get("first_failure")
     assert builds == ["initial", "after-gripper"]
     assert report["stages"][0]["contact_reanchor"]["translation_sdk_m"] == [.02,0.,0.]
+
+
+@pytest.mark.parametrize('outward_success',[True,False])
+def test_release_retracts_before_lift_and_lift_uses_retracted_sdk_pose(tmp_path,monkeypatch,outward_success):
+    from dataclasses import replace
+    events=[];hooks=[]
+    release_pose=np.eye(4);release_pose[:3,:3]=np.diag([1.,-1.,-1.]);release_pose[:3,3]=[.25,.30,.16]
+    old_lift=release_pose.copy();old_lift[:3,3]=[.249,.3003,.175]
+    release=DoorPhase('handle_pull/07_release','handle_pull','release',release_pose,.5,.08,'gripper','avoid_door')
+    retreat=replace(release,phase_id='handle_pull/08_retreat',name='retreat',tcp_pose_world=old_lift,
+                    motion_kind='linear_tcp',contact_policy='handle_contact')
+    targets=_targets();targets.update(phases=(release,retreat),collision_snapshot_sha256='s10')
+    out_pose=release_pose.copy();out_pose[:2,3]=[.30,.27]
+    up_pose=out_pose.copy();up_pose[2,3]+=.015
+    def scene(frame,q,pose):
+        value=_scene('initial',q=q,width=.08,door=.5)
+        value['snapshot']['snapshot_sha256']=f's{frame}'
+        value['provenance'].update(collision_snapshot_sha256=f's{frame}',
+            source_frame_number=frame,source_timestamp_ms=float(frame),
+            tcp_poses_world={'right':pose.tolist()})
+        return value
+    observations=[scene(10,(0.,0.),release_pose),scene(11,(0.,0.),release_pose)]
+    if outward_success:observations.extend([scene(12,(.1,.2),out_pose),scene(13,(.2,.3),up_pose)])
+    def observe():return observations.pop(0)
+    observe.after_door_phase=lambda phase:hooks.append(phase.name)
+    monkeypatch.setattr(door_skill,'build_observed_door_skill_targets',lambda *a,**k:targets)
+    def outward(**kwargs):
+        assert events==['release']
+        assert kwargs['scene']['provenance']['source_frame_number']==11
+        events.append('outward')
+        return {'success':outward_success,'phase_id':'handle_pull/08_retreat_outward',
+                'plan':{'result':{'failure':{'kind':'constraint_violation','summary':'not linear'}}}}
+    monkeypatch.setattr(door_skill,'_run_pre_lift_retreat',outward)
+    def plan(actual,current,**kwargs):
+        assert events==['release','outward']
+        assert actual['provenance']['source_frame_number']==12
+        selected=next(p for p in current['phases'] if p.phase_id==kwargs['phase_id'])
+        np.testing.assert_allclose(selected.tcp_pose_world,up_pose)
+        assert current['fixed_orientation_phase_ids']==('handle_pull/08_retreat',)
+        events.append('plan_lift')
+        return {'success':True,'stage_collision_snapshot_sha256':'up','skill_stage_ref':'up'}
+    monkeypatch.setattr(door_skill,'plan_observed_door_stage',plan)
+    monkeypatch.setattr(door_skill,'load_planned_door_skill_stage',lambda _:SimpleNamespace(name='lift'))
+    class Runtime:
+        def run_gripper_stage(self,*a,**k):
+            events.append('release')
+            return {'source_format':'realworld_gripper_stage','status':'executed','success':True,
+                    'measured_end_width_m':.08}
+        def run_motion_stage(self,*a,**k):
+            events.append('lift')
+            return {'source_format':'realworld_motion_stage','status':'executed','success':True,
+                    'measured_end':{'joint_names':['joint_1','joint_2'],'positions_rad':[.2,.3]}}
+    report=door_skill.run_observed_door_skill(**_options(tmp_path,observe,lambda _:Runtime(),execute=True))
+    assert report['success'] is outward_success,report.get('first_failure')
+    assert events==(['release','outward','plan_lift','lift'] if outward_success else ['release','outward'])
+    assert hooks==(['release','retreat'] if outward_success else ['release'])
+    assert not observations
+    if not outward_success:
+        assert report['first_failure']['code']=='constraint_violation'
+        assert report['first_failure']['message']=='not linear'
+    np.testing.assert_array_equal(retreat.tcp_pose_world,old_lift)

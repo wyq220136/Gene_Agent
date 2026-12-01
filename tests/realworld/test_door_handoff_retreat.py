@@ -1,4 +1,4 @@
-"""仅验证拉门和推门之间退让的类型合同、调用顺序及观测次数。"""
+"""仅验证松爪后、上抬前退让的类型合同，禁止阶段结束后重复后退。"""
 from copy import deepcopy
 from types import SimpleNamespace
 import json
@@ -64,7 +64,7 @@ def test_handoff_uses_real_motion_types_and_runtime_signature(tmp_path,monkeypat
         return Runtime()
     monkeypatch.setattr(scenes,'export_observed_door_stage_scene',export)
     monkeypatch.setattr(planning,'prepare_plan_only_context',context)
-    result=door._run_handle_to_push_retreat(scene=scene,handle_result={'stages':[
+    result=door._run_pre_lift_retreat(scene=scene,handle_result={'stages':[
         {'phase_id':'handle_pull/01_pregrasp','plan':{'requested_tcp_pose_world':reference.tolist()}}]},
         make_runtime=runtime,planner_pool=object(),output_dir=tmp_path,seed=123,planner_mode=mode)
     assert result['success'] is success
@@ -73,33 +73,25 @@ def test_handoff_uses_real_motion_types_and_runtime_signature(tmp_path,monkeypat
     assert scene==before
 
 
-@pytest.mark.parametrize('retreat_success',[True,False])
-def test_retreat_is_only_between_completed_handle_and_push_without_capture(tmp_path,monkeypatch,retreat_success):
+def test_finished_subtask_does_not_repeat_retreat(tmp_path,monkeypatch):
     events=[];observations=[]
     def observe():
         value={'frame':len(observations)};observations.append(value);return value
     observe.after_door_phase=lambda phase:events.append(phase)
     def skill(**kwargs):
-        name=kwargs['skill_id'];kwargs['observe_collision_scene']()
-        events.append(name+'_complete')
+        kwargs['observe_collision_scene']()
+        events.append(kwargs['skill_id']+'_complete')
         return {'success':True,'status':'executed','postcondition':{
             'status':'pass','source':'observed_door_angle'}}
-    def retreat(**kwargs):
-        assert kwargs['scene'] is observations[-1]
-        assert len(observations)==1
-        assert events==['handle_pull_complete']
-        events.append('retreat')
-        return {'phase_id':'handle_to_push/retreat','success':retreat_success,'status':'executed' if retreat_success else 'failed'}
     monkeypatch.setattr(door,'run_observed_door_skill',skill)
-    monkeypatch.setattr(door,'_run_handle_to_push_retreat',retreat)
+    monkeypatch.setattr(door,'_run_pre_lift_retreat',lambda **_:pytest.fail('post-skill duplicate retreat'))
     result=door.run_observed_door_subtask(part='open',observe_collision_scene=observe,
         make_runtime=lambda _:None,planner_pool=object(),output_dir=tmp_path,config_path='unused',
         execute=True,max_microwave_translation_m=.005,max_microwave_rotation_rad=.1,
         max_start_error_rad=.02,max_gripper_width_error_m=.005,max_door_angle_error_rad=.05)
-    assert result['success'] is retreat_success
-    assert events==(['handle_pull_complete','retreat','post_contact','push_open_complete']
-                    if retreat_success else ['handle_pull_complete','retreat'])
-    assert len(observations)==(2 if retreat_success else 1)
+    assert result['success']
+    assert events==['handle_pull_complete','post_contact','push_open_complete']
+    assert len(observations)==2
 
 
 @pytest.mark.parametrize('part,execute',[('close',True),('open',False)])
@@ -109,7 +101,7 @@ def test_other_paths_keep_original_observer_and_never_retreat(tmp_path,monkeypat
         assert kwargs['observe_collision_scene'] is observe
         return {'success':False,'status':'validated_prefix','first_failure':{'code':'not_executed'}}
     monkeypatch.setattr(door,'run_observed_door_skill',skill)
-    monkeypatch.setattr(door,'_run_handle_to_push_retreat',lambda **_:pytest.fail('unexpected retreat'))
+    monkeypatch.setattr(door,'_run_pre_lift_retreat',lambda **_:pytest.fail('unexpected retreat'))
     door.run_observed_door_subtask(part=part,observe_collision_scene=observe,
         make_runtime=lambda _:None,planner_pool=object(),output_dir=tmp_path,config_path='unused',
         execute=execute,max_microwave_translation_m=.005,max_microwave_rotation_rad=.1,

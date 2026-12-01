@@ -15,8 +15,6 @@ def _options(tmp_path, part, observe):
 
 
 def test_open_subtask_reobserves_after_handle_before_push(tmp_path, monkeypatch):
-    monkeypatch.setattr(door_task, "_run_handle_to_push_retreat",
-                        lambda **kwargs: {"success": True, "status": "executed"})
     angles = iter((0., .43))
     received = []
 

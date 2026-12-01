@@ -6,6 +6,7 @@ import json
 import math
 import traceback
 from pathlib import Path
+from dataclasses import replace
 from typing import Callable
 
 import numpy as np
@@ -136,6 +137,32 @@ def run_observed_door_skill(
                      for p in targets['phases']]))
         for index in range(len(targets["phases"])):
             phase = targets["phases"][index]
+            if execute and skill_id == "handle_pull" and phase.name == "retreat":
+                # 先离门再上抬；不把这段放到原retreat执行结束之后。
+                outward = _run_pre_lift_retreat(
+                    scene=scene, handle_result=report, make_runtime=make_runtime,
+                    planner_pool=planner_pool, output_dir=destination / "pre_lift_retreat",
+                    seed=seed, planner_mode=planner_mode)
+                report["pre_lift_retreat"] = outward
+                if not outward["success"]:
+                    failure = outward.get("execution", {}).get("failure") or {}
+                    planned_failure = (outward.get("plan", {}).get("result") or {}).get("failure") or {}
+                    report.update(status="failed", first_failure={
+                        "phase_id": outward["phase_id"],
+                        "code": failure.get("code") or planned_failure.get("kind") or "retreat_failed",
+                        "message": failure.get("message") or planned_failure.get("summary") or "松爪后水平退让未完成",
+                    })
+                    return save()
+                # 不触发新的视觉关键帧；只取得退让后原有SDK/FK更新。
+                scene = observe_collision_scene()
+                from gene_agent.realworld.scene import observed_tcp_pose
+                lifted = observed_tcp_pose(scene).copy()
+                release = next(item for item in targets["phases"] if item.name == "release")
+                lifted[2, 3] += float(phase.tcp_pose_world[2, 3] - release.tcp_pose_world[2, 3])
+                phase = replace(phase, tcp_pose_world=lifted)
+                phases = list(targets["phases"]); phases[index] = phase
+                targets = {**targets, "phases": tuple(phases),
+                           "fixed_orientation_phase_ids": (phase.phase_id,)}
             row = {"phase_id": phase.phase_id, "motion_kind": phase.motion_kind,
                    "status": "started", "scene_snapshot_sha256":
                    scene["snapshot"]["snapshot_sha256"]}
@@ -359,9 +386,9 @@ def run_observed_door_skill(
         return save()
 
 
-def _run_handle_to_push_retreat(*, scene, handle_result, make_runtime,
+def _run_pre_lift_retreat(*, scene, handle_result, make_runtime,
                                 planner_pool, output_dir, seed, planner_mode):
-    """仅处理已完成拉门到即将推门的交接：保持当前姿态水平外退5cm。"""
+    """仅在松爪后、原retreat上抬前保持当前姿态水平外退5cm。"""
     from gene_agent.motion.model import CollisionPolicy, MotionOperation, MotionRequest, PoseTarget
     from gene_agent.realworld.planning import prepare_plan_only_context
     from gene_agent.realworld.scene import observed_tcp_pose
@@ -380,7 +407,7 @@ def _run_handle_to_push_retreat(*, scene, handle_result, make_runtime,
         direction = np.array([1., 0.])
         length = 1.
     target[:2, 3] += .05 * direction / length
-    phase_id = "handle_to_push/retreat"
+    phase_id = "handle_pull/08_retreat_outward"
     group = scene["snapshot"]["active_group"]
     phase = DoorPhase(phase_id, "push_open", "retreat", target,
         float(scene["provenance"]["door_angle_rad"]),
@@ -399,7 +426,7 @@ def _run_handle_to_push_retreat(*, scene, handle_result, make_runtime,
         seed=seed, planner_mode=mode)
     planned = context["planner"].plan(request)
     stage = SkillStage(phase_id, "planned" if planned.success else "failed",
-                       request.target, request, planned, {"source": "handle_to_push_transition"})
+                       request.target, request, planned, {"source": "post_release_before_lift"})
     execution = (make_runtime(stage_scene["snapshot"]["snapshot_sha256"]).run_motion_stage(
         stage, execute=True) if planned.success else {})
     report = {"phase_id": phase_id, "success": bool(execution.get("success")),
@@ -449,22 +476,10 @@ def run_observed_door_subtask(
         )
         return result
 
-    # 保存单Skill最后一次既有观测，不额外取帧或重感知。
-    last_scene = None
-    def observe_for_skill():
-        nonlocal last_scene
-        last_scene = observe_collision_scene()
-        return last_scene
-    from .operation_perception import forward_observation_hooks
-    skill_observer = observe_collision_scene
-    if part == "open" and execute:
-        forward_observation_hooks(observe_collision_scene, observe_for_skill)
-        skill_observer = observe_for_skill
-
     for skill_id in skill_order:
         skill = run_observed_door_skill(
             skill_id=skill_id,
-            observe_collision_scene=skill_observer,
+            observe_collision_scene=observe_collision_scene,
             make_runtime=make_runtime,
             planner_pool=planner_pool,
             output_dir=output / skill_id,
@@ -500,18 +515,6 @@ def run_observed_door_subtask(
             })
             return save()
         if execute and skill_id == "handle_pull":
-            # 第一阶段已经执行并通过原后置判据；这里只加两Skill之间的一次退让。
-            transition = _run_handle_to_push_retreat(
-                scene=last_scene, handle_result=skill, make_runtime=make_runtime,
-                planner_pool=planner_pool, output_dir=output / "handle_to_push_retreat",
-                seed=seed, planner_mode=planner_mode)
-            result["handle_to_push_retreat"] = transition
-            if not transition["success"]:
-                result.update(status="failed", first_failure={
-                    "phase_id": transition["phase_id"], "code": "handoff_retreat_failed",
-                    "message": "拉门到推门之间的退让规划或执行未完成",
-                })
-                return save()
             from .operation_perception import after_door_observation_phase
             after_door_observation_phase(observe_collision_scene, "post_contact")
     result.update(success=True, status="executed")
