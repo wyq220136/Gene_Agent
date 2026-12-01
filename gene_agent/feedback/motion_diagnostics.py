@@ -74,6 +74,11 @@ class MotionFailureSummary:
     best_position_error_m: float | None = None
     best_rotation_error_rad: float | None = None
     pose_error_source: str | None = None
+    selected_seed_index: int | None = None
+    position_tolerance_m: float | None = None
+    rotation_tolerance_rad: float | None = None
+    minimum_position_error_m: float | None = None
+    translation_delta_world_m: tuple[float, ...] | None = None
     scene_collision: bool | None = None
     self_collision: bool | None = None
     joint_limit_violation: bool | None = None
@@ -182,6 +187,15 @@ def summarize_motion_failure(
     world_disabled_failed = None
     if probe.get("world_collision_disabled_for_probe"):
         world_disabled_failed = not bool(probe.get("relaxed_ik_success"))
+    if collision_evidence_source is None:
+        collision_evidence_source = collision.get("checked_configuration") or detail.get("evidence_source")
+    unknowns, actions = [], []
+    if category in {"goal_ik_no_solution", "ik_pose_not_converged", "ik_constraint_rejected"}:
+        if not probe:
+            unknowns.append("未记录去除场景碰撞的对照；失败候选的碰撞结果不等于目标的碰撞结论。")
+        if not result.get("target_kinematics"):
+            unknowns.append("未记录目标伸展边界、Jacobian或候选关节余量。")
+        actions.append("核对目标与实际TCP、门轴和抓握关系；结合伸展界及冻结请求复算区分目标问题与搜索问题。")
 
     if reason_code == "goal_self_collision":
         kind = "goal_self_collision"
@@ -276,6 +290,13 @@ def summarize_motion_failure(
         best_rotation_error_rad=(None if selected.get("rotation_error_rad") is None
                                  else float(selected["rotation_error_rad"])),
         pose_error_source=selected.get("pose_error_source"),
+        selected_seed_index=ik.get("selected_seed_index"),
+        position_tolerance_m=ik.get("position_tolerance_m"),
+        rotation_tolerance_rad=ik.get("rotation_tolerance_rad"),
+        minimum_position_error_m=min((float(s["position_error_m"]) for s in ik.get("seeds", ())
+                                     if s.get("position_error_m") is not None), default=None),
+        translation_delta_world_m=(None if selected.get('translation_delta_world_m') is None else
+                                   tuple(float(v) for v in selected['translation_delta_world_m'])),
         scene_collision=scene_collision,
         self_collision=self_collision,
         joint_limit_violation=joint_limit,
@@ -283,6 +304,7 @@ def summarize_motion_failure(
         collision_evidence_source=collision_evidence_source,
         colliding_obstacles=obstacles,
         collision_groups=groups,
+        unknowns=tuple(unknowns), next_actions=tuple(actions),
     )
 
 

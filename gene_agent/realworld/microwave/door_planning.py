@@ -205,6 +205,8 @@ def build_observed_door_skill_targets(
         "config_path": str(config_source),
         "config_sha256": hashlib.sha256(config_bytes).hexdigest(),
         "target_anchor": _microwave_anchor(collision_scene),
+        "resolved_config": config,
+        "knowledge_tuning": tuning.get(skill_id, {}),
     }
 
 
@@ -352,6 +354,27 @@ def plan_observed_door_stage(
     budget_data = approximate_ik_budget_for(config, phase)
     budget = ApproximateIKBudget(**budget_data) if budget_data is not None else None
     local_search = local_rotation_search_for(config, phase)
+    planning_context = dict(phase_id=phase.phase_id, requested_tcp_pose_world=phase.tcp_pose_world.tolist(),
+        joint_names=list(names), start_joint_positions_rad=list(q), seed=seed, planner_mode=mode.value,
+        config_path=str(config_path), config_sha256=targets['config_sha256'],
+        snapshot_sha256=stage_scene['snapshot']['snapshot_sha256'],
+        source_frame_number=collision_scene.get('provenance',{}).get('source_frame_number'),
+        door_state_rad=collision_scene.get('provenance',{}).get('door_angle_rad'),
+        target_door_angle_rad=phase.door_angle_rad, approximate_budget=budget_data,
+        local_rotation_search=local_search)
+    planning_context['resolved_config'] = targets.get('resolved_config')
+    planning_context['knowledge_tuning'] = targets.get('knowledge_tuning')
+    from gene_agent.feedback.realworld_progress import emit
+    context_error = None
+    try:
+        (output/'planning_context.json').write_text(json.dumps(planning_context,ensure_ascii=False,indent=2,default=_json_value)+'\n',encoding='utf-8')
+    except (OSError, ValueError, TypeError) as error:
+        context_error = f'{type(error).__name__}: {error}'
+        emit('diagnostic_error', phase=phase.phase_id, error=context_error)
+    emit('planning_start', phase=phase.phase_id, operation=phase.motion_kind,
+         target_tcp_pose_world=phase.tcp_pose_world.tolist(), start_joint_positions_rad=list(q),
+         snapshot=stage_scene['snapshot']['snapshot_sha256'], planner_mode=mode.value,
+         cache_hit=context['planner_cache_hit'], approximate_budget=budget_data)
     solve_started = time.perf_counter()
     if local_search:
         raw = plan_with_local_rotation_search(
@@ -446,6 +469,11 @@ def plan_observed_door_stage(
         "stage_collision_snapshot_sha256": stage_scene["snapshot"]["snapshot_sha256"],
         "stage_collision_snapshot_ref": str(output / "collision" / "collision_snapshot.json"),
         "planner_mode": mode.value,
+        "planning_context_ref": str(output/'planning_context.json'),
+        "planning_context_error": context_error,
+        "source_frame_number": collision_scene.get('provenance', {}).get('source_frame_number'),
+        "source_timestamp_ms": collision_scene.get('provenance', {}).get('source_timestamp_ms'),
+        "scene_ref": str(collision_scene.get('scene_xml_path', '')),
         "timing": {
             "collision_export_s": exported_s,
             "planner_setup_s": context["planner_setup_duration_s"],
@@ -456,6 +484,11 @@ def plan_observed_door_stage(
         },
     }
     if not success and failure_category != "invalid_trajectory":
+        try:
+            from .door_diagnostics import inspect_door_kinematics
+            raw['target_kinematics'] = inspect_door_kinematics(stage_scene, effective_target, raw)
+        except Exception as error:
+            raw['target_kinematics_error'] = f'{type(error).__name__}: {error}'
         result["failure_summary"] = summarize_motion_failure(
             raw, stage_scene["snapshot"],
         ).to_dict()
@@ -504,6 +537,9 @@ def plan_observed_door_stage(
         json.dumps(result, ensure_ascii=False, indent=2, default=_json_value) + "\n",
         encoding="utf-8",
     )
+    emit('planning_result', phase=phase.phase_id, success=success, status=result['status'],
+         elapsed_s=result['timing']['stage_wall_s'], result_ref=str(output/'result.json'),
+         failure_summary=result.get('failure_summary'), target_kinematics=raw.get('target_kinematics'))
     return result
 
 

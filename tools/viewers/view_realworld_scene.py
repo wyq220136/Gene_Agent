@@ -16,6 +16,7 @@ def main(argv=None):
     parser.add_argument("--no-pick-debug", action="store_true", help="旧版界面不加载抓碗候选/轨迹")
     parser.add_argument("--check-only", action="store_true", help="仅打印实际加载的快照和位姿，不启动服务")
     parser.add_argument("--follow", action="store_true", help="每两秒刷新运行中新增的已落盘观测")
+    parser.add_argument("--capture-output", help="Viser截图及来源索引目录；默认放runs/tmp，不覆盖原运行记录")
     parser.add_argument("--max-points", type=int, default=60000, help="每帧显示点数上限")
     parser.add_argument("--legacy-view", action="store_true", help="旧版抓碗候选/失败定位界面")
     args = parser.parse_args(argv)
@@ -41,7 +42,9 @@ def main(argv=None):
                 app = RealworldSceneApp(server, scene, model, data, rgbd, warning, debug)
             else:
                 from gene_agent.visualization.realworld_dashboard import RealworldDashboard
-                app = RealworldDashboard(server, scene, model, data, rgbd, warning, timeline, follow=args.follow)
+                app = RealworldDashboard(server, scene, model, data, rgbd, warning, timeline,
+                                         follow=args.follow, capture_output=args.capture_output)
+                print(f"[visual] Viser截图输出：{app.capture_output}；浏览器加载后使用保存截图按钮",flush=True)
             print(f"真机统一回放 Viser: http://{args.host}:{args.port}（只读，无机器人连接/重规划）", flush=True)
             while True:
                 time.sleep(.05)

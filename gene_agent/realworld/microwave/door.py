@@ -128,12 +128,23 @@ def run_observed_door_skill(
         targets = build_observed_door_skill_targets(
             scene, skill_id=skill_id, config_path=config_path,
         )
+        from gene_agent.feedback.realworld_progress import emit
+        emit('skill_targets', skill=skill_id, config_path=targets.get('config_path'),
+             config_sha256=targets.get('config_sha256'),
+             phases=[dict(phase_id=p.phase_id, tcp_pose_world=p.tcp_pose_world.tolist(),
+                          door_target_rad=p.door_angle_rad, operation=p.motion_kind)
+                     for p in targets['phases']])
         for index in range(len(targets["phases"])):
             phase = targets["phases"][index]
             row = {"phase_id": phase.phase_id, "motion_kind": phase.motion_kind,
                    "status": "started", "scene_snapshot_sha256":
                    scene["snapshot"]["snapshot_sha256"]}
             rows.append(row)
+            from gene_agent.feedback.realworld_progress import emit
+            emit('phase_start', phase=phase.phase_id, operation=phase.motion_kind,
+                 door_target_rad=phase.door_angle_rad,
+                 door_state_rad=scene['provenance'].get('door_angle_rad'),
+                 snapshot=scene['snapshot']['snapshot_sha256'])
             current_targets = rebase_observed_door_skill_targets(
                 targets, scene,
                 max_microwave_translation_m=max_microwave_translation_m,

@@ -1,0 +1,176 @@
+"""真机可读进度与失败证据索引；不连接设备、不重规划、不推测执行成功。"""
+from __future__ import annotations
+import json
+from pathlib import Path
+import time
+
+
+def emit(kind, **fields):
+    from gene_agent.motion.recording import current_motion_recording
+    recorder = current_motion_recording()
+    if recorder is not None and hasattr(recorder, 'progress'):
+        try:
+            recorder.progress(kind, **fields)
+        except Exception as error:
+            recorder.record_error('progress', error)
+
+
+def observation_fields(scene):
+    source = scene.get('provenance', {})
+    refresh = source.get('perception_refresh', {})
+    plane = refresh.get('door_plane') or {}
+    visual = dict(source='physical_camera_rgbd', status='same_frame_capture_unavailable')
+    try:
+        folder = Path(scene['scene_xml_path']).parents[2]/'capture'
+        camera = json.loads((folder/'camera.json').read_text(encoding='utf-8'))
+        if camera.get('frame_number') == source.get('source_frame_number') and (folder/'rgb.png').is_file() and (folder/'depth.png').is_file():
+            visual.update(status='available', rgb=str(folder/'rgb.png'), depth=str(folder/'depth.png'),
+                          camera=str(folder/'camera.json'), context=str(folder/'viewer_context.json'))
+    except (KeyError, IndexError, OSError, ValueError):
+        pass
+    return dict(frame=source.get('source_frame_number'), snapshot=scene.get('snapshot', {}).get('snapshot_sha256'),
+        operation=refresh.get('operation'), door_angle_rad=source.get('door_angle_rad'),
+        door_source=(source.get('angle_sources') or {}).get('door'),
+        refreshed=refresh.get('refreshed_object_ids', []), retained=refresh.get('retained_object_ids', []),
+        estimated=refresh.get('estimated_object_ids', []),
+        object_observations=refresh.get('object_observations', {}),
+        joint_positions_by_group_rad=source.get('joint_positions_by_group_rad'),
+        gripper_widths_m=source.get('gripper_widths_m'),
+        plane={k:plane.get(k) for k in ('applied','reason','yaw_correction_deg','inlier_fraction','rmse_m')},
+        frame_age_at_input_s=source.get('frame_age_at_input_s'), visual=visual)
+
+
+class TracedRuntime:
+    """仅包裹真实调用与返回值；失败和异常原样交回调用方。"""
+    def __init__(self, runtime):
+        object.__setattr__(self, 'runtime', runtime)
+
+    def __setattr__(self, name, value):
+        if name == 'runtime':
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self.runtime, name, value)
+
+    def __getattr__(self, name):
+        original = getattr(self.runtime, name)
+        if name not in {'run_motion_stage', 'run_gripper_stage', 'run_last_joint_stage'}:
+            return original
+        def call(stage, *args, **kwargs):
+            label = getattr(stage, 'name', stage)
+            started = time.monotonic()
+            emit('execution_start', phase=str(label), method=name,
+                 execute=kwargs.get('execute', False), target_width_m=kwargs.get('target_width_m'),
+                 command_mode=kwargs.get('command_mode'))
+            try:
+                result = original(stage, *args, **kwargs)
+            except Exception as error:
+                emit('execution_exception', phase=str(label), error=f'{type(error).__name__}: {error}')
+                raise
+            emit('execution_result', phase=str(label), status=result.get('status'), success=result.get('success'),
+                 elapsed_s=time.monotonic()-started, record=result)
+            return result
+        return call
+
+
+def stage_failure_evidence(root, report=None):
+    """从已保存 result/plan 定位首个失败，兼容日志来自不同机器的绝对路径。"""
+    root = Path(root)
+    report = report or {}
+    failure = report.get('first_failure') or report.get('failure') or {}
+    phase = failure.get('phase_id')
+    rows = []
+    for path in sorted(root.rglob('result.json')):
+        if 'initial_scene' in path.relative_to(root).parts:
+            continue
+        try:
+            result = json.loads(path.read_text(encoding='utf-8'))
+            if result.get('success') is not False or not result.get('phase_id'):
+                continue
+            if phase and result['phase_id'] != phase:
+                continue
+            raw_path = path.with_name('plan.json')
+            raw = json.loads(raw_path.read_text(encoding='utf-8')) if raw_path.is_file() else {}
+        except (OSError, ValueError, AttributeError):
+            continue
+        from gene_agent.feedback.motion_diagnostics import summarize_motion_failure
+        summary = summarize_motion_failure(raw).to_dict() if raw else result.get('failure_summary', {})
+        ik = raw.get('ik_diagnostic') or {}
+        provenance_path = path.with_name('observed_stage_provenance.json')
+        try:
+            provenance = json.loads(provenance_path.read_text(encoding='utf-8')) if provenance_path.is_file() else {}
+        except (OSError, ValueError):
+            provenance = {}
+        selected = next((s for s in ik.get('seeds', []) if s.get('index') == ik.get('selected_seed_index')), {})
+        missing = []
+        if not raw:
+            missing.append('缺少原始 plan.json')
+        if not raw.get('target_kinematics'):
+            missing.append('缺少目标伸展边界与起点/候选 Jacobian 诊断')
+        if not ik.get('world_obstruction_probe'):
+            missing.append('没有关闭场景碰撞的对照求解；失败候选无碰撞不证明目标可行')
+        if not list(root.rglob('*.mp4')):
+            missing.append('没有实际执行视频；RGB-D 离散帧不能证明连续接触保持')
+        rows.append(dict(phase_id=result['phase_id'], result_ref=str(path.relative_to(root)),
+            stage_snapshot_sha256=result.get('stage_collision_snapshot_sha256'),
+            plan_ref=str(raw_path.relative_to(root)) if raw else None,
+            execution_status='not_executed; planning rejected', summary=summary,
+            target_tcp_pose_world=result.get('effective_tcp_pose_world'),
+            start_joint_names=result.get('start_joint_names'), start_joint_positions_rad=result.get('start_joint_positions_rad'),
+            source_frame_number=result.get('source_frame_number', provenance.get('source_frame_number')),
+            selected_fk_tcp_pose_world=selected.get('fk_tcp_pose_world'),
+            selected_joint_positions_rad=selected.get('joint_positions_rad'),
+            target_kinematics=raw.get('target_kinematics'),
+            missing_evidence=missing, evidence_strength=(raw.get('failure_detail') or {}).get('evidence_strength', 'insufficient_evidence'),
+            root_cause_status='bounded_evidence; no calibrated probability estimate'))
+    return rows
+
+
+def executed_prefix(root):
+    rows = []
+    for path in sorted(Path(root).rglob('skill_result.json')):
+        if 'initial_scene' in path.relative_to(root).parts:
+            continue
+        try:
+            report = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        for stage in report.get('stages', []):
+            execution = stage.get('execution') or {}
+            rows.append(dict(phase_id=stage.get('phase_id') or stage.get('name'),
+                status=stage.get('status'), execution_status=execution.get('status', 'not_recorded'),
+                execution_success=execution.get('success'),
+                report_ref=str(path.relative_to(root))))
+    return rows
+
+
+def print_failure_evidence(evidence):
+    import math
+    summary = evidence.get('summary') or {}
+    print(f"[failure] phase={evidence['phase_id']} execution={evidence['execution_status']} evidence={evidence['evidence_strength']}", flush=True)
+    print(f"[failure] {summary.get('conclusion', '详细原因尚未记录')}", flush=True)
+    position = summary.get('best_position_error_m')
+    rotation = summary.get('best_rotation_error_rad')
+    tolerance = summary.get('position_tolerance_m')
+    print(f"[ik] selected_seed={summary.get('selected_seed_index')} success={summary.get('ik_success_count')}/{summary.get('ik_seed_count')} "
+          f"FK_position_mm={None if position is None else round(position*1000,3)} limit_mm={None if tolerance is None else tolerance*1000} "
+          f"FK_rotation_deg={None if rotation is None else round(math.degrees(rotation),3)} limit_rad={summary.get('rotation_tolerance_rad')}", flush=True)
+    print(f"[collision] scope={summary.get('collision_evidence_source')} scene={summary.get('scene_collision')} "
+          f"self={summary.get('self_collision')} joint_limit={summary.get('joint_limit_violation')}", flush=True)
+    minimum = summary.get('minimum_position_error_m')
+    delta = summary.get('translation_delta_world_m')
+    print(f"[ik] minimum_position_mm={None if minimum is None else round(minimum*1000,3)} "
+          f"selected_delta_xyz_mm={None if delta is None else [round(v*1000,3) for v in delta]}",flush=True)
+    reach = (evidence.get('target_kinematics') or {}).get('reach_envelope')
+    if reach:
+        print(f"[kinematics] shoulder_wrist_required_mm={reach['required_shoulder_wrist_m']*1000:.3f} "
+              f"max_mm={reach['max_shoulder_wrist_m']*1000:.3f} exact_excess_mm={reach['exact_target_excess_m']*1000:.3f} "
+              f"tolerance_margin_m={reach.get('tolerance_envelope_margin_m')}; 必要界通过不能证明可解", flush=True)
+    kinematics = evidence.get('target_kinematics') or {}
+    for label in ('start','selected_failed_candidate'):
+        state = kinematics.get(label)
+        if state:
+            print(f"[kinematics] configuration={label} Jacobian_condition_m_rad={state.get('jacobian_condition_number')} "
+                  f"joint_limit_margins_rad={state.get('joint_limit_margin_rad')}",flush=True)
+    for item in evidence.get('missing_evidence', []):
+        print('[unknown] '+item, flush=True)
+    print(f"[evidence] result={evidence['result_ref']} plan={evidence.get('plan_ref')}", flush=True)

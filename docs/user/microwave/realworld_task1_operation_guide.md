@@ -789,3 +789,17 @@ data/task_1/realworld/door_strategy.json 与 operation_strategy.json；
 代码级几何/mock检查不等于真机成功；最终需在右臂现场逐段验证。
 
 本次只更新真机调用链及必要共享接线，Gene_Agent_new 和本仓库仿真执行器不作修改。
+
+
+### 真机诊断输出与失败目标可视化
+
+主流程在场景冻结完成后输出可直接执行的 Viser 命令，带 `--follow --host 127.0.0.1 --port 8120`；启动查看器后才会提供服务，远程访问需要转发端口。第7视图显示同帧点云、请求目标、选中失败 IK 的 FK、误差线及起点/候选切换；失败候选明确标为未执行，缺帧时不换用其他帧。
+
+- `progress.log` / `progress.jsonl`：同源的精简终端进度和结构化事件，包含阶段/批次请求数量、观测来源及 snapshot、规划目标、执行与夹爪完成反馈。这不是所有第三方库 stdout 的完整副本。
+- `code_identity.json`：当前 Git commit、解释器和关键源码 SHA-256，便于区分另一台机器是否同步了修复。
+- 门阶段 `planning_context.json`：求解前记录请求目标、起点、帧号、门角、策略哈希、seed和求解模式；`plan.json.target_kinematics` 在失败时补充冻结模型的伸展必要界、Jacobian 和关节余量，不额外求解或更改接受条件。
+- `failure_analysis.json.planning_failures` / `phase_execution`：即使旧门规划未经过公共 motion 事件接口，也能追到阶段原始结果、真正已执行前缀、误差与门限、碰撞检查范围和缺失证据。所选seed不一定是位置误差最小seed，两者分别保存。
+
+本轮日志改动重新启动主流程即生效，无需为日志单独重做标定；旧运行可只读解析已有字段，不能补造未采集的视频或测量。肩腕伸展界通过只是必要条件；失败候选无碰撞也不能推出目标可行。诊断不输出未经校准的置信度百分比。
+
+相机图片与 Viser 截图均可作为可视化日志：`visual_index.jsonl` 索引同帧真实 RGB-D（主流程打印 RGB/depth 路径）；Viser 中“保存当前 Viser 视图截图”调用浏览器实际渲染，保存 PNG、相机位姿、视图/帧号及来源 JSON。主流程命令带 `--capture-output <run>/diagnosis/viser_captures`；手工启动未指定目录时放 `runs/tmp/realworld_visuals`。截图来源标记 `viser_reconstruction`，不能冒充真实相机或连续执行录像。视频抽帧应保留原视频路径、时间/帧号及 actual/planned 来源。

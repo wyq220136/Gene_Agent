@@ -136,6 +136,8 @@ class RealworldRunDiagnostics:
         self._request_dirs = {self.request_output_dir}
         self._initial_attempted = False
         self._playback_trajectories = {}
+        self._progress_sequence = 0
+        self._progress_started = time.monotonic()
         from .curobo_log_policy import FailureOnlyCuroboLogs
         self.curobo_logs = FailureOnlyCuroboLogs(self) if failure_only else None
 
@@ -150,15 +152,35 @@ class RealworldRunDiagnostics:
         self.stack = ExitStack()
         self.stack.enter_context(motion_recording(self))
         try:
+            import subprocess
+            project = Path(__file__).resolve().parents[2]
+            files = ('gene_agent/realworld/microwave/door_plane.py',
+                     'gene_agent/realworld/microwave/door_planning.py',
+                     'gene_agent/realworld/microwave/operation_perception.py',
+                     'gene_agent/knowledge/operation/handle_pull.py',
+                     'gene_agent/visualization/grasp_tuner/microwave_scene.py',
+                     'tools/run/run_microwave_task1_realworld.py',
+                     'gene_agent/motion/curobo/core.py', 'gene_agent/feedback/realworld_progress.py')
+            identity = {'project_root': str(project), 'python': sys.executable,
+                        'file_sha256': {name:hashlib.sha256((project/name).read_bytes()).hexdigest()
+                                        for name in files if (project/name).is_file()}}
+            try:
+                commit = subprocess.run(['git','rev-parse','HEAD'],cwd=project,capture_output=True,text=True,timeout=2)
+                identity['git_commit'] = commit.stdout.strip() if commit.returncode == 0 else None
+            except (OSError, subprocess.TimeoutExpired):
+                identity['git_commit'] = None
+            write_json(self.root/'code_identity.json',identity)
             write_json(self.root / "diagnostic_manifest.json", dict(schema_version=1,
                 options=self.options, metadata=self.metadata,
                 initial_scene_ref="initial_scene/manifest.json", events_ref="events.jsonl",
                 planned_trajectory_dir="planned_trajectories",
+                code_identity_ref='code_identity.json', progress_ref='progress.jsonl',
                 scene_viewer=dict(entrypoint="tools/viewers/view_realworld_scene.py",
                     argv=["--run", str(self.root), "--host", "127.0.0.1", "--port", "8120"],
                     read_only=True, source="initial_scene/manifest.json")))
             viewer = Path(__file__).resolve().parents[2] / "tools/viewers/view_realworld_scene.py"
             print(f"[diagnostics] 记录目录：{self.root}", flush=True)
+            print(f"[version] git={identity['git_commit']} python={sys.executable} source_hashes={self.root/'code_identity.json'}", flush=True)
             print("[diagnostics] Viser（观测完成后可打开）："
                   f"{shlex.quote(sys.executable)} {shlex.quote(str(viewer))} "
                   f"--run {shlex.quote(str(self.root))}", flush=True)
@@ -166,6 +188,69 @@ class RealworldRunDiagnostics:
             self.stack.close()
             raise
         return self
+
+    def progress(self, kind, **fields):
+        """即时终端摘要和 JSONL 使用同一事件，诊断 IO 失败不改变任务结果。"""
+        self._progress_sequence += 1
+        elapsed = time.monotonic()-self._progress_started
+        event = dict(schema_version=1, sequence=self._progress_sequence,
+                     timestamp_unix_ms=time.time()*1000., elapsed_s=elapsed, kind=kind, **fields)
+        text = f"[{kind}] +{elapsed:.2f}s"
+        for name in ('phase', 'skill', 'operation', 'status', 'success', 'execute', 'frame', 'snapshot'):
+            if fields.get(name) is not None:
+                text += f" {name}={fields[name]}"
+        if kind == 'observation':
+            text += (f" measured={fields.get('refreshed')} retained={fields.get('retained')}"
+                     f" predicted={fields.get('estimated')} door_rad={fields.get('door_angle_rad')}"
+                     f" plane={fields.get('plane')}")
+        if kind == 'planning_start':
+            pose = fields.get('target_tcp_pose_world')
+            text += f" target_xyz_m={None if pose is None else [round(row[3],5) for row in pose[:3]]} cache_hit={fields.get('cache_hit')}"
+        if kind == 'planning_batch':
+            text += f" requests={fields.get('requests')} passed={fields.get('success_count')} rejected={fields.get('failed_count')}（请求数非候选数）"
+        if kind == 'skill_targets':
+            text += ' phases='+','.join(p['phase_id'] for p in fields.get('phases',[]))
+        if kind == 'execution_result':
+            record = fields.get('record') or {}
+            confirm = record.get('endpoint_confirmation') or {}
+            readings = confirm.get('readings') or []
+            final_sdk = (readings[-1].get('sdk_reading') or {}) if readings else {}
+            text += (f" elapsed_s={fields.get('elapsed_s',0.):.3f}"
+                     f" end_width_m={record.get('measured_end_width_m')}"
+                     f" motion_complete={confirm.get('motion_complete')}"
+                     f" endpoint_joint_error_rad={record.get('endpoint_error_rad')}"
+                     f" failure={record.get('failure')}")
+            if final_sdk:
+                text += f" sdk_final={final_sdk.get('raw')}"
+        try:
+            with (self.root/'progress.jsonl').open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps(event, ensure_ascii=False, allow_nan=False, default=lambda v:v.tolist())+'\n')
+            with (self.root/'progress.log').open('a', encoding='utf-8') as stream:
+                stream.write(text+'\n')
+            print(text, flush=True)
+            visual = fields.get('visual') or {}
+            if kind == 'observation' and visual.get('status') == 'available':
+                index = dict(source='physical_camera_rgbd', frame=fields.get('frame'),
+                    snapshot=fields.get('snapshot'), timestamp_unix_ms=event['timestamp_unix_ms'],
+                    files=visual, claim='相机采集的离散观测帧，不代表连续执行录像')
+                with (self.root/'visual_index.jsonl').open('a', encoding='utf-8') as stream:
+                    stream.write(json.dumps(index,ensure_ascii=False)+'\n')
+                print(f"[visual] source=physical_camera_rgbd frame={fields.get('frame')} rgb={visual['rgb']} depth={visual['depth']}",flush=True)
+            if kind == 'planning_result' and fields.get('success') is False:
+                summary = fields.get('failure_summary') or {}
+                from .realworld_progress import print_failure_evidence
+                print_failure_evidence(dict(phase_id=fields.get('phase'), execution_status='not_executed',
+                    evidence_strength='finite_search', summary=summary,
+                    target_kinematics=fields.get('target_kinematics'), missing_evidence=summary.get('unknowns', []),
+                    result_ref=fields.get('result_ref'), plan_ref=str(Path(fields['result_ref']).with_name('plan.json'))))
+        except Exception as error:
+            self.record_error('progress', error)
+
+    def print_viewer_ready(self):
+        viewer = Path(__file__).resolve().parents[2]/'tools/viewers/view_realworld_scene.py'
+        print('[viser] 初始场景已落盘，可在另一终端启动只读跟随查看器：', flush=True)
+        print(f"[viser] {shlex.quote(sys.executable)} {shlex.quote(str(viewer))} --run {shlex.quote(str(self.root))} --follow --host 127.0.0.1 --port 8120 --capture-output {shlex.quote(str(self.root/'diagnosis/viser_captures'))}", flush=True)
+        print('[viser] 启动后访问 http://127.0.0.1:8120；远程需转发对应端口。视图：对齐、轨迹、点云、夹爪、物体、联合回放、失败目标/FK。', flush=True)
 
     @timed_runtime_call("diagnostics")
     def record_trajectory(self, request, result, *, stage=None):
@@ -225,6 +310,16 @@ class RealworldRunDiagnostics:
         try:
             self.archive.add_perception(scene, self.perception_paths)
             self.archive.save()
+            self.print_viewer_ready()
+            for folder in self.perception_paths:
+                path = Path(folder)/'perception_setup.json'
+                if path.is_file():
+                    setup = json.loads(path.read_text(encoding='utf-8'))
+                    reconstruction = setup.get('microwave_frame_reconstruction') or {}
+                    self.progress('prepare_alignment', applied=reconstruction.get('applied'),
+                        reason=reconstruction.get('reason'), plane=reconstruction.get('door_plane'))
+                    print(f"[alignment] reconstruction_applied={reconstruction.get('applied')} reason={reconstruction.get('reason')} plane={ {k:(reconstruction.get('door_plane') or {}).get(k) for k in ('inlier_fraction','rmse_m','yaw_correction_deg','region_margin_m')} }", flush=True)
+                    break
         except Exception as error:
             self.record_error("initial_perception", error)
 
@@ -238,6 +333,8 @@ class RealworldRunDiagnostics:
                     scene = observe(gripper_width_overrides=gripper_width_overrides)
             with measure_runtime("diagnostics", "capture_initial_scene"):
                 self.capture_initial(scene)
+            from .realworld_progress import observation_fields
+            self.progress('observation', **observation_fields(scene))
             return scene
         from gene_agent.realworld.microwave.operation_perception import forward_observation_hooks
         forward_observation_hooks(observe, recorded)
@@ -448,7 +545,9 @@ def inspect_realworld_run(root, *, candidate=None, stage=None):
     exception = json.loads(exception_path.read_text()) if exception_path.is_file() else None
     recording_path = root / "diagnostic_errors.json"
     recording_errors = json.loads(recording_path.read_text()) if recording_path.is_file() else []
+    from .realworld_progress import stage_failure_evidence, executed_prefix
     return dict(schema_version=1, root=str(root), events=events, inventories=inventories,
+        planning_failures=stage_failure_evidence(root), phase_execution=executed_prefix(root),
         exception=exception, recording_errors=recording_errors,
         terminal_reports=terminal_reports, operation_failures=operation_failures,
         task_result_coverage="available" if terminal_reports else "not_recorded; planning success is not task success",
@@ -485,6 +584,12 @@ def write_realworld_summary(root, *, compact=False):
         "检查：python tools/diagnostics/inspect_realworld_run.py --run " + str(root) + " --details",
         "离线现场：python tools/diagnostics/replay_realworld_scene.py --bundle " + str(root / "initial_scene"),
         "|请求/阶段|分类|后端误差（m/rad）|详细证据|", "|---|---|---|---|"]
+    for failure in payload['planning_failures']:
+        s = failure.get('summary') or {}
+        lines.insert(3, f"门规划 {failure['phase_id']}：本段未执行；{s.get('conclusion')} "
+            f"选中seed={s.get('selected_seed_index')}；FK误差={s.get('best_position_error_m')}m / {s.get('best_rotation_error_rad')}rad；"
+            f"阈值={s.get('position_tolerance_m')}m / {s.get('rotation_tolerance_rad')}rad；"
+            f"证据={failure['result_ref']} / {failure['plan_ref']}；缺失={failure['missing_evidence']}")
     if not payload["terminal_reports"]:
         lines.insert(3, "未找到任务/子任务终态报告；不能从规划结果判断执行或任务成功。")
     for failure in payload["operation_failures"]:
@@ -540,7 +645,10 @@ def print_realworld_console_summary(root, report, *, subtask, execute, collision
     stages = report.get("stages") or (report.get("grasp") or {}).get("stages") or []
     viewer = Path(__file__).resolve().parents[2] / "tools/viewers/view_realworld_scene.py"
     viewer_command = (f"{shlex.quote(sys.executable)} {shlex.quote(str(viewer))} "
-                      f"--run {shlex.quote(str(root))}")
+                      f"--run {shlex.quote(str(root))} --follow --host 127.0.0.1 --port 8120 "
+                      f"--capture-output {shlex.quote(str(root/'diagnosis/viser_captures'))}")
+    from .realworld_progress import executed_prefix, stage_failure_evidence, print_failure_evidence
+    prefix = executed_prefix(root)
     print("\n" + "=" * 78, flush=True)
     print("[task] 真机运行摘要", flush=True)
     mode = "execute" if execute else "plan_only" if plan_only else "preflight"
@@ -549,9 +657,11 @@ def print_realworld_console_summary(root, report, *, subtask, execute, collision
           f"success={report.get('success', report.get('pick_success'))}", flush=True)
     if stages:
         print("[task] 阶段：" + ", ".join(
-            f"{stage.get('name', stage.get('stage_id', stage.get('stage', '?')))}="
+            f"{stage.get('phase_id', stage.get('name', stage.get('stage_id', stage.get('stage', '?'))))}="
             f"{stage.get('status', stage.get('success'))}"
             for stage in stages), flush=True)
+    elif prefix:
+        print('[task] 实际阶段：'+', '.join(f"{s['phase_id']}={s['status']}" for s in prefix), flush=True)
     else:
         print("[task] 阶段：尚未生成可执行阶段", flush=True)
     if debug is not None:
@@ -573,11 +683,14 @@ def print_realworld_console_summary(root, report, *, subtask, execute, collision
         print(f"[evidence] selection={debug['selection_path']}", flush=True)
     elif debug_error:
         print(f"[grasp] 候选诊断加载失败：{debug_error}", flush=True)
-    else:
+    elif subtask in {'pick_bowl', 'load_bowl'}:
         print("[grasp] 未找到 selection.json；候选可能尚未生成", flush=True)
     if first_failure:
         print(f"[failure] code={first_failure.get('code', first_failure.get('kind'))}", flush=True)
         print(f"[failure] {first_failure.get('message') or first_failure.get('summary')}", flush=True)
+    for evidence in stage_failure_evidence(root, report):
+        print_failure_evidence(evidence)
+    print(f"[evidence] 逐阶段文本={root / 'progress.log'}；结构化事件={root / 'progress.jsonl'}", flush=True)
     print(f"[evidence] {root / 'failure_analysis.json'}", flush=True)
     print(f"[evidence] {root / 'initial_scene/manifest.json'}", flush=True)
     print(f"[viser] {viewer_command}", flush=True)

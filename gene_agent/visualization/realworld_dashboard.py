@@ -1,5 +1,6 @@
-"""一个 Viser 内的六视图：初始对齐、规划、点云、夹爪、物体及联合回放。"""
+"""一个 Viser 内的七视图：对齐、回放与未执行的失败目标/FK证据。"""
 from types import SimpleNamespace
+from pathlib import Path
 import json
 import time
 
@@ -14,7 +15,8 @@ from gene_agent.visualization.realworld_pick_debug import _add_line_segments_com
 from gene_agent.visualization.realworld_timeline import apply_observed_robot, bbox_segments
 
 PANELS = ("1 · 初始标定 / 点云对齐", "2 · 规划轨迹", "3 · 感知点云逐帧",
-          "4 · 点云 + 夹爪状态", "5 · 点云 + 物体 axis / bbox", "6 · 点云 + 夹爪 + 物体")
+          "4 · 点云 + 夹爪状态", "5 · 点云 + 物体 axis / bbox", "6 · 点云 + 夹爪 + 物体",
+          "7 · 失败目标 / IK 候选（未执行）")
 
 
 class ScopedScene:
@@ -35,17 +37,20 @@ def scoped_server(server, prefix):
 
 
 class RealworldDashboard:
-    def __init__(self, server, scene, model, data, rgbd, warning, timeline, *, follow=False):
+    def __init__(self, server, scene, model, data, rgbd, warning, timeline, *, follow=False, capture_output=None):
         self.server, self.scene, self.model, self.data = server, scene, model, data
         self.timeline, self.follow = timeline, follow
+        self.capture_output = (Path(capture_output).resolve() if capture_output else
+            Path(__file__).resolve().parents[2]/'runs/tmp/realworld_visuals'/
+            (timeline.root.name+'_'+time.strftime('%Y%m%d_%H%M%S')))
         self.base_qpos = data.qpos.copy()
         self.panel, self.dirty, self.playing = 0, True, False
         self.last_tick = self.last_refresh = time.monotonic()
         self.dynamic_handles, self.path_handle = [], None
         self.previous_path = None
-        server.gui.add_markdown("## 真机统一回放\n\n六个视图共用保存的 world 坐标系，单位米。"
+        server.gui.add_markdown("## 真机统一回放\n\n七个视图共用保存的 world 坐标系，单位米。"
             "动态视图播放运行中已采集的 RGB-D；不重新感知、配准、规划或控制硬件。")
-        with server.gui.add_folder("视图选择（六个按钮）"):
+        with server.gui.add_folder("视图选择（七个按钮）"):
             self.panel_buttons = []
             for index, label in enumerate(PANELS):
                 button = server.gui.add_button(label)
@@ -106,8 +111,65 @@ class RealworldDashboard:
             self.plan_frame.on_update(lambda _: self.invalidate())
             self.plan_play.on_click(lambda _: self.toggle_play())
         self.notice = server.gui.add_markdown("\n\n".join(timeline.warnings))
+        with server.gui.add_folder('采集可视化日志'):
+            self.capture_button = server.gui.add_button('保存当前 Viser 视图截图')
+            self.capture_notice = server.gui.add_markdown('截图来源为保存状态的 Viser 重绘；与真实相机观测分开标记。')
+            self.capture_button.on_click(self.capture_view)
+        from gene_agent.feedback.realworld_progress import stage_failure_evidence
+        self.failures = stage_failure_evidence(timeline.root)
+        with server.gui.add_folder('失败阶段证据') as self.failure_folder:
+            options = tuple(f'{i:03d} · {r["phase_id"]}' for i,r in enumerate(self.failures)) or ('无失败规划',)
+            self.failure_select = server.gui.add_dropdown('失败阶段', options=options, initial_value=options[0], disabled=not self.failures)
+            self.failure_candidate = server.gui.add_checkbox('显示选中失败 IK 候选（未执行）', initial_value=True)
+            self.failure_info = server.gui.add_markdown('目标坐标轴、选中候选 FK 与红色误差线。候选不是实际终态。')
+            self.failure_select.on_update(lambda _: self.invalidate())
+            self.failure_candidate.on_update(lambda _: self.invalidate())
         self.select_panel(0)
         self.tick()
+
+    def capture_view(self, event):
+        """由连接的浏览器渲染并返回图像；不访问机器人或相机设备。"""
+        from PIL import Image
+        from uuid import uuid4
+        try:
+            if event.client is None:
+                raise ValueError('需要一个已连接且完成场景加载的浏览器客户端')
+            self.tick()
+            client = event.client
+            camera = dict(position=np.asarray(client.camera.position).tolist(),
+                          wxyz=np.asarray(client.camera.wxyz).tolist(), fov=float(client.camera.fov))
+            pixels = client.get_render(height=480, width=640, transport_format='jpeg', timeout=12.)
+            self.capture_output.mkdir(parents=True, exist_ok=True)
+            stem = time.strftime('%Y%m%d_%H%M%S')+'_'+uuid4().hex[:8]
+            image_path = self.capture_output/(stem+'.png')
+            Image.fromarray(np.asarray(pixels,dtype=np.uint8)).save(image_path)
+            frame = (self.timeline.frames[min(int(self.frame.value),len(self.timeline.frames)-1)]
+                     if self.timeline.frames and self.panel >= 2 else None)
+            record = dict(source='viser_reconstruction', recorded_at_unix_ms=time.time()*1000.,
+                image=image_path.name, active_panel=PANELS[self.panel], camera=camera,
+                source_run=str(self.timeline.root), source_frame_number=(frame['frame_number'] if frame is not None else
+                    self.scene.get('provenance',{}).get('source_frame_number') if self.panel == 0 else None),
+                base_scene_snapshot_sha256=self.scene.get('snapshot',{}).get('snapshot_sha256'),
+                claim='保存状态的浏览器渲染；不是现场相机照片或连续真实执行视频')
+            if self.panel == 6 and self.failures:
+                row=self.failures[int(self.failure_select.value.split(' · ')[0])]
+                record.update(failure_phase=row['phase_id'],result_ref=row['result_ref'],
+                              candidate_displayed=bool(self.failure_candidate.value),
+                              failure_snapshot_sha256=row.get('stage_snapshot_sha256'))
+                frame=next((f for f in self.timeline.frames if f['frame_number']==row.get('source_frame_number')),None)
+                record['source_frame_number']=None if frame is None else frame['frame_number']
+            elif self.panel == 1:
+                record.update(planned_trajectory=self.plan.value, planned_sample=int(self.plan_frame.value))
+            if frame is not None:
+                record['source_frame_snapshot_sha256']=frame.get('provenance',{}).get('collision_snapshot_sha256')
+            image_path.with_suffix('.json').write_text(json.dumps(record,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+            with (self.capture_output/'index.jsonl').open('a',encoding='utf-8') as stream:
+                stream.write(json.dumps(record,ensure_ascii=False)+'\n')
+            self.capture_notice.content = f'已保存：`{image_path}`；来源 `viser_reconstruction`。'
+            print(f'[visual] source=viser_reconstruction image={image_path} metadata={image_path.with_suffix(".json")}',flush=True)
+        except Exception as error:
+            self.capture_notice.content = f'截图未完成：{type(error).__name__}: {error}；原始运行和图像不变。'
+            print('[visual] '+self.capture_notice.content,flush=True)
 
     def invalidate(self):
         self.dirty = True
@@ -280,6 +342,52 @@ class RealworldDashboard:
             f"轨迹时间 {row['times_s'][frame]:.3f}s\n\n来源 `{row['source']}`。背景固定为初始点云；"
             "物体和规划障碍属于初始快照，不表示逐帧碰撞验证或真实连续执行。")
 
+    def _failure(self):
+        self._clear_dynamic()
+        if not self.failures:
+            self.failure_info.content = '没有已保存的失败规划证据，不补造目标或 IK。'
+            return
+        row = self.failures[int(self.failure_select.value.split(' · ')[0])]
+        frame = row.get('source_frame_number')
+        match = next((i for i,r in enumerate(self.timeline.frames) if r['frame_number']==frame), None)
+        if match is not None:
+            self.frame.value = match
+            self._dynamic()
+        else:
+            self.failure_info.content = '未找到该失败阶段的同帧点云；仅显示记录的目标和候选。'
+        target = row.get('target_tcp_pose_world')
+        fk = row.get('selected_fk_tcp_pose_world')
+        for label, value in [('target',target), ('selected_fk',fk),
+                             ('start_tcp',(row.get('target_kinematics') or {}).get('start_tcp_pose_world'))]:
+            if value is None:
+                continue
+            pose = np.asarray(value)
+            self.dynamic_handles.append(self.server.scene.add_frame('/unified/perception/failure/'+label,
+                position=pose[:3,3], wxyz=_wxyz(pose), axes_length=.08, axes_radius=.002))
+        if target is not None and fk is not None:
+            self.dynamic_handles.append(_add_line_segments_compat(self.server.scene, '/unified/perception/failure/error',
+                points=np.array([[np.asarray(fk)[:3,3],np.asarray(target)[:3,3]]]),
+                colors=(255,40,40), thickness=.004, thickness_units='world'))
+        values = row.get('selected_joint_positions_rad') if self.failure_candidate.value else row.get('start_joint_positions_rad')
+        if values is not None:
+            self.dynamic_data.qpos[:] = self.base_qpos
+            if match is not None:
+                apply_observed_robot(self.model,self.dynamic_data,self.base_qpos,self.timeline.frames[match]['provenance'])
+            for name,value in zip(row.get('start_joint_names') or [], values):
+                self.dynamic_data.qpos[self.model.joint(name).qposadr[0]] = value
+            mujoco.mj_forward(self.model,self.dynamic_data)
+            self.robot.update_visuals(self.dynamic_data)
+            self.robot_root.visible = True
+        summary = row.get('summary') or {}
+        self.failure_info.content = ('**'+row['phase_id']+' · 本段规划拒绝，未执行**\n\n'
+            + ('机器人显示：失败 IK 数值候选，不是实测终态。' if self.failure_candidate.value else '机器人显示：该请求的已记录起始关节。')
+            + ('\n\n同帧点云 frame='+str(frame) if match is not None else '\n\n该阶段同帧点云缺失，未替换成其他帧。')
+            + '\n\n'+str(summary.get('conclusion'))
+            + '\n\n选中候选 FK 误差：'+str(summary.get('best_position_error_m'))+' m / '+str(summary.get('best_rotation_error_rad'))+' rad'
+            + '\n\n证据：`'+row['result_ref']+'` / `'+str(row.get('plan_ref'))+'`'
+            + '\n\n运动学证据：\n```json\n'+json.dumps(row.get('target_kinematics'),ensure_ascii=False,indent=2)+'\n```'
+            + '\n\n缺失：'+'；'.join(row.get('missing_evidence',[])))
+
     def tick(self):
         now = time.monotonic()
         if self.follow and now-self.last_refresh >= 2.:
@@ -297,6 +405,13 @@ class RealworldDashboard:
                 self.frame.disabled = not self.timeline.frames
                 self.dirty = True
             self.notice.content = "\n\n".join(self.timeline.warnings)
+            from gene_agent.feedback.realworld_progress import stage_failure_evidence
+            failures = stage_failure_evidence(self.timeline.root)
+            if failures != self.failures:
+                self.failures = failures
+                self.failure_select.options = tuple(f'{i:03d} · {r["phase_id"]}' for i,r in enumerate(failures)) or ('无失败规划',)
+                self.failure_select.disabled = not failures
+                self.dirty = True
         if self.playing:
             period = .08 if self.panel == 1 else 1 / self.fps.value
             if now-self.last_tick >= period:
@@ -319,6 +434,7 @@ class RealworldDashboard:
         self.static_folder.visible = self.panel == 0
         self.plan_folder.visible = self.panel == 1
         self.dynamic_folder.visible = self.panel >= 2
+        self.failure_folder.visible = self.panel == 6
         self.sample_mode.visible = self.feedback_frame.visible = self.panel in (3, 5)
         if self.path_handle is not None:
             self.path_handle.visible = self.panel == 1
@@ -328,5 +444,7 @@ class RealworldDashboard:
             self.static.geometry.update_visuals(self.data)
         elif self.panel == 1:
             self._planning()
+        elif self.panel == 6:
+            self._failure()
         else:
             self._dynamic()

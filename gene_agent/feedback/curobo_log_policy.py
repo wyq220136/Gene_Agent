@@ -93,6 +93,17 @@ class FailureOnlyCuroboLogs:
         self.batches += 1
         self.requests += len(requests)
         self.failed_requests += sum(not result.success for result in results)
+        progress = getattr(self.recorder, 'progress', None)
+        if requests and callable(progress):
+            try:
+                progress('planning_batch', phase=requests[0].request_id.rsplit(':', 1)[-1],
+                    operation=requests[0].operation.value, requests=len(requests),
+                    success_count=sum(result.success for result in results),
+                    failed_count=sum(not result.success for result in results),
+                    snapshot=requests[0].scene.snapshot_sha256,
+                    claim='请求数不是独立抓取候选数；完整详情仍按终态失败策略保存')
+            except Exception as error:
+                self.recorder.record_error('planning_batch_progress', error)
         if not any(not result.success for result in results):
             return results
         snapshot = deepcopy(getattr(planner, "diagnostic_snapshot", {}))

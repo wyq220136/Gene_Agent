@@ -1,0 +1,76 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import numpy as np
+import pytest
+from gene_agent.feedback import realworld_progress as module
+from gene_agent.feedback.realworld_diagnostics import inspect_realworld_run, print_realworld_console_summary
+
+
+def failed_run(root):
+    phase=root/'open_door_first/handle_pull/phase_06'
+    phase.mkdir(parents=True)
+    result=dict(phase_id='handle_pull/06_pull_25', success=False,
+        effective_tcp_pose_world=np.eye(4).tolist(), start_joint_names=['q'], start_joint_positions_rad=[0.])
+    raw=dict(failure_category='goal_ik_no_solution', failure_detail={'reason_code':'goal_pose_not_converged', 'evidence_strength':'finite_search'},
+        ik_diagnostic=dict(seed_count=2, successful_seed_count=0, selected_seed_index=1,
+            position_tolerance_m=.005, rotation_tolerance_rad=.05,
+            collision_check=dict(scene_collision=False,self_collision=False,joint_limit_violation=False,checked_configuration='failed_solver_best_candidate'),
+            seeds=[dict(index=0,position_error_m=.011,rotation_error_rad=.046),
+                   dict(index=1,position_error_m=.0128,rotation_error_rad=.035, fk_tcp_pose_world=np.eye(4).tolist())]))
+    for name,payload in [('result.json',result),('plan.json',raw),('observed_stage_provenance.json',{'source_frame_number':77})]:
+        (phase/name).write_text(json.dumps(payload))
+    report=dict(execute=True,status='failed',first_failure={'phase_id':result['phase_id'],'code':'goal_ik_no_solution'},
+        stages=[dict(phase_id='handle_pull/05_pull_17',status='executed',execution={'status':'executed','success':True}),
+                dict(phase_id=result['phase_id'],status='failed')])
+    (phase.parent/'skill_result.json').write_text(json.dumps(report))
+    return report
+
+
+def test_door_legacy_result_is_indexed_even_without_motion_events(tmp_path,capsys):
+    report=failed_run(tmp_path)
+    value=inspect_realworld_run(tmp_path)
+    assert not value['events'] and len(value['planning_failures'])==1
+    e=value['planning_failures'][0]
+    assert e['source_frame_number']==77
+    assert e['summary']['best_position_error_m']==.0128
+    assert e['summary']['minimum_position_error_m']==.011
+    assert e['summary']['collision_evidence_source']=='failed_solver_best_candidate'
+    print_realworld_console_summary(tmp_path,report,subtask='all',execute=True,collision_mode='full')
+    out=capsys.readouterr().out
+    assert '05_pull_17=executed' in out and '尚未生成可执行阶段' not in out
+    assert 'FK_position_mm=12.8' in out and 'limit_mm=5.0' in out
+    assert '--follow' in out and '没有关闭场景碰撞' in out
+
+
+def test_runtime_wrapper_preserves_result_and_execution_flag(monkeypatch):
+    events=[]
+    monkeypatch.setattr(module,'emit',lambda kind,**kw:events.append((kind,kw)))
+    result={'status':'validated','success':True}
+    class Runtime:
+        def run_motion_stage(self,stage,*,execute=False):
+            assert execute is False
+            return result
+    wrapped=module.TracedRuntime(Runtime())
+    wrapped.pre_execute_scene_check = 'preserved forwarding'
+    assert wrapped.runtime.pre_execute_scene_check == 'preserved forwarding'
+    assert wrapped.run_motion_stage(SimpleNamespace(name='move'),execute=False) is result
+    assert events[0][1]['execute'] is False
+    assert events[-1][1]['status']=='validated'
+
+
+def test_runtime_wrapper_does_not_swallow_hardware_exception(monkeypatch):
+    events=[]
+    monkeypatch.setattr(module,'emit',lambda kind,**kw:events.append(kind))
+    class Runtime:
+        def run_gripper_stage(self,*args,**kwargs): raise RuntimeError('original hardware error')
+    with pytest.raises(RuntimeError,match='original hardware error'):
+        module.TracedRuntime(Runtime()).run_gripper_stage('close',execute=True)
+    assert events==['execution_start','execution_exception']
+
+
+def test_readonly_evidence_does_not_rewrite_old_logs(tmp_path):
+    failed_run(tmp_path)
+    before={p:p.read_bytes() for p in tmp_path.rglob('*.json')}
+    assert module.stage_failure_evidence(tmp_path)[0]['execution_status'].startswith('not_executed')
+    assert before=={p:p.read_bytes() for p in tmp_path.rglob('*.json')}

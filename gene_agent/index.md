@@ -27,3 +27,5 @@
 新的实现文件不必登记；只有职责/主要入口变化时更新本页。模块已有 README 时直接复用，不再建子索引。
 
 - cuRobo失败证据：`motion/curobo/diagnostics.py`；摘要与工件：`feedback/motion_diagnostics.py`；离线显示：`visualization/motion_diagnostics.py`、`motion_diagnostic_viser.py`；visual读取/FK：`visualization/motion_diagnostic_visual.py`，原生保存：`simulation/robotwin/visual_snapshot.py`。操作见[诊断流程](../docs/user/motion/curobo_diagnostics.md)。
+
+- 真机进度与失败目标证据：`feedback/realworld_progress.py`、`feedback/realworld_diagnostics.py`；门目标只读运动学诊断：`realworld/microwave/door_diagnostics.py`；统一查看器第7视图：`visualization/realworld_dashboard.py`。
