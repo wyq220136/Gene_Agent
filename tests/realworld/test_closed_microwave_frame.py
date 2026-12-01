@@ -58,7 +58,7 @@ def test_task17_angle_above_existing_fifteen_degree_limit_still_falls_back(prepa
     pose=root@np.linalg.inv(alignment)
     points=np.array([[x,0.,z] for x in np.linspace(-.1,.1,20) for z in np.linspace(-.1,.1,20)])
     monkeypatch.setattr(module,"_load_rgbd_points",lambda *args,**kwargs:points)
-    monkeypatch.setattr(module,"select_door_region_points",lambda *args:(np.ones(len(points),bool),np.array([-.1,.1,-.1,.1])))
+    monkeypatch.setattr(module,"select_door_region_points",lambda *args, **kwargs:(np.ones(len(points),bool),np.array([-.1,.1,-.1,.1])))
     (tmp_path/"camera.json").write_text("{}")
     (tmp_path/"rgb.png").touch();(tmp_path/"depth.png").touch()
     result,diagnostic=observer.reconstruct_closed(pose,tmp_path,np.eye(4),[0.,0.,1.])

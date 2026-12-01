@@ -753,6 +753,8 @@ Gene_Agent_new仿真没有固定“感知Hz”：候选/规划检查、执行前
 
 复用AffordToolAct的门板ROI、RANSAC法向及yaw校正函数，ROI坐标来自当前microwave_calibrated URDF。准备阶段复用同一冻结RGB-D：原门板辅助结果被采纳时，以门板法向和已测桌面上方向构造闭门机身旋转，再保持注册把手抓握中心不变计算机身平移；由同一机身变换计算门轴、后续操作目标及碰撞几何。更新后的mesh关闭参考及microwave_frame_reconstruction诊断写入perception_setup.json，原始注册结果仍保留。运行直接消费新参考，不重复处理准备帧，也不另设Viser位姿。旧准备目录保留原运行副本校正路径。
 
+标定 URDF 的把手旁门框使用 10 mm ROI 外扩（原 concept 默认 40 mm 会混入炉顶/门窗），保留门轴侧条带和原深度带。`door_plane.region_margin_m` 保存生效值。更改 ROI 后应以新目录重新 prepare；已有 `microwave_frame_reconstruction.applied=false` 的冻结记录不会在启动时自动重建。
+
 运行关键帧仍用门板校正把手yaw，保持既有刷新频率和原采纳门限：修正15°以内、内点至少60%、平面残差6mm以内且近竖直。新准备辅助不可用、失败或被原门限拒绝时记录原因并沿用原参考，不新增报错退出或现场确认。门限未改变，因此task17中15.926°的关闭参考仍不会被此门限采纳；本次接线不应被理解为已解决该超门限个案。使用新流程需用新输出目录重新prepare，历史run不改写。
 
 两次平面都有效时，门板法向相对关闭参考的旋转与把手绕轴测角交叉校验（相差超过10°拒绝），一致时取二者平均作为门角。这里的“90°”包括抓取方向与门板正交和开门目标；实际开门角仍来自测量，绝不把指令90°当成实测90°。door_handle_diagnostics.json和perception_refresh.door_plane保存原始/修正pose、ROI点数、法向、内点比及修正量，辅助识别抓歪。

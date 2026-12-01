@@ -61,11 +61,16 @@ class DoorPlaneObserver:
         points = _load_rgbd_points(capture/'rgb.png', capture/'depth.png', camera,
                                   np.asarray(T_sdk_camera), side='right')
         try:
-            mask, bounds = select_door_region_points(points, pose, self.door, self.handle)
+            # 标定 URDF 的把手旁门框很窄；旧 concept 的 40 mm 外扩会越过
+            # 门框进入炉顶/玻璃窗，污染内点比例。只留 10 mm 的邻域外扩，
+            # 门轴侧 60 mm 条带、深度带及所有平面质量门限仍由原算法检查。
+            mask, bounds = select_door_region_points(
+                points, pose, self.door, self.handle, region_margin_m=.01)
         except ValueError as error:
             return pose.copy(), {**diagnostic, 'reason': 'door_roi_unavailable', 'detail': str(error)}
         selected = points[mask]
-        diagnostic.update(selected_point_count=len(selected), roi_bounds_m=bounds.tolist())
+        diagnostic.update(selected_point_count=len(selected), roi_bounds_m=bounds.tolist(),
+                          region_margin_m=.01)
         if len(selected) < 40:
             return pose.copy(), {**diagnostic, 'reason': 'door_plane_occluded_or_sparse'}
         if len(selected) > 2000:
