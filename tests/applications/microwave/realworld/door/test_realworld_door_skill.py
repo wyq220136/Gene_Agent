@@ -325,3 +325,52 @@ def test_release_retracts_before_lift_and_lift_uses_retracted_sdk_pose(tmp_path,
         assert report['first_failure']['code']=='constraint_violation'
         assert report['first_failure']['message']=='not linear'
     np.testing.assert_array_equal(retreat.tcp_pose_world,old_lift)
+
+
+@pytest.mark.parametrize('enabled,wrap_success',[(True,True),(True,False),(False,True)])
+def test_open_handoff_wraps_before_original_inner_precontact(tmp_path,monkeypatch,enabled,wrap_success):
+    events=[]; hooks=[]
+    goal=np.eye(4);goal[:3,3]=[.3,.4,.2]
+    phase=DoorPhase('push_open/00_pre_contact','push_open','pre_contact',goal,.5,.0,'plan','avoid_door')
+    targets=_targets();targets.update(skill_id='push_open',phases=(phase,))
+    initial=_scene('initial',width=0.,door=.5)
+    inside=_scene('after-gripper',q=(.1,.2),width=0.,door=.5)
+    final=_scene('after-pull',q=(.2,.3),width=0.,door=.5)
+    scenes=[initial,final]
+    def observe():return scenes.pop(0)
+    observe.after_door_phase=lambda p:hooks.append(p.name)
+    monkeypatch.setattr(door_skill,'build_observed_door_skill_targets',lambda *a,**kw:targets)
+    def select(scene,current,**kw):
+        events.append('selection');return current,{'success':True}
+    monkeypatch.setattr(door_skill,'select_observed_door_phase_candidate',select)
+    def wrap(**kwargs):
+        assert events==['selection']
+        assert kwargs['scene'] is initial
+        np.testing.assert_array_equal(kwargs['inner_target'],goal)
+        events.append('wrap')
+        return {'success':wrap_success,'first_failure':{'code':'blocked','message':'blocked'}},inside
+    monkeypatch.setattr(door_skill,'_run_open_door_wrap',wrap)
+    def plan(scene,current,**kw):
+        assert scene is (inside if enabled else initial)
+        assert current['collision_snapshot_sha256']==scene['snapshot']['snapshot_sha256']
+        np.testing.assert_array_equal(current['phases'][0].tcp_pose_world,goal)
+        events.append('plan_inner')
+        return {'success':True,'stage_collision_snapshot_sha256':'inner','skill_stage_ref':'inner'}
+    monkeypatch.setattr(door_skill,'plan_observed_door_stage',plan)
+    monkeypatch.setattr(door_skill,'load_planned_door_skill_stage',lambda _:SimpleNamespace(name='inner'))
+    class Runtime:
+        def run_motion_stage(self,stage,*,execute):
+            events.append('execute_inner')
+            return {'source_format':'realworld_motion_stage','success':True,'status':'executed',
+                    'measured_end':{'joint_names':['joint_1','joint_2'],'positions_rad':[.2,.3]}}
+    options=_options(tmp_path,observe,lambda _:Runtime(),execute=True)
+    options.update(skill_id='push_open',wrap_open_handoff=enabled)
+    report=door_skill.run_observed_door_skill(**options)
+    assert report['success'] is (not enabled or wrap_success),report.get('first_failure')
+    if enabled and not wrap_success:
+        assert events==['selection','wrap']
+        assert report['first_failure']['code']=='blocked'
+        assert not hooks
+    else:
+        assert events==['selection']+(['wrap'] if enabled else [])+['plan_inner','execute_inner']
+        assert hooks==['pre_contact']

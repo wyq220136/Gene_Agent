@@ -88,6 +88,7 @@ def run_observed_door_skill(
     seed: int = 123,
     planner_mode: PlannerMode | str | None = None,
     handle_grasp_force: float = 1.0,
+    wrap_open_handoff: bool = False,
 ) -> dict:
     """从现场状态运行一个门 Skill；未执行时只验证首个状态改变阶段。
 
@@ -195,6 +196,24 @@ def run_observed_door_skill(
                         "candidate_selection": selection,
                     })
                     return save()
+            if execute and wrap_open_handoff and skill_id == "push_open" and phase.name == "pre_contact":
+                # 只在拉门到内侧推门的交接绕过自由边，不改原内侧候选目标。
+                wrap, scene = _run_open_door_wrap(
+                    scene=scene, inner_target=phase.tcp_pose_world,
+                    observe_collision_scene=observe_collision_scene, make_runtime=make_runtime,
+                    planner_pool=planner_pool, output_dir=destination / "door_wrap",
+                    seed=seed, planner_mode=planner_mode or
+                        targets.get("resolved_config", {}).get("planner_mode"))
+                report["door_wrap"] = wrap
+                if not wrap["success"]:
+                    row["status"] = "failed"
+                    report.update(status="failed", first_failure=wrap["first_failure"])
+                    return save()
+                # 本段只换机器人起点，不交互物体；沿用本阶段已检查的锚点和候选。
+                current_targets = {**targets,
+                    "collision_snapshot_sha256": scene["snapshot"]["snapshot_sha256"]}
+                targets = current_targets
+                row["scene_snapshot_sha256"] = scene["snapshot"]["snapshot_sha256"]
             if phase.motion_kind == "gripper":
                 group = scene["snapshot"]["active_group"]
                 runtime = make_runtime(scene["snapshot"]["snapshot_sha256"])
@@ -388,36 +407,38 @@ def run_observed_door_skill(
 
 def _run_pre_lift_retreat(*, scene, handle_result, make_runtime,
                                 planner_pool, output_dir, seed, planner_mode):
-    """仅在松爪后、原retreat上抬前保持当前姿态水平外退5cm。"""
+    """松爪后先沿当前门板外法向退5cm，禁止朝旧预抓取点推门。"""
+    from gene_agent.realworld.scene import observed_tcp_pose
+    from .door_clearance import outward_retreat_pose, geometry_record
+
+    target, geometry = outward_retreat_pose(scene, observed_tcp_pose(scene))
+    last_plan = next((row["plan"] for row in reversed(handle_result.get("stages", ()))
+                      if row.get("plan")), {})
+    return _run_clearance_motion(
+        scene=scene, target=target, phase_id="handle_pull/08_retreat_outward",
+        contact_policy="door_contact", make_runtime=make_runtime,
+        planner_pool=planner_pool, output_dir=output_dir, seed=seed,
+        planner_mode=planner_mode or last_plan.get("planner_mode"),
+        details={"source": "post_release_before_lift", "door_geometry": geometry_record(geometry)})
+
+
+def _run_clearance_motion(*, scene, target, phase_id, contact_policy, make_runtime,
+                          planner_pool, output_dir, seed, planner_mode, details):
+    """使用原真机运动合同执行换位段；碰撞和执行检查保持原样。"""
     from gene_agent.motion.model import CollisionPolicy, MotionOperation, MotionRequest, PoseTarget
     from gene_agent.realworld.planning import prepare_plan_only_context
-    from gene_agent.realworld.scene import observed_tcp_pose
     from gene_agent.skills.library.door.sequence import DoorPhase
     from gene_agent.skills.runtime.planning import SkillStage
     from gene_agent.tasks.policies.microwave_task.planning.door_scene import export_observed_door_stage_scene
 
-    target = observed_tcp_pose(scene).copy()
-    reference = next((row.get("plan", {}).get("requested_tcp_pose_world")
-                      for row in handle_result.get("stages", ())
-                      if row.get("phase_id", "").endswith("_pregrasp")), None)
-    direction = (np.asarray(reference, dtype=float)[:2, 3] - target[:2, 3]
-                 if reference is not None else -target[:2, 2])
-    length = float(np.linalg.norm(direction))
-    if length <= 1e-8:
-        direction = np.array([1., 0.])
-        length = 1.
-    target[:2, 3] += .05 * direction / length
-    phase_id = "handle_pull/08_retreat_outward"
     group = scene["snapshot"]["active_group"]
     phase = DoorPhase(phase_id, "push_open", "retreat", target,
         float(scene["provenance"]["door_angle_rad"]),
-        float(scene["provenance"]["gripper_widths_m"][group]), "linear_tcp", "door_contact")
+        float(scene["provenance"]["gripper_widths_m"][group]), "linear_tcp", contact_policy)
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     stage_scene = export_observed_door_stage_scene(scene, phase, output_dir=output)
-    last_plan = next((row["plan"] for row in reversed(handle_result.get("stages", ()))
-                      if row.get("plan")), {})
-    mode = PlannerMode(planner_mode or last_plan.get("planner_mode") or PlannerMode.CUDA_GRAPH_BENCHMARK)
+    mode = PlannerMode(planner_mode or PlannerMode.CUDA_GRAPH_BENCHMARK)
     context = prepare_plan_only_context(stage_scene, group=group, planner_pool=planner_pool,
                                         seed=seed, planner_mode=mode)
     request = MotionRequest(f"{phase_id}:{stage_scene['snapshot']['snapshot_sha256'][:12]}",
@@ -426,7 +447,7 @@ def _run_pre_lift_retreat(*, scene, handle_result, make_runtime,
         seed=seed, planner_mode=mode)
     planned = context["planner"].plan(request)
     stage = SkillStage(phase_id, "planned" if planned.success else "failed",
-                       request.target, request, planned, {"source": "post_release_before_lift"})
+                       request.target, request, planned, details)
     execution = (make_runtime(stage_scene["snapshot"]["snapshot_sha256"]).run_motion_stage(
         stage, execute=True) if planned.success else {})
     report = {"phase_id": phase_id, "success": bool(execution.get("success")),
@@ -435,6 +456,42 @@ def _run_pre_lift_retreat(*, scene, handle_result, make_runtime,
     (output / "transition_result.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return report
+
+
+def _run_open_door_wrap(*, scene, inner_target, observe_collision_scene, make_runtime,
+                        planner_pool, output_dir, seed, planner_mode):
+    """外侧绕过门的自由边后进入内侧，不穿门、不追加视觉关键帧。"""
+    from gene_agent.realworld.scene import observed_tcp_pose
+    from .door_clearance import door_wrap_poses, geometry_record
+
+    waypoints, geometry = door_wrap_poses(scene, observed_tcp_pose(scene), inner_target)
+    output = Path(output_dir); output.mkdir(parents=True, exist_ok=True)
+    report = {"success": True, "stages": [], "first_failure": None,
+              "door_geometry": geometry_record(geometry),
+              "waypoints_tcp_world": [pose.tolist() for pose in waypoints],
+              "inner_target_tcp_world": np.asarray(inner_target).tolist()}
+    for name, target in zip(("outside_edge", "inside_edge"), waypoints):
+        if np.linalg.norm(observed_tcp_pose(scene)[:3, 3] - target[:3, 3]) <= 1e-8:
+            continue  # 已在该过渡点，不发零距离直线请求。
+        phase_id = f"push_open/reposition_{name}"
+        step = _run_clearance_motion(
+            scene=scene, target=target, phase_id=phase_id, contact_policy="avoid_door",
+            make_runtime=make_runtime, planner_pool=planner_pool,
+            output_dir=output / name, seed=seed, planner_mode=planner_mode,
+            details={"source": "handle_to_push_free_edge_wrap"})
+        report["stages"].append(step)
+        if not step["success"]:
+            failure = step.get("execution", {}).get("failure") or {}
+            planned_failure = (step.get("plan", {}).get("result") or {}).get("failure") or {}
+            report.update(success=False, first_failure={
+                "phase_id": phase_id,
+                "code": failure.get("code") or planned_failure.get("kind") or "door_wrap_failed",
+                "message": failure.get("message") or planned_failure.get("summary") or "绕门换位未完成"})
+            break
+        scene = observe_collision_scene()  # 原SDK/FK更新，不触发SAM3/FoundationPose。
+    (output / "transition_result.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return report, scene
 
 
 def run_observed_door_subtask(
@@ -492,6 +549,7 @@ def run_observed_door_subtask(
             max_door_angle_error_rad=max_door_angle_error_rad,
             seed=seed, planner_mode=planner_mode,
             handle_grasp_force=handle_grasp_force,
+            wrap_open_handoff=bool(execute and skill_id == "push_open"),
         )
         rows.append({"skill_id": skill_id, "success": skill["success"],
                      "status": skill["status"],

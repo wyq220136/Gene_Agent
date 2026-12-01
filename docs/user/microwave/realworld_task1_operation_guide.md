@@ -812,3 +812,9 @@ data/task_1/realworld/door_strategy.json 与 operation_strategy.json；
 仅推门流程的 contact、push_*、retreat/retract_* 显式启用路径形状复核：横向偏离 1 cm、越界 1 cm；按 AffordToolAct 不检查单步和累计反向移动。pre_contact 普通接近不启用。
 
 日志中 linear_path_validation_enabled 与 linear_path_limits 记录本阶段实际设置，未启用的形状门限为 null；不再统一写成5mm。仿真默认策略保持原样。
+
+### 拉门到内侧推门的换位方向
+
+开门任务在松爪后先沿当前门板外法向水平退5cm，再在退后位置完成原来的上抬。外侧用门板与柜内地板的相对位置确定，不再朝旧预抓取点移动。进入内侧推门前，先到把手所在自由边外延8cm的外侧过渡点，再绕过自由边到内侧过渡点，最后接原有Knowledge选出的内侧pre_contact和推门动作；不穿过门板或绕铰链端。
+
+该换位仅用于已执行handle_pull后的push_open交接；关门与独立推门Skill不额外绕行。起始离门段沿用原有接触策略；后续绕门段把门板作为碰撞障碍。每段后读取原有SDK/FK终态，不增加视觉关键帧或精度门限。`pre_lift_retreat/transition_result.json`记录离门目标和外法向；`push_open/door_wrap/transition_result.json`记录两个绕门目标和各段真实规划/执行结果。路线需要本轮真机规划及实际执行验证，旧日志回放不会自动变成新轨迹。

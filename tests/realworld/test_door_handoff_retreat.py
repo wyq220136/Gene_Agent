@@ -10,6 +10,20 @@ from gene_agent.motion.model import (JointState, JointTrajectory, PlanningSceneR
 from gene_agent.skills.runtime.planning import SkillStage
 from gene_agent.skills.library.door.sequence import DoorPhase
 from gene_agent.realworld.microwave import door
+from gene_agent.realworld.microwave.door_clearance import (
+    opened_door_geometry, outward_retreat_pose, door_wrap_poses)
+
+
+def _door_records():
+    records = []
+    for name, position, size in (
+        ('microwave_door_panel_collision', [.25, .3, .15], [.18, .008, .11]),
+        ('microwave_floor_collision', [.25, .5, .02], [.18, .14, .01]),
+        ('microwave_handle_grip_collision', [.40, .3, .15], [.007, .006, .08]),
+    ):
+        pose = np.eye(4); pose[:3, 3] = position
+        records.append(dict(geom_name=name, T_world_geom=pose.tolist(), geom_size=size))
+    return records
 
 
 @pytest.mark.parametrize('mode,success',[(None,True),('development',True),(None,False)])
@@ -18,7 +32,7 @@ def test_handoff_uses_real_motion_types_and_runtime_signature(tmp_path,monkeypat
     import gene_agent.tasks.policies.microwave_task.planning.door_scene as scenes
     tcp=np.eye(4);tcp[:3,:3]=np.diag([1.,-1.,-1.]);tcp[:3,3]=[.25,.3,.18]
     reference=tcp.copy();reference[:3,3]=[.4,.2,.19]
-    scene={'snapshot':{'active_group':'right','snapshot_sha256':'source'},
+    scene={'snapshot':{'active_group':'right','snapshot_sha256':'source','records':_door_records()},
            'provenance':{'tcp_poses_world':{'right':tcp.tolist()},
                          'gripper_widths_m':{'right':.0792},'door_angle_rad':.5}}
     before=deepcopy(scene)
@@ -42,6 +56,7 @@ def test_handoff_uses_real_motion_types_and_runtime_signature(tmp_path,monkeypat
         target=request.target.matrix
         assert target[2,3]==tcp[2,3]
         assert np.isclose(np.linalg.norm(target[:2,3]-tcp[:2,3]),.05)
+        np.testing.assert_allclose(target[:2,3]-tcp[:2,3],[0.,-.05])
         np.testing.assert_array_equal(target[:3,:3],tcp[:3,:3])
         received.append(request);events.append('plan')
         return MotionResult(request.request_id,request.operation,success,'curobo',resolved,.1,
@@ -73,12 +88,75 @@ def test_handoff_uses_real_motion_types_and_runtime_signature(tmp_path,monkeypat
     assert scene==before
 
 
+@pytest.mark.parametrize('angle',[0., .5, -1.2, np.pi])
+def test_retreat_and_wrap_follow_current_door_not_world_or_pregrasp(angle):
+    records = _door_records()
+    c, s = np.cos(angle), np.sin(angle)
+    transform = np.eye(4); transform[:2,:2] = [[c,-s],[s,c]]
+    transform[:3,3] = [.3,-.2,.1]
+    for row in records:
+        row['T_world_geom'] = (transform @ row['T_world_geom']).tolist()
+    scene = {'snapshot':{'records':records}}
+    before = deepcopy(scene)
+    tcp = np.eye(4); tcp[:3,3] = [.4,.29,.2]; tcp = transform @ tcp
+    inner = np.eye(4); inner[:3,3] = [.38,.35,.21]; inner = transform @ inner
+    outward, geometry = outward_retreat_pose(scene,tcp)
+    n, tangent = geometry['outward_xy'], geometry['toward_free_edge_xy']
+    assert np.dot(outward[:2,3]-tcp[:2,3],n) == pytest.approx(.05)
+    assert np.dot(n,np.asarray(records[1]['T_world_geom'])[:2,3]-geometry['center_xy']) < 0.
+    waypoints, _ = door_wrap_poses(scene,outward,inner)
+    outer, inside = waypoints
+    assert np.dot(outer[:2,3]-geometry['center_xy'],n) >= .08-1e-12
+    assert np.dot(inside[:2,3]-geometry['center_xy'],n) <= -.08+1e-12
+    # 跨越门板平面的整段均在自由边之外8cm，不穿过门板。
+    for alpha in np.linspace(0.,1.,11):
+        point = (1-alpha)*outer[:2,3]+alpha*inside[:2,3]
+        assert np.dot(point-geometry['free_edge_xy'],tangent) >= .08-1e-12
+    for target in (outward,*waypoints):
+        np.testing.assert_array_equal(target[:3,:3],tcp[:3,:3])
+        assert target[2,3] == tcp[2,3]
+    assert scene == before
+
+
+@pytest.mark.parametrize('failed_step',[None,0,1])
+def test_wrap_uses_measured_start_after_each_segment_without_visual_hooks(tmp_path,monkeypatch,failed_step):
+    tcp = np.eye(4); tcp[:3,3] = [.4,.25,.2]
+    inner = tcp.copy(); inner[:3,3] = [.38,.35,.21]
+    def observed(pose,revision):
+        return {'snapshot':{'records':_door_records(),'snapshot_sha256':str(revision)},
+                'provenance':{'tcp_poses_world':{'right':pose.tolist()}},}
+    initial = observed(tcp,0); initial['snapshot']['active_group']='right'
+    pending = []; calls = []; hooks=[]
+    def run(**kwargs):
+        index = len(calls)
+        assert kwargs['scene']['snapshot']['snapshot_sha256'] == str(index)
+        assert kwargs['contact_policy'] == 'avoid_door'
+        calls.append(kwargs)
+        if index == failed_step:
+            return {'success':False,'execution':{'failure':{'code':'blocked','message':'blocked'}}}
+        next_scene = observed(kwargs['target'],index+1)
+        next_scene['snapshot']['active_group']='right'; pending.append(next_scene)
+        return {'success':True}
+    def observe(): return pending.pop(0)
+    observe.after_door_phase=lambda *_:hooks.append('unexpected_visual_keyframe')
+    monkeypatch.setattr(door,'_run_clearance_motion',run)
+    report, actual = door._run_open_door_wrap(scene=initial,inner_target=inner,
+        observe_collision_scene=observe,make_runtime=None,planner_pool=None,
+        output_dir=tmp_path,seed=123,planner_mode=None)
+    assert report['success'] is (failed_step is None)
+    assert len(calls) == (2 if failed_step is None else failed_step+1)
+    assert actual['snapshot']['snapshot_sha256'] == str(2 if failed_step is None else failed_step)
+    assert not hooks and not pending
+    if failed_step is not None: assert report['first_failure']['code']=='blocked'
+
+
 def test_finished_subtask_does_not_repeat_retreat(tmp_path,monkeypatch):
     events=[];observations=[]
     def observe():
         value={'frame':len(observations)};observations.append(value);return value
     observe.after_door_phase=lambda phase:events.append(phase)
     def skill(**kwargs):
+        assert kwargs['wrap_open_handoff'] is (kwargs['skill_id']=='push_open')
         kwargs['observe_collision_scene']()
         events.append(kwargs['skill_id']+'_complete')
         return {'success':True,'status':'executed','postcondition':{
