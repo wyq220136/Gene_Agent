@@ -418,11 +418,11 @@ def run_observed_door_skill(
 
 def _run_pre_lift_retreat(*, scene, handle_result, make_runtime,
                                 planner_pool, output_dir, seed, planner_mode):
-    """松爪后朝机器人基座水平后撤，首个规划成功即执行。"""
+    """松爪后沿门板向外法向撤离，首个规划成功即执行。"""
     from gene_agent.realworld.scene import observed_tcp_pose
-    from .door_clearance import base_retreat_candidates, geometry_record
+    from .door_clearance import outward_retreat_candidates, geometry_record
 
-    candidates, geometry = base_retreat_candidates(scene, observed_tcp_pose(scene))
+    candidates, geometry = outward_retreat_candidates(scene, observed_tcp_pose(scene))
     last_plan = next((row["plan"] for row in reversed(handle_result.get("stages", ()))
                       if row.get("plan")), {})
     return _run_clearance_motion(
