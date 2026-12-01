@@ -47,44 +47,6 @@ _DEFAULT_CONFIG = _ROOT / "data/task_1/realworld/door_strategy.json"
 _SKILLS = frozenset({"handle_pull", "push_open", "push_close"})
 
 
-def _with_handle_release_clearance(phases):
-    """真机松爪后先水平外退，再抬离；不把近竖直的 TCP -Z 当作后退。
-
-    门外侧方向沿用 AffordToolAct 的 make_clearance_intermediate_pose：
-    优先取 pregrasp 相对松手位置的水平向量。主动拆成两段，避免门受重力
-    回贴时夹爪一直沿门板上抽；保留原撤离姿态和抬升量，不增加物体重感知。
-    """
-    phases = tuple(phases)
-    if not any(phase.skill_id == "handle_pull" for phase in phases):
-        return phases
-    release = next(phase for phase in phases if phase.name == "release")
-    pregrasp = next(phase for phase in phases if phase.name == "pregrasp")
-    direction = pregrasp.tcp_pose_world[:2, 3] - release.tcp_pose_world[:2, 3]
-    length = float(np.linalg.norm(direction))
-    if length <= 1e-8:
-        direction = -release.tcp_pose_world[:2, 2]
-        length = float(np.linalg.norm(direction))
-    if length <= 1e-8:
-        direction = np.array([1., 0.])
-        length = 1.
-    offset = .05 * direction / length
-    result = []
-    for phase in phases:
-        if phase.skill_id != "handle_pull" or phase.name != "retreat":
-            result.append(phase)
-            continue
-        outward = release.tcp_pose_world.copy()
-        outward[:2, 3] += offset
-        clearance = phase.tcp_pose_world.copy()
-        clearance[:2, 3] += offset
-        result.append(replace(phase, tcp_pose_world=outward))
-        index = int(phase.phase_id.split("/")[1].split("_")[0]) + 1
-        result.append(replace(phase,
-            phase_id=f"handle_pull/{index:02d}_retract_up", name="retract_up",
-            tcp_pose_world=clearance))
-    return tuple(result)
-
-
 def _microwave_anchor(collision_scene: dict) -> dict:
     """固定门 Skill 目标所依赖的微波炉刚体 pose 与资产版本。"""
     snapshot = collision_scene["snapshot"]
@@ -231,8 +193,6 @@ def build_observed_door_skill_targets(
         push_open=knowledge if skill_id == "push_open" else None,
         push_close=knowledge if skill_id == "push_close" else None,
     )
-    if skill_id == "handle_pull":
-        phases = _with_handle_release_clearance(phases)
     phases = tuple(replace(phase, gripper_width_m=bounded_opening_width(
         phase.gripper_width_m, maximum_width)) for phase in phases)
     return {

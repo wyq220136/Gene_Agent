@@ -898,6 +898,8 @@ def test_post_contact_wait_happens_before_next_capture_once(prepared_no_knob):
 
 def test_handle_to_push_handoff_requests_post_contact_refresh(tmp_path, monkeypatch):
     from gene_agent.realworld.microwave import door
+    monkeypatch.setattr(door, "_run_handle_to_push_retreat",
+                        lambda **kwargs: {"success": True, "status": "executed"})
     events=[]
     def observer(): pytest.fail("handoff must schedule, not duplicate capture")
     observer.after_door_phase=lambda phase:events.append(phase)

@@ -359,6 +359,57 @@ def run_observed_door_skill(
         return save()
 
 
+def _run_handle_to_push_retreat(*, scene, handle_result, make_runtime,
+                                planner_pool, output_dir, seed, planner_mode):
+    """仅处理已完成拉门到即将推门的交接：保持当前姿态水平外退5cm。"""
+    from gene_agent.motion.model import CollisionPolicy, MotionOperation, MotionRequest, PoseTarget
+    from gene_agent.realworld.planning import prepare_plan_only_context
+    from gene_agent.realworld.scene import observed_tcp_pose
+    from gene_agent.skills.library.door.sequence import DoorPhase
+    from gene_agent.skills.runtime.planning import SkillStage
+    from gene_agent.tasks.policies.microwave_task.planning.door_scene import export_observed_door_stage_scene
+
+    target = observed_tcp_pose(scene).copy()
+    reference = next((row.get("plan", {}).get("requested_tcp_pose_world")
+                      for row in handle_result.get("stages", ())
+                      if row.get("phase_id", "").endswith("_pregrasp")), None)
+    direction = (np.asarray(reference, dtype=float)[:2, 3] - target[:2, 3]
+                 if reference is not None else -target[:2, 2])
+    length = float(np.linalg.norm(direction))
+    if length <= 1e-8:
+        direction = np.array([1., 0.])
+        length = 1.
+    target[:2, 3] += .05 * direction / length
+    phase_id = "handle_to_push/retreat"
+    group = scene["snapshot"]["active_group"]
+    phase = DoorPhase(phase_id, "push_open", "retreat", target,
+        float(scene["provenance"]["door_angle_rad"]),
+        float(scene["provenance"]["gripper_widths_m"][group]), "linear_tcp", "door_contact")
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    stage_scene = export_observed_door_stage_scene(scene, phase, output_dir=output)
+    last_plan = next((row["plan"] for row in reversed(handle_result.get("stages", ()))
+                      if row.get("plan")), {})
+    mode = PlannerMode(planner_mode or last_plan.get("planner_mode") or PlannerMode.CUDA_GRAPH_BENCHMARK)
+    context = prepare_plan_only_context(stage_scene, group=group, planner_pool=planner_pool,
+                                        seed=seed, planner_mode=mode)
+    request = MotionRequest(f"{phase_id}:{stage_scene['snapshot']['snapshot_sha256'][:12]}",
+        MotionOperation.LINEAR_TCP, group, context["start"],
+        PoseTarget("world_tcp", target), context["scene"], CollisionPolicy(),
+        seed=seed, planner_mode=mode)
+    planned = context["planner"].plan(request)
+    stage = SkillStage(phase_id, "planned" if planned.success else "failed",
+                       request.target, request, planned, {"source": "handle_to_push_transition"})
+    execution = (make_runtime(stage_scene["snapshot"]["snapshot_sha256"]).run_motion_stage(
+        stage, execute=True) if planned.success else {})
+    report = {"phase_id": phase_id, "success": bool(execution.get("success")),
+              "status": execution.get("status", "failed"), "plan": stage.to_dict(),
+              "execution": execution}
+    (output / "transition_result.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return report
+
+
 def run_observed_door_subtask(
     *, part: str,
     observe_collision_scene: Callable[[], dict],
@@ -398,10 +449,22 @@ def run_observed_door_subtask(
         )
         return result
 
+    # 保存单Skill最后一次既有观测，不额外取帧或重感知。
+    last_scene = None
+    def observe_for_skill():
+        nonlocal last_scene
+        last_scene = observe_collision_scene()
+        return last_scene
+    from .operation_perception import forward_observation_hooks
+    skill_observer = observe_collision_scene
+    if part == "open" and execute:
+        forward_observation_hooks(observe_collision_scene, observe_for_skill)
+        skill_observer = observe_for_skill
+
     for skill_id in skill_order:
         skill = run_observed_door_skill(
             skill_id=skill_id,
-            observe_collision_scene=observe_collision_scene,
+            observe_collision_scene=skill_observer,
             make_runtime=make_runtime,
             planner_pool=planner_pool,
             output_dir=output / skill_id,
@@ -437,6 +500,18 @@ def run_observed_door_subtask(
             })
             return save()
         if execute and skill_id == "handle_pull":
+            # 第一阶段已经执行并通过原后置判据；这里只加两Skill之间的一次退让。
+            transition = _run_handle_to_push_retreat(
+                scene=last_scene, handle_result=skill, make_runtime=make_runtime,
+                planner_pool=planner_pool, output_dir=output / "handle_to_push_retreat",
+                seed=seed, planner_mode=planner_mode)
+            result["handle_to_push_retreat"] = transition
+            if not transition["success"]:
+                result.update(status="failed", first_failure={
+                    "phase_id": transition["phase_id"], "code": "handoff_retreat_failed",
+                    "message": "拉门到推门之间的退让规划或执行未完成",
+                })
+                return save()
             from .operation_perception import after_door_observation_phase
             after_door_observation_phase(observe_collision_scene, "post_contact")
     result.update(success=True, status="executed")
