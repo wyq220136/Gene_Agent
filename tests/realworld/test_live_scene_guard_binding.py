@@ -7,6 +7,7 @@ import numpy as np
 from gene_agent.motion.model import JointState
 from gene_agent.realworld.runtime import RealWorldRuntime
 from gene_agent.realworld.scene_drift import SceneDriftLimits, bind_live_scene_guard
+from gene_agent.feedback.realworld_progress import trace_runtime
 
 
 NAMES = tuple(f"right_joint_{index}" for index in range(1, 8))
@@ -81,7 +82,7 @@ def _inputs(bowl_x):
         )
 
     observe, runtime_factory = bind_live_scene_guard(
-        lambda: next(scenes), make_runtime, limits=LIMITS,
+        lambda: next(scenes), lambda snapshot:trace_runtime(make_runtime(snapshot)), limits=LIMITS,
     )
     return observe, runtime_factory, gripper
 
@@ -184,9 +185,9 @@ def test_guard_forwards_interaction_hook_to_runtime_once():
         return _scene(next(frames))
     raw_observe.before_interaction = lambda stage, kind: events.append((stage, kind))
     def make_runtime(snapshot_hash):
-        return RealWorldRuntime(Robot(), scene_snapshot_sha256=snapshot_hash,
+        return trace_runtime(RealWorldRuntime(Robot(), scene_snapshot_sha256=snapshot_hash,
             max_start_error_rad=.02, tcp_height_fn=lambda _: .2, min_tcp_z_m=.08,
-            gripper=Gripper(), before_interaction=raw_observe.before_interaction)
+            gripper=Gripper(), before_interaction=raw_observe.before_interaction))
     observe, factory = bind_live_scene_guard(raw_observe, make_runtime, limits=LIMITS)
     assert observe.before_interaction == raw_observe.before_interaction
     observe()

@@ -103,7 +103,10 @@ class FailureOnlyCuroboLogs:
                     snapshot=requests[0].scene.snapshot_sha256,
                     claim='请求数不是独立抓取候选数；完整详情仍按终态失败策略保存')
             except Exception as error:
-                self.recorder.record_error('planning_batch_progress', error)
+                try:
+                    self.recorder.record_error('planning_batch_progress', error)
+                except Exception:
+                    pass
         if not any(not result.success for result in results):
             return results
         snapshot = deepcopy(getattr(planner, "diagnostic_snapshot", {}))

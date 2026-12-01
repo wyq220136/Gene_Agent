@@ -696,8 +696,7 @@ def run_site(config: dict, *, subtask: str, output_dir: str | Path,
         speed = config["runtime"]
 
         def make_runtime(snapshot_sha256: str) -> RealWorldRuntime:
-            from gene_agent.feedback.realworld_progress import TracedRuntime
-            return TracedRuntime(RealWorldRuntime(
+            runtime = RealWorldRuntime(
                 robots[group], gripper=grippers[group],
                 scene_snapshot_sha256=snapshot_sha256,
                 before_interaction=getattr(observer, "before_interaction", None),
@@ -709,7 +708,16 @@ def run_site(config: dict, *, subtask: str, output_dir: str | Path,
                 max_tcp_speed_mps=speed["max_tcp_speed_mps"],
                 canfd_frequency_hz=speed["canfd_frequency_hz"],
                 tcp_speed_mps=speed.get("tcp_speed_mps"),
-            ))
+            )
+            try:
+                from gene_agent.feedback.realworld_progress import trace_runtime
+                trace_runtime(runtime)
+            except Exception as error:
+                try:
+                    diagnostics.record_error('runtime_progress', error)
+                except Exception:
+                    pass
+            return runtime
 
         pool = CuroboPlannerPool(
             planner_factory=create_planner,

@@ -6,13 +6,26 @@ import time
 
 
 def emit(kind, **fields):
-    from gene_agent.motion.recording import current_motion_recording
-    recorder = current_motion_recording()
-    if recorder is not None and hasattr(recorder, 'progress'):
-        try:
+    recorder = None
+    try:
+        from gene_agent.motion.recording import current_motion_recording
+        recorder = current_motion_recording()
+        if recorder is not None and hasattr(recorder, 'progress'):
             recorder.progress(kind, **fields)
-        except Exception as error:
-            recorder.record_error('progress', error)
+    except Exception as error:
+        try:
+            if recorder is not None:
+                recorder.record_error('progress', error)
+        except Exception:
+            pass
+
+
+def emit_lazy(kind, fields):
+    """日志字段的提取也属于旁路，不能在调用 emit 前抛错中止任务。"""
+    try:
+        emit(kind, **fields())
+    except Exception as error:
+        emit('diagnostic_error', scope=kind, error=f'{type(error).__name__}: {error}')
 
 
 def observation_fields(scene):
@@ -40,36 +53,37 @@ def observation_fields(scene):
         frame_age_at_input_s=source.get('frame_age_at_input_s'), visual=visual)
 
 
-class TracedRuntime:
-    """仅包裹真实调用与返回值；失败和异常原样交回调用方。"""
-    def __init__(self, runtime):
-        object.__setattr__(self, 'runtime', runtime)
+def trace_runtime(runtime):
+    """在原 Runtime 实例上加日志；身份、类型和现场复核回调均保持原样。"""
+    from functools import wraps
 
-    def __setattr__(self, name, value):
-        if name == 'runtime':
-            object.__setattr__(self, name, value)
-        else:
-            setattr(self.runtime, name, value)
-
-    def __getattr__(self, name):
-        original = getattr(self.runtime, name)
-        if name not in {'run_motion_stage', 'run_gripper_stage', 'run_last_joint_stage'}:
-            return original
+    def traced(original, name):
+        @wraps(original)
         def call(stage, *args, **kwargs):
-            label = getattr(stage, 'name', stage)
             started = time.monotonic()
-            emit('execution_start', phase=str(label), method=name,
-                 execute=kwargs.get('execute', False), target_width_m=kwargs.get('target_width_m'),
-                 command_mode=kwargs.get('command_mode'))
+            emit_lazy('execution_start', lambda:dict(phase=str(getattr(stage,'name',stage)), method=name,
+                execute=kwargs.get('execute',False),target_width_m=kwargs.get('target_width_m'),
+                command_mode=kwargs.get('command_mode')))
             try:
                 result = original(stage, *args, **kwargs)
             except Exception as error:
-                emit('execution_exception', phase=str(label), error=f'{type(error).__name__}: {error}')
+                emit_lazy('execution_exception', lambda:dict(phase=str(getattr(stage,'name',stage)),
+                    error=f'{type(error).__name__}: {error}'))
+                # 继续传播原有硬件/执行异常；日志不能吞掉真实任务失败。
                 raise
-            emit('execution_result', phase=str(label), status=result.get('status'), success=result.get('success'),
-                 elapsed_s=time.monotonic()-started, record=result)
+            emit_lazy('execution_result', lambda:dict(phase=str(getattr(stage,'name',stage)),
+                status=result.get('status'),success=result.get('success'),elapsed_s=time.monotonic()-started,record=result))
             return result
+        call._realworld_progress_traced = True
         return call
+    try:
+        for name in ('run_motion_stage','run_gripper_stage','run_last_joint_stage'):
+            original = getattr(runtime,name,None)
+            if callable(original) and not getattr(original,'_realworld_progress_traced',False):
+                setattr(runtime,name,traced(original,name))
+    except Exception as error:
+        emit('diagnostic_error',scope='trace_runtime',error=f'{type(error).__name__}: {error}')
+    return runtime
 
 
 def stage_failure_evidence(root, report=None):

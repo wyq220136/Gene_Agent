@@ -152,24 +152,28 @@ class RealworldRunDiagnostics:
         self.stack = ExitStack()
         self.stack.enter_context(motion_recording(self))
         try:
-            import subprocess
-            project = Path(__file__).resolve().parents[2]
-            files = ('gene_agent/realworld/microwave/door_plane.py',
-                     'gene_agent/realworld/microwave/door_planning.py',
-                     'gene_agent/realworld/microwave/operation_perception.py',
-                     'gene_agent/knowledge/operation/handle_pull.py',
-                     'gene_agent/visualization/grasp_tuner/microwave_scene.py',
-                     'tools/run/run_microwave_task1_realworld.py',
-                     'gene_agent/motion/curobo/core.py', 'gene_agent/feedback/realworld_progress.py')
-            identity = {'project_root': str(project), 'python': sys.executable,
-                        'file_sha256': {name:hashlib.sha256((project/name).read_bytes()).hexdigest()
-                                        for name in files if (project/name).is_file()}}
+            identity = {'git_commit': None}
             try:
-                commit = subprocess.run(['git','rev-parse','HEAD'],cwd=project,capture_output=True,text=True,timeout=2)
-                identity['git_commit'] = commit.stdout.strip() if commit.returncode == 0 else None
-            except (OSError, subprocess.TimeoutExpired):
-                identity['git_commit'] = None
-            write_json(self.root/'code_identity.json',identity)
+                import subprocess
+                project = Path(__file__).resolve().parents[2]
+                files = ('gene_agent/realworld/microwave/door_plane.py',
+                         'gene_agent/realworld/microwave/door_planning.py',
+                         'gene_agent/realworld/microwave/operation_perception.py',
+                         'gene_agent/knowledge/operation/handle_pull.py',
+                         'gene_agent/visualization/grasp_tuner/microwave_scene.py',
+                         'tools/run/run_microwave_task1_realworld.py',
+                         'gene_agent/motion/curobo/core.py', 'gene_agent/feedback/realworld_progress.py')
+                identity.update(project_root=str(project),python=sys.executable,
+                    file_sha256={name:hashlib.sha256((project/name).read_bytes()).hexdigest()
+                                 for name in files if (project/name).is_file()})
+                try:
+                    commit = subprocess.run(['git','rev-parse','HEAD'],cwd=project,capture_output=True,text=True,timeout=2)
+                    identity['git_commit'] = commit.stdout.strip() if commit.returncode == 0 else None
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                write_json(self.root/'code_identity.json',identity)
+            except Exception as identity_error:
+                self.record_error('code_identity',identity_error)
             write_json(self.root / "diagnostic_manifest.json", dict(schema_version=1,
                 options=self.options, metadata=self.metadata,
                 initial_scene_ref="initial_scene/manifest.json", events_ref="events.jsonl",
@@ -191,6 +195,12 @@ class RealworldRunDiagnostics:
 
     def progress(self, kind, **fields):
         """即时终端摘要和 JSONL 使用同一事件，诊断 IO 失败不改变任务结果。"""
+        try:
+            return self._progress(kind, **fields)
+        except Exception as error:
+            self.record_error('progress', error)
+
+    def _progress(self, kind, **fields):
         self._progress_sequence += 1
         elapsed = time.monotonic()-self._progress_started
         event = dict(schema_version=1, sequence=self._progress_sequence,
@@ -288,7 +298,7 @@ class RealworldRunDiagnostics:
         self.errors.append(dict(scope=scope, error=f"{type(error).__name__}: {error}"))
         try:
             write_json(self.root / "diagnostic_errors.json", self.errors)
-        except OSError:
+        except Exception:
             pass
 
     @timed_runtime_call("diagnostics")
@@ -333,8 +343,11 @@ class RealworldRunDiagnostics:
                     scene = observe(gripper_width_overrides=gripper_width_overrides)
             with measure_runtime("diagnostics", "capture_initial_scene"):
                 self.capture_initial(scene)
-            from .realworld_progress import observation_fields
-            self.progress('observation', **observation_fields(scene))
+            try:
+                from .realworld_progress import observation_fields
+                self.progress('observation', **observation_fields(scene))
+            except Exception as error:
+                self.record_error('observation_progress', error)
             return scene
         from gene_agent.realworld.microwave.operation_perception import forward_observation_hooks
         forward_observation_hooks(observe, recorded)
@@ -545,9 +558,15 @@ def inspect_realworld_run(root, *, candidate=None, stage=None):
     exception = json.loads(exception_path.read_text()) if exception_path.is_file() else None
     recording_path = root / "diagnostic_errors.json"
     recording_errors = json.loads(recording_path.read_text()) if recording_path.is_file() else []
-    from .realworld_progress import stage_failure_evidence, executed_prefix
+    planning_failures, phase_execution = [], []
+    try:
+        from .realworld_progress import stage_failure_evidence, executed_prefix
+        planning_failures = stage_failure_evidence(root)
+        phase_execution = executed_prefix(root)
+    except Exception as error:
+        errors.append(f'optional_stage_evidence: {type(error).__name__}: {error}')
     return dict(schema_version=1, root=str(root), events=events, inventories=inventories,
-        planning_failures=stage_failure_evidence(root), phase_execution=executed_prefix(root),
+        planning_failures=planning_failures, phase_execution=phase_execution,
         exception=exception, recording_errors=recording_errors,
         terminal_reports=terminal_reports, operation_failures=operation_failures,
         task_result_coverage="available" if terminal_reports else "not_recorded; planning success is not task success",
@@ -648,7 +667,10 @@ def print_realworld_console_summary(root, report, *, subtask, execute, collision
                       f"--run {shlex.quote(str(root))} --follow --host 127.0.0.1 --port 8120 "
                       f"--capture-output {shlex.quote(str(root/'diagnosis/viser_captures'))}")
     from .realworld_progress import executed_prefix, stage_failure_evidence, print_failure_evidence
-    prefix = executed_prefix(root)
+    try:
+        prefix = executed_prefix(root)
+    except Exception:
+        prefix = []
     print("\n" + "=" * 78, flush=True)
     print("[task] 真机运行摘要", flush=True)
     mode = "execute" if execute else "plan_only" if plan_only else "preflight"
@@ -688,8 +710,11 @@ def print_realworld_console_summary(root, report, *, subtask, execute, collision
     if first_failure:
         print(f"[failure] code={first_failure.get('code', first_failure.get('kind'))}", flush=True)
         print(f"[failure] {first_failure.get('message') or first_failure.get('summary')}", flush=True)
-    for evidence in stage_failure_evidence(root, report):
-        print_failure_evidence(evidence)
+    try:
+        for evidence in stage_failure_evidence(root, report):
+            print_failure_evidence(evidence)
+    except Exception as error:
+        print(f'[diagnostics] 补充摘要未完成：{type(error).__name__}: {error}',flush=True)
     print(f"[evidence] 逐阶段文本={root / 'progress.log'}；结构化事件={root / 'progress.jsonl'}", flush=True)
     print(f"[evidence] {root / 'failure_analysis.json'}", flush=True)
     print(f"[evidence] {root / 'initial_scene/manifest.json'}", flush=True)

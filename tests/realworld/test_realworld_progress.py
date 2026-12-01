@@ -51,9 +51,10 @@ def test_runtime_wrapper_preserves_result_and_execution_flag(monkeypatch):
         def run_motion_stage(self,stage,*,execute=False):
             assert execute is False
             return result
-    wrapped=module.TracedRuntime(Runtime())
+    original=Runtime()
+    wrapped=module.trace_runtime(original)
     wrapped.pre_execute_scene_check = 'preserved forwarding'
-    assert wrapped.runtime.pre_execute_scene_check == 'preserved forwarding'
+    assert original.pre_execute_scene_check == 'preserved forwarding'
     assert wrapped.run_motion_stage(SimpleNamespace(name='move'),execute=False) is result
     assert events[0][1]['execute'] is False
     assert events[-1][1]['status']=='validated'
@@ -65,7 +66,7 @@ def test_runtime_wrapper_does_not_swallow_hardware_exception(monkeypatch):
     class Runtime:
         def run_gripper_stage(self,*args,**kwargs): raise RuntimeError('original hardware error')
     with pytest.raises(RuntimeError,match='original hardware error'):
-        module.TracedRuntime(Runtime()).run_gripper_stage('close',execute=True)
+        module.trace_runtime(Runtime()).run_gripper_stage('close',execute=True)
     assert events==['execution_start','execution_exception']
 
 
