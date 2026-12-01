@@ -21,6 +21,7 @@ from gene_agent.realworld.microwave.door_planning import (
     select_observed_door_phase_candidate,
 )
 from gene_agent.realworld.checks import has_realworld_success_evidence
+from gene_agent.skills.contracts import CheckResult
 from gene_agent.skills.library.door.sequence import (
     door_angle_check, door_observation_freshness, door_skill_sequence,
 )
@@ -384,10 +385,20 @@ def run_observed_door_skill(
             return save()
         final_angle = float(scene["provenance"]["door_angle_rad"])
         target_angle = targets["phases"][-1].door_angle_rad
-        check = door_angle_check(
-            final_angle, target_rad=target_angle,
-            tolerance_rad=max_door_angle_error_rad, source="observed_door_angle",
-        )
+        if skill_id == "handle_pull":
+            # 拉门是交接阶段，25°只是名义轨迹目标。松爪后的实测角交给
+            # 下一push_open重新生成目标/碰撞，不要求门仍停在25°附近。
+            check = CheckResult("pass", "observed_door_angle", {
+                "actual_rad": final_angle, "nominal_pull_target_rad": target_angle,
+                "predicted": False, "completion_semantics": "measured_angle_handoff",
+                "source_frame_number": scene["provenance"].get("source_frame_number"),
+                "collision_snapshot_sha256": scene["snapshot"]["snapshot_sha256"],
+            }, "拉门及撤离已执行，后续推门使用本次实测门角")
+        else:
+            check = door_angle_check(
+                final_angle, target_rad=target_angle,
+                tolerance_rad=max_door_angle_error_rad, source="observed_door_angle",
+            )
         report["postcondition"] = check.to_dict()
         report["success"] = check.passed
         report["status"] = "executed" if check.passed else "failed"

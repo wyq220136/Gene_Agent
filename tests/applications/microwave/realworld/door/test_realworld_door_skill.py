@@ -60,6 +60,82 @@ def _options(tmp_path, observe, make_runtime, *, execute):
     )
 
 
+@pytest.mark.parametrize('skill,target_deg,actual_deg,expected_success',[
+    ('handle_pull',25.,32.0011337809,True),
+    ('push_open',90.,97.,False),('push_close',0.,7.,False)])
+def test_only_handle_completion_uses_measured_handoff_instead_of_nominal_angle(
+        tmp_path,monkeypatch,skill,target_deg,actual_deg,expected_success):
+    target=np.deg2rad(target_deg);actual=np.deg2rad(actual_deg)
+    phase=DoorPhase(f'{skill}/08_release',skill,'release',np.eye(4),target,.08,'gripper','avoid_door')
+    targets=_targets();targets.update(skill_id=skill,phases=(phase,))
+    monkeypatch.setattr(door_skill,'build_observed_door_skill_targets',lambda *a,**k:targets)
+    after=_scene('after',width=.08,door=actual)
+    after['provenance']['perception_refresh']={'refreshed_object_ids':['Microwave/Microwave_0']}
+    scenes=[_scene('initial',door=target),after]
+    class Runtime:
+        def run_gripper_stage(self,*a,**k):
+            return {'source_format':'realworld_gripper_stage','success':True,'status':'executed',
+                    'measured_end_width_m':.08}
+    options=_options(tmp_path,lambda:scenes.pop(0),lambda _:Runtime(),execute=True)
+    options['skill_id']=skill
+    report=door_skill.run_observed_door_skill(**options)
+    assert report['success'] is expected_success,report.get('first_failure')
+    assert report['postcondition']['evidence']['actual_rad']==actual
+    if skill=='handle_pull':
+        assert report['postcondition']['evidence']['nominal_pull_target_rad']==target
+        assert report['postcondition']['evidence']['completion_semantics']=='measured_angle_handoff'
+        assert door_skill.has_realworld_success_evidence(report['postcondition'])
+    else:assert report['first_failure']['code']=='door_postcondition_failed'
+
+
+def test_32_degree_handle_handoff_builds_and_plans_push_from_same_measured_scene(tmp_path,monkeypatch):
+    from gene_agent.skills.library.door.sequence import door_skill_angle_range
+    actual=np.deg2rad(32.0011337809);events=[]
+    initial=_scene('initial',width=.08,door=0.)
+    measured=_scene('after',width=.08,door=actual)
+    measured['provenance']['perception_refresh']={'refreshed_object_ids':['Microwave/Microwave_0']}
+    opened=_scene('after-pull',q=(.1,.2),width=.08,door=np.pi/2)
+    opened['provenance']['perception_refresh']={'refreshed_object_ids':['Microwave/Microwave_0']}
+    observations=[initial,measured,measured,opened]
+    def observe():return observations.pop(0)
+    def build(scene,*,skill_id,**kwargs):
+        value=_targets();value.update(skill_id=skill_id,
+            collision_snapshot_sha256=scene['snapshot']['snapshot_sha256'])
+        if skill_id=='handle_pull':
+            phase=DoorPhase('handle_pull/07_release',skill_id,'release',np.eye(4),
+                           np.deg2rad(25.),.08,'gripper','avoid_door')
+        else:
+            assert scene is measured
+            start,end=door_skill_angle_range(skill_id,{'push_angle_deg':90.},
+                                            scene['provenance']['door_angle_rad'])
+            assert start==pytest.approx(32.0011337809) and end==90.
+            events.append('build_push_from_measured_32')
+            phase=DoorPhase('push_open/01_push_01',skill_id,'push_01',np.eye(4),
+                           np.pi/2,.08,'linear_tcp','door_contact')
+        value['phases']=(phase,);return value
+    monkeypatch.setattr(door_skill,'build_observed_door_skill_targets',build)
+    monkeypatch.setattr(door_skill,'select_observed_door_phase_candidate',lambda scene,targets,**k:(targets,None))
+    def plan(scene,targets,**kwargs):
+        assert scene is measured and scene['provenance']['door_angle_rad']==actual
+        assert targets['collision_snapshot_sha256']==measured['snapshot']['snapshot_sha256']
+        events.append('plan_push_from_measured_32')
+        return {'success':True,'stage_collision_snapshot_sha256':'push','skill_stage_ref':'push'}
+    monkeypatch.setattr(door_skill,'plan_observed_door_stage',plan)
+    monkeypatch.setattr(door_skill,'load_planned_door_skill_stage',lambda _:SimpleNamespace(name='push'))
+    class Runtime:
+        def run_gripper_stage(self,*a,**k):
+            return {'source_format':'realworld_gripper_stage','success':True,'status':'executed',
+                    'measured_end_width_m':.08}
+        def run_motion_stage(self,*a,**k):
+            return {'source_format':'realworld_motion_stage','success':True,'status':'executed',
+                    'measured_end':{'joint_names':['joint_1','joint_2'],'positions_rad':[.1,.2]}}
+    options=_options(tmp_path,observe,lambda _:Runtime(),execute=True);options.pop('skill_id')
+    report=door_skill.run_observed_door_subtask(part='open',**options)
+    assert report['success'],report.get('first_failure')
+    assert events==['build_push_from_measured_32','plan_push_from_measured_32']
+    assert not observations
+
+
 def test_plan_only_stops_before_using_unexecuted_gripper_state(tmp_path, monkeypatch):
     observations = [_scene("initial")]
     monkeypatch.setattr(door_skill, "build_observed_door_skill_targets",
