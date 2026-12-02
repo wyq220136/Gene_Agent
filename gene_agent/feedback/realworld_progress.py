@@ -93,17 +93,36 @@ def stage_failure_evidence(root, report=None):
     failure = report.get('first_failure') or report.get('failure') or {}
     phase = failure.get('phase_id')
     rows = []
-    for path in sorted(root.rglob('result.json')):
+    paths = sorted(root.rglob('result.json')) + sorted(root.rglob('transition_result.json'))
+    for path in paths:
         if 'initial_scene' in path.relative_to(root).parts:
             continue
         try:
             result = json.loads(path.read_text(encoding='utf-8'))
+            legacy_raw = None
+            if path.name == 'transition_result.json':
+                if path.with_name('result.json').is_file():
+                    continue  # 新记录已用标准文件进入索引。
+                stage = result.get('plan') or {}
+                saved_result = stage.get('result') or {}
+                request = stage.get('request') or {}
+                failure = saved_result.get('failure') or {}
+                if saved_result.get('success') is not False or not request:
+                    continue
+                legacy_raw = {**(saved_result.get('metrics') or {}), **(failure.get('details') or {}),
+                    'status': failure.get('backend_status'), 'message': failure.get('summary')}
+                legacy_raw['failure_category'] = legacy_raw.get('failure_category') or failure.get('kind')
+                result = {**result, 'phase_id':result.get('phase_id') or stage.get('name'),
+                    'effective_tcp_pose_world':(request.get('target') or {}).get('matrix'),
+                    'start_joint_names':(request.get('start') or {}).get('joint_names'),
+                    'start_joint_positions_rad':(request.get('start') or {}).get('positions_rad'),
+                    'stage_collision_snapshot_sha256':(request.get('scene') or {}).get('snapshot_sha256')}
             if result.get('success') is not False or not result.get('phase_id'):
                 continue
             if phase and result['phase_id'] != phase:
                 continue
-            raw_path = path.with_name('plan.json')
-            raw = json.loads(raw_path.read_text(encoding='utf-8')) if raw_path.is_file() else {}
+            raw_path = path if legacy_raw is not None else path.with_name('plan.json')
+            raw = legacy_raw if legacy_raw is not None else (json.loads(raw_path.read_text(encoding='utf-8')) if raw_path.is_file() else {})
         except (OSError, ValueError, AttributeError):
             continue
         from gene_agent.feedback.motion_diagnostics import summarize_motion_failure
@@ -162,6 +181,12 @@ def print_failure_evidence(evidence):
     summary = evidence.get('summary') or {}
     print(f"[failure] phase={evidence['phase_id']} execution={evidence['execution_status']} evidence={evidence['evidence_strength']}", flush=True)
     print(f"[failure] {summary.get('conclusion', '详细原因尚未记录')}", flush=True)
+    for fact in summary.get('diagnostic_facts', ()):
+        print('[fact] '+str(fact), flush=True)
+    if summary.get('collection_status'):
+        print('[evidence_status] collection='+str(summary['collection_status'])+
+              ' strength='+str(summary.get('evidence_strength'))+
+              ' absolute_unreachability_proven='+str(summary.get('absolute_unreachability_proven')), flush=True)
     position = summary.get('best_position_error_m')
     rotation = summary.get('best_rotation_error_rad')
     tolerance = summary.get('position_tolerance_m')

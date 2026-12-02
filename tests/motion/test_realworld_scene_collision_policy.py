@@ -268,3 +268,29 @@ def test_gpu_realworld_solver_only_uses_curobo_without_independent_checks(tmp_pa
             assert result['environment_collision_enabled'] and result['self_collision_check']
         assert path['positions_rad']
     finally:planner.close()
+
+
+def test_gpu_failure_evidence_is_diagnostic_only_and_preserves_solver_policy(tmp_path):
+    torch=pytest.importorskip('torch');pytest.importorskip('curobo')
+    if not torch.cuda.is_available():pytest.skip('需要CUDA规划')
+    from gene_agent.motion.curobo.core import SynchronousPlanner
+    from gene_agent.motion.curobo.diagnostics import DiagnosticOptions
+    settings,q=_settings(tmp_path)
+    planner=SynchronousPlanner(**settings,scene_model={'cuboid':{},'mesh':{}},
+        scene_scope='offline failure evidence',independent_collision_checks=False)
+    planner.diagnostic_options=DiagnosticOptions(mode='on_failure',budget_s=30.,max_solver_calls=2)
+    try:
+        target=planner.fk(planner.joint_names,q).copy();target[:3,3]=[3.,3.,3.]
+        result=planner.plan(planner.joint_names,q,target)
+        assert result['success'] is False
+        evidence=result['failure_evidence']
+        assert evidence['diagnostic_only'] and evidence['affects_execution_acceptance'] is False
+        assert evidence['start'] is not None
+        assert evidence['start']['checked'] and evidence['start']['diagnostic_only']
+        assert result['start_state_check']['checked'] is False
+        assert not planner.independent_collision_checks
+        assert evidence['collection_status'] in {'collected','partial'}
+        assert not evidence['absolute_unreachability_proven']
+        assert evidence['errors']==[],evidence['errors']
+        assert planner.solve_ik(planner.joint_names,q,planner.fk(planner.joint_names,q))['success']
+    finally:planner.close()

@@ -138,6 +138,16 @@ def _load_tuning(root: Path, config: dict) -> dict[str, dict]:
     return states
 
 
+def _prepare_push_open_phases(phases):
+    """仅真机适配仿真显式推头准备；原 Knowledge 目标和阶段ID不变。"""
+    phases = tuple(replace(phase, gripper_width_m=.02) for phase in phases)
+    first = phases[0]
+    prepare = replace(first, phase_id="push_open/prepare_width", name="prepare_width",
+                      tcp_pose_world=first.tcp_pose_world.copy(),
+                      motion_kind="gripper", contact_policy="avoid_door")
+    return (prepare, *phases)
+
+
 def build_observed_door_skill_targets(
     collision_scene: dict, *, skill_id: str,
     config_path: str | Path = _DEFAULT_CONFIG,
@@ -203,6 +213,8 @@ def build_observed_door_skill_targets(
         push_open=knowledge if skill_id == "push_open" else None,
         push_close=knowledge if skill_id == "push_close" else None,
     )
+    if skill_id == "push_open":
+        phases = _prepare_push_open_phases(phases)
     phases = tuple(replace(phase, gripper_width_m=bounded_opening_width(
         phase.gripper_width_m, maximum_width)) for phase in phases)
     return {

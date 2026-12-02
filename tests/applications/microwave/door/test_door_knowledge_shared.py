@@ -133,12 +133,17 @@ def test_observed_door_targets_use_zero_angle_geometry_once(tmp_path):
         result = build_observed_door_skill_targets(shadow, skill_id=skill_id)
         old = [phase for phase in viewer.phases if phase.skill_id == skill_id]
         from dataclasses import replace
-        # 真机新增990端点余量；还原宽度后核对原阶段/位姿指纹。
+        # 真机显式准备20mm推头；其余原阶段的Knowledge几何和ID保持不变。
+        hardware = tuple(p for p in result["phases"] if p.name != "prepare_width")
+        if skill_id == "push_open":
+            assert result["phases"][0].phase_id == "push_open/prepare_width"
+            assert result["phases"][0].motion_kind == "gripper"
+            assert all(p.gripper_width_m == .02 for p in result["phases"])
         geometry = tuple(replace(actual, gripper_width_m=expected.gripper_width_m)
-                         for actual, expected in strict_zip(result["phases"], old))
+                         for actual, expected in strict_zip(hardware, old))
         assert _signature(geometry) == EXPECTED[skill_id]
-        assert len(result["phases"]) == len(old)
-        for actual, expected in strict_zip(result["phases"], old):
+        assert len(hardware) == len(old)
+        for actual, expected in strict_zip(hardware, old):
             np.testing.assert_allclose(actual.tcp_pose_world,
                                        expected.tcp_pose_world, atol=1e-9)
         assert result["observed_door_angle_rad"] == np.deg2rad(start_deg)

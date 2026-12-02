@@ -74,21 +74,30 @@ def _failure_text(failure: dict | None) -> str:
                or failure.get("backend_status") or failure.get("kind") or "未知失败")
 
 
-def _trajectory_rows(value: Any, *, source: str, context: str = ""):
+def _trajectory_rows(value: Any, *, source: str, context: str = "", target=None):
     if isinstance(value, dict):
+        if isinstance(value.get("request"), dict):
+            target = value["request"].get("target")
+        elif isinstance(value.get("target"), dict):
+            target = value["target"]
+        effective = value.get("effective_tcp_pose_world")
+        approximate = value.get("approximate_ik") or (value.get("metrics") or {}).get("approximate_ik") or {}
+        effective = approximate.get("planned_tcp_pose_world", effective)
+        if effective is not None:
+            target = {"frame": "world_tcp", "matrix": effective}
         trajectory = value.get("trajectory")
         if isinstance(trajectory, dict) and trajectory.get("positions_rad"):
             label = str(value.get("name") or value.get("stage") or value.get("request_id")
                         or context or "trajectory")
-            yield label, source, trajectory
+            yield label, source, trajectory, target
         for key, child in value.items():
             if key == "trajectory":
                 continue
             child_context = str(value.get("name") or value.get("stage") or context or key)
-            yield from _trajectory_rows(child, source=source, context=child_context)
+            yield from _trajectory_rows(child, source=source, context=child_context, target=target)
     elif isinstance(value, list):
         for child in value:
-            yield from _trajectory_rows(child, source=source, context=context)
+            yield from _trajectory_rows(child, source=source, context=context, target=target)
 
 
 def trajectory_paths(run):
@@ -112,9 +121,9 @@ def _load_trajectories(run: Path, selection_path: Path, selection: dict) -> list
                 sources.append((path, _read_json(path)))
             except (OSError, ValueError, json.JSONDecodeError):
                 continue
-    rows, seen = [], set()
+    rows, seen = [], {}
     for path, value in sources:
-        for label, source, trajectory in _trajectory_rows(
+        for label, source, trajectory, target in _trajectory_rows(
                 value, source=str(path), context=path.stem):
             names = tuple(str(name) for name in trajectory.get("joint_names", ()))
             positions = np.asarray(trajectory.get("positions_rad"), dtype=float)
@@ -126,11 +135,24 @@ def _load_trajectories(run: Path, selection_path: Path, selection: dict) -> list
             digest = hashlib.sha256(
                 json.dumps([names, positions.tolist()], separators=(",", ":")).encode()
             ).hexdigest()
+            pose = None
+            if isinstance(target, dict) and target.get("frame") == "world_tcp":
+                try:
+                    value = np.asarray(target.get("matrix"), dtype=float)
+                    if value.shape == (4, 4) and np.isfinite(value).all():
+                        pose = value
+                except (ValueError, TypeError):
+                    pass
             if digest in seen:
+                row = seen[digest]
+                if row.get("target_tcp_pose_world") is None and pose is not None:
+                    row.update(target_tcp_pose_world=pose, target_source=source)
                 continue
-            seen.add(digest)
-            rows.append(dict(label=label, source=source, joint_names=names,
-                             positions_rad=positions, times_s=times))
+            row = dict(label=label, source=source, joint_names=names,
+                       positions_rad=positions, times_s=times,
+                       target_tcp_pose_world=pose, target_source=source if pose is not None else None)
+            seen[digest] = row
+            rows.append(row)
     return rows
 
 

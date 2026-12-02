@@ -92,3 +92,36 @@ def test_progress_separates_operation_duration_from_run_timeline(tmp_path,monkey
     text=capsys.readouterr().out
     assert '+5.00s' in text
     if kind=='execution_result':assert 'duration_s=1.250' in text
+
+
+def test_lightweight_trajectory_record_keeps_request_target(tmp_path):
+    from gene_agent.feedback.realworld_diagnostics import RealworldRunDiagnostics
+    from gene_agent.motion.model import JointState,JointTrajectory,PlanningSceneRef,MotionRequest,MotionOperation,PoseTarget,CollisionPolicy,MotionResult,PlannerMode
+    request=MotionRequest('target-viewer',MotionOperation.PLAN,'right',JointState(('j1',),(0.,)),
+        PoseTarget('world_tcp',np.eye(4)),PlanningSceneRef(0,'hash','test'),CollisionPolicy())
+    result=MotionResult(request.request_id,request.operation,True,'curobo',PlannerMode.DEVELOPMENT,.1,
+        trajectory=JointTrajectory(('j1',),(0.,1.),((0.,),(.1,))))
+    recorder=RealworldRunDiagnostics(tmp_path)
+    path=recorder.record_trajectory(request,result,stage='move')
+    assert path and not recorder.errors
+    saved=json.loads((tmp_path/path).read_text())
+    assert saved['target']==request.target.to_dict()
+
+
+def test_legacy_failed_wrap_target_is_indexed_without_a_result_file(tmp_path):
+    folder=tmp_path/'push_open/door_wrap/outside_edge';folder.mkdir(parents=True)
+    target=np.eye(4);target[:3,3]=[.1,.2,.3]
+    value={'phase_id':'push_open/reposition_outside_edge','success':False,'plan':{
+        'name':'push_open/reposition_outside_edge','request':{'target':{'frame':'world_tcp','matrix':target.tolist()},
+            'start':{'joint_names':['q'],'positions_rad':[.1]},'scene':{'snapshot_sha256':'stage'}},
+        'result':{'success':False,'failure':{'kind':'path_not_found','backend_status':'solver_failed',
+            'summary':'failed','details':{'failure_category':'path_not_found'}}}}}
+    (folder/'transition_result.json').write_text(json.dumps(value))
+    (folder/'observed_stage_provenance.json').write_text(json.dumps({'source_frame_number':77}))
+    rows=module.stage_failure_evidence(tmp_path)
+    assert len(rows)==1 and rows[0]['phase_id']==value['phase_id']
+    assert rows[0]['source_frame_number']==77
+    np.testing.assert_allclose(rows[0]['target_tcp_pose_world'],target)
+    assert rows[0]['selected_fk_tcp_pose_world'] is None
+    assert rows[0]['result_ref'].endswith('transition_result.json')
+    assert not (folder/'result.json').exists()

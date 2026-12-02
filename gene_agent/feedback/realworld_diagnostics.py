@@ -284,6 +284,8 @@ class RealworldRunDiagnostics:
                 group=request.group, operation=request.operation.value,
                 scene_snapshot_sha256=request.scene.snapshot_sha256,
                 recorded_at_unix_ms=time.time()*1000., trajectory=trajectory,
+                target=None if request.target is None else request.target.to_dict(),
+                approximate_ik=result.metrics.get("approximate_ik"),
                 claim="保存的成功规划轨迹，供 FK 播放；不是实际连续执行或任务成功证据"))
             self._playback_trajectories[key] = str(path.relative_to(self.root))
             return self._playback_trajectories[key]

@@ -89,7 +89,6 @@ def run_observed_door_skill(
     seed: int = 123,
     planner_mode: PlannerMode | str | None = None,
     handle_grasp_force: float = 1.0,
-    wrap_open_handoff: bool = False,
 ) -> dict:
     """从现场状态运行一个门 Skill；未执行时只验证首个状态改变阶段。
 
@@ -146,7 +145,9 @@ def run_observed_door_skill(
                 release = next(item for item in targets["phases"] if item.name == "release")
                 nominal_lift = float(phase.tcp_pose_world[2, 3] - release.tcp_pose_world[2, 3])
                 lifted, clearance = handle_pull_retreat_pose(
-                    scene, observed_tcp_pose(scene), nominal_lift_m=nominal_lift)
+                    scene, observed_tcp_pose(scene), nominal_lift_m=nominal_lift,
+                    height_margin_m=float(targets.get("resolved_config", {}).get(
+                        "handle_to_push_height_margin_m", .01)))
                 report["retreat_clearance"] = clearance
                 phase = replace(phase, tcp_pose_world=lifted)
                 phases = list(targets["phases"]); phases[index] = phase
@@ -184,24 +185,6 @@ def run_observed_door_skill(
                         "candidate_selection": selection,
                     })
                     return save()
-            if execute and wrap_open_handoff and skill_id == "push_open" and phase.name == "pre_contact":
-                # 只在拉门到内侧推门的交接绕过自由边，不改原内侧候选目标。
-                wrap, scene = _run_open_door_wrap(
-                    scene=scene, inner_target=phase.tcp_pose_world,
-                    observe_collision_scene=observe_collision_scene, make_runtime=make_runtime,
-                    planner_pool=planner_pool, output_dir=destination / "door_wrap",
-                    seed=seed, planner_mode=planner_mode or
-                        targets.get("resolved_config", {}).get("planner_mode"))
-                report["door_wrap"] = wrap
-                if not wrap["success"]:
-                    row["status"] = "failed"
-                    report.update(status="failed", first_failure=wrap["first_failure"])
-                    return save()
-                # 本段只换机器人起点，不交互物体；沿用本阶段已检查的锚点和候选。
-                current_targets = {**targets,
-                    "collision_snapshot_sha256": scene["snapshot"]["snapshot_sha256"]}
-                targets = current_targets
-                row["scene_snapshot_sha256"] = scene["snapshot"]["snapshot_sha256"]
             if phase.motion_kind == "gripper":
                 group = scene["snapshot"]["active_group"]
                 runtime = make_runtime(scene["snapshot"]["snapshot_sha256"])
@@ -362,7 +345,7 @@ def _run_clearance_motion(*, scene, target, phase_id, contact_policy, make_runti
     from gene_agent.tasks.policies.microwave_task.planning.door_scene import export_observed_door_stage_scene
 
     group = scene["snapshot"]["active_group"]
-    phase = DoorPhase(phase_id, "push_open", "retreat", target,
+    phase = DoorPhase(phase_id, "task_transition", "return_default_tcp", target,
         float(scene["provenance"]["door_angle_rad"]),
         float(scene["provenance"]["gripper_widths_m"][group]), motion_kind, contact_policy)
     output = Path(output_dir)
@@ -383,45 +366,88 @@ def _run_clearance_motion(*, scene, target, phase_id, contact_policy, make_runti
     report = {"phase_id": phase_id, "success": bool(execution.get("success")),
               "status": execution.get("status", "failed"), "plan": stage.to_dict(),
               "execution": execution}
+    if not planned.success:
+        # 过渡段与普通门阶段共用失败索引，不能只留下嵌套transition报告。
+        import traceback
+        from gene_agent.feedback.motion_diagnostics import summarize_motion_failure
+        failure = planned.failure
+        raw = {**dict(planned.metrics), **dict(failure.details if failure else {}),
+               "success": False, "status": None if failure is None else failure.backend_status,
+               "message": None if failure is None else failure.summary}
+        raw["failure_category"] = raw.get("failure_category") or (failure.kind.value if failure else "unknown")
+        try:
+            from .door_diagnostics import inspect_door_kinematics
+            raw["target_kinematics"] = inspect_door_kinematics(stage_scene, target, raw)
+        except Exception as error:
+            raw["target_kinematics_error"] = {"error": f"{type(error).__name__}: {error}",
+                                             "traceback": traceback.format_exc()}
+        summary = summarize_motion_failure(raw, stage_scene["snapshot"]).to_dict()
+        result_record = {"phase_id": phase_id, "success": False,
+            "failure_category": raw.get("failure_category"), "status": raw["status"],
+            "message": summary["conclusion"], "failure_summary": summary,
+            "requested_tcp_pose_world": np.asarray(target).tolist(),
+            "effective_tcp_pose_world": np.asarray(target).tolist(),
+            "start_joint_names": list(request.start.joint_names),
+            "start_joint_positions_rad": list(request.start.positions_rad),
+            "source_frame_number": scene.get("provenance", {}).get("source_frame_number"),
+            "stage_collision_snapshot_sha256": stage_scene["snapshot"]["snapshot_sha256"]}
+        for name, payload in (("plan.json", raw), ("result.json", result_record)):
+            (output/name).write_text(json.dumps(payload, ensure_ascii=False, indent=2,
+                allow_nan=False, default=lambda value:value.tolist())+"\n", encoding="utf-8")
+        report["failure_summary"] = summary
+
     (output / "transition_result.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return report
 
 
-def _run_open_door_wrap(*, scene, inner_target, observe_collision_scene, make_runtime,
-                        planner_pool, output_dir, seed, planner_mode):
-    """外侧绕过门的自由边后进入内侧，不穿门、不追加视觉关键帧。"""
-    from gene_agent.realworld.scene import observed_tcp_pose
-    from .door_clearance import door_wrap_poses, geometry_record
+def _run_handle_to_push_transition(*, observe_collision_scene, make_runtime,
+                                   planner_pool, output_dir, seed, planner_mode, config_path=None):
+    """与仿真一致：拉门后回机器人 home TCP，再由推门 Skill 收到20mm。
 
-    waypoints, geometry = door_wrap_poses(scene, observed_tcp_pose(scene), inner_target)
-    output = Path(output_dir); output.mkdir(parents=True, exist_ok=True)
-    report = {"success": True, "stages": [], "first_failure": None,
-              "door_geometry": geometry_record(geometry),
-              "waypoints_tcp_world": [pose.tolist() for pose in waypoints],
-              "inner_target_tcp_world": np.asarray(inner_target).tolist()}
-    for name, target in zip(("outside_edge", "inside_edge"), waypoints):
-        if np.linalg.norm(observed_tcp_pose(scene)[:3, 3] - target[:3, 3]) <= 1e-8:
-            continue  # 已在该过渡点，不发零距离直线请求。
-        phase_id = f"push_open/reposition_{name}"
-        step = _run_clearance_motion(
-            scene=scene, target=target, phase_id=phase_id, contact_policy="avoid_door",
+    这里只编排运动；保留本轮实测门角，不添加视觉刷新或交接校验。
+    home 使用当前 profile 的 FK，真机只在世界Z方向增加配置的高度余量。
+    """
+    from .task import _home_tcp_pose
+
+    phase_id = "task/handle_to_push/return_default_tcp"
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    try:
+        scene = observe_collision_scene()  # SDK实读，物体仍用已有关键帧。
+        config = ({} if config_path is None else
+                  json.loads(Path(config_path).read_text(encoding="utf-8")))
+        height_margin_m = float(config.get("handle_to_push_height_margin_m", .01))
+        home_tcp = _home_tcp_pose(scene)
+        target = home_tcp.copy()
+        target[2, 3] += height_margin_m
+        report = _run_clearance_motion(
+            scene=scene, target=target, phase_id=phase_id,
+            contact_policy="avoid_door", motion_kind="plan",
             make_runtime=make_runtime, planner_pool=planner_pool,
-            output_dir=output / name, seed=seed, planner_mode=planner_mode,
-            details={"source": "handle_to_push_free_edge_wrap"}, motion_kind="plan")
-        report["stages"].append(step)
-        if not step["success"]:
-            failure = step.get("execution", {}).get("failure") or {}
-            planned_failure = (step.get("plan", {}).get("result") or {}).get("failure") or {}
-            report.update(success=False, first_failure={
+            output_dir=output, seed=seed, planner_mode=planner_mode,
+            details={"source": "robot_home_fk", "strategy": "simulation_handle_to_push",
+                     "height_margin_m": height_margin_m,
+                     "home_tcp_pose_world": home_tcp.tolist()})
+        report["height_margin_m"] = height_margin_m
+        report["home_tcp_pose_world"] = home_tcp.tolist()
+        report["target_source"] = "robot_home_fk"
+        report["target_tcp_pose_world"] = target.tolist()
+        if not report["success"]:
+            failure = report.get("execution", {}).get("failure") or {}
+            planned_failure = (report.get("plan", {}).get("result") or {}).get("failure") or {}
+            report["first_failure"] = {
                 "phase_id": phase_id,
-                "code": failure.get("code") or planned_failure.get("kind") or "door_wrap_failed",
-                "message": failure.get("message") or planned_failure.get("summary") or "绕门换位未完成"})
-            break
-        scene = observe_collision_scene()  # 原SDK/FK更新，不触发SAM3/FoundationPose。
+                "code": failure.get("code") or planned_failure.get("kind") or "motion_planning_failed",
+                "message": failure.get("message") or planned_failure.get("summary") or "拉门后回默认TCP失败"}
+    except Exception as error:
+        report = {"phase_id": phase_id, "success": False, "status": "failed",
+                  "first_failure": {"phase_id": phase_id, "code": "task_transition_failed",
+                                    "message": f"{type(error).__name__}: {error}"},
+                  "traceback": traceback.format_exc()}
     (output / "transition_result.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    return report, scene
+    return report
 
 
 def run_observed_door_subtask(
@@ -464,6 +490,15 @@ def run_observed_door_subtask(
         return result
 
     for skill_id in skill_order:
+        if execute and skill_id == "push_open":
+            transition = _run_handle_to_push_transition(
+                observe_collision_scene=observe_collision_scene, make_runtime=make_runtime,
+                planner_pool=planner_pool, output_dir=output / "handle_to_push",
+                seed=seed, planner_mode=planner_mode, config_path=config_path)
+            result["handle_to_push_transition"] = transition
+            if not transition["success"]:
+                result.update(status=transition["status"], first_failure=transition["first_failure"])
+                return save()
         skill = run_observed_door_skill(
             skill_id=skill_id,
             observe_collision_scene=observe_collision_scene,
@@ -479,7 +514,6 @@ def run_observed_door_subtask(
             max_door_angle_error_rad=max_door_angle_error_rad,
             seed=seed, planner_mode=planner_mode,
             handle_grasp_force=handle_grasp_force,
-            wrap_open_handoff=bool(execute and skill_id == "push_open"),
         )
         rows.append({"skill_id": skill_id, "success": skill["success"],
                      "status": skill["status"],

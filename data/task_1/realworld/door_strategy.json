@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "legacy_short_retractions": false,
+  "handle_to_push_height_margin_m": 0.01,
   "return_default_tcp_non_linear_fallback": true,
   "planner_mode": "cuda_graph_benchmark",
   "reuse_gripper_geometry": true,

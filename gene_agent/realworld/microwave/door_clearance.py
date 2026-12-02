@@ -46,14 +46,18 @@ def opened_door_geometry(scene: dict) -> dict:
 
 
 def handle_pull_retreat_pose(scene: dict, tcp: np.ndarray, *, nominal_lift_m: float,
-                             max_lift_m: float = .02) -> tuple[np.ndarray, dict]:
+                             max_lift_m: float = .02,
+                             height_margin_m: float = 0.) -> tuple[np.ndarray, dict]:
     """松爪后只做原有短上抬；不要求固定XY/姿态时TCP必须高过门顶。"""
     target = np.asarray(tcp, dtype=float).copy()
-    lift_m = float(np.clip(nominal_lift_m, 0., max_lift_m))
+    base_lift_m = float(np.clip(nominal_lift_m, 0., max_lift_m))
+    lift_m = base_lift_m + float(height_margin_m)
     target[2, 3] += lift_m
     return target, {
         "source": "measured_tcp_short_lift",
-        "nominal_lift_m": float(nominal_lift_m), "max_lift_m": float(max_lift_m),
+        "nominal_lift_m": float(nominal_lift_m),
+        "base_lift_m": base_lift_m, "height_margin_m": float(height_margin_m),
+        "max_lift_m": float(max_lift_m + height_margin_m),
         "actual_lift_m": lift_m, "target_tcp_world": target.tolist(),
     }
 

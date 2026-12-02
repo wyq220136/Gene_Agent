@@ -92,7 +92,9 @@ def prepare_plan_only_context(
     from gene_agent.motion.curobo.diagnostics import DiagnosticOptions
     recording = current_motion_recording()
     lease.planner.diagnostic_snapshot = snapshot
-    lease.planner.diagnostic_options = (DiagnosticOptions(**recording.options) if recording is not None
+    diagnostic_options = {} if recording is None else dict(recording.options)
+    diagnostic_options.setdefault("max_solver_calls", 2)
+    lease.planner.diagnostic_options = (DiagnosticOptions(**diagnostic_options) if recording is not None
                                         else DiagnosticOptions(mode="off"))
     planner = CuroboPlannerAdapter(
         lease.planner, group=group, scene_revision=scene.revision,

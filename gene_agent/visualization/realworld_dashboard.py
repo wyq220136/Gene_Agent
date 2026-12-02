@@ -48,6 +48,7 @@ class RealworldDashboard:
         self.last_tick = self.last_refresh = time.monotonic()
         self.dynamic_handles, self.path_handle = [], None
         self.previous_path = None
+        self.plan_target_handles = []
         server.gui.add_markdown("## 真机统一回放\n\n七个视图共用保存的 world 坐标系，单位米。"
             "动态视图播放运行中已采集的 RGB-D；不重新感知、配准、规划或控制硬件。")
         with server.gui.add_folder("视图选择（七个按钮）"):
@@ -63,6 +64,7 @@ class RealworldDashboard:
                                             scene, model, data, rgbd, warning)
             self.alignment_info = server.gui.add_markdown("")
             self._sdk_alignment()
+        self.plan_target_root = server.scene.add_frame("/unified/planning_target", show_axes=False)
         self.dynamic_root = server.scene.add_frame("/unified/perception", show_axes=False)
         self.robot_root = server.scene.add_frame("/unified/robot", show_axes=False)
         self.dynamic_data = mujoco.MjData(model)
@@ -107,6 +109,7 @@ class RealworldDashboard:
                                                    disabled=not timeline.trajectories)
             self.plan_play = server.gui.add_button("播放 / 暂停轨迹", disabled=not timeline.trajectories)
             self.plan_info = server.gui.add_markdown("没有保存轨迹时保持空白，不补造规划。")
+            self.plan_target_info = server.gui.add_markdown("规划目标随所选轨迹显示，单位米。")
             self.plan.on_update(lambda _: self.change_plan())
             self.plan_frame.on_update(lambda _: self.invalidate())
             self.plan_play.on_click(lambda _: self.toggle_play())
@@ -307,14 +310,36 @@ class RealworldDashboard:
             self.robot_root.visible = False
             self.frame_info.content = f"本帧无法显示：{error}；没有替换成其他帧。"
 
+    def _show_plan_target(self, row):
+        for handle in self.plan_target_handles:
+            handle.remove()
+        self.plan_target_handles = []
+        value = None if row is None else row.get("target_tcp_pose_world")
+        if value is None:
+            self.plan_target_info.content = "**规划目标**：本段未记录 world_tcp 目标位姿，不以轨迹终点代替。"
+            return
+        pose = np.asarray(value, dtype=float)
+        self.plan_target_handles = [
+            self.server.scene.add_frame("/unified/planning_target/tcp", position=pose[:3, 3],
+                wxyz=_wxyz(pose), axes_length=.12, axes_radius=.003),
+            self.server.scene.add_label("/unified/planning_target/label", "规划目标 TCP",
+                position=pose[:3, 3]),
+        ]
+        xyz = ", ".join(f"{v:.5f}" for v in pose[:3, 3])
+        self.plan_target_info.content = (f"**规划目标 TCP · world · 米**\n\nXYZ：`[{xyz}]`"
+            f"\n\n四元数 wxyz：`{[round(float(v), 5) for v in _wxyz(pose)]}`"
+            f"\n\n目标来源：`{row.get('target_source')}`。这是规划目标，非实测终态。")
+
     def _planning(self):
         if not self.timeline.trajectories:
+            self._show_plan_target(None)
             return
         index = int(self.plan.value.split(" · ")[0])
         row = self.timeline.trajectories[index]
         self.plan_frame.max = max(1, len(row["positions_rad"])-1)
         frame = min(int(self.plan_frame.value), len(row["positions_rad"])-1)
         if self.previous_path != index:
+            self._show_plan_target(row)
             if self.path_handle is not None:
                 self.path_handle.remove()
             scratch = mujoco.MjData(self.model)
@@ -395,6 +420,7 @@ class RealworldDashboard:
             previous = [(r["label"], r["revision"]) for r in self.timeline.frames]
             self.timeline.refresh()
             if self.timeline.refresh_reports():
+                self.previous_path = None
                 self.plan.options = tuple(f"{i:03d} · {r['label']}" for i, r in enumerate(self.timeline.trajectories)) or ("无保存轨迹",)
                 self.plan.disabled = self.plan_frame.disabled = self.plan_play.disabled = not self.timeline.trajectories
                 self.sample_mode.disabled = self.feedback_frame.disabled = not self.timeline.feedback
@@ -431,6 +457,7 @@ class RealworldDashboard:
         self.static_root.visible = self.panel < 2
         self.dynamic_root.visible = self.panel >= 2
         self.robot_root.visible = False
+        self.plan_target_root.visible = self.panel == 1
         self.static_folder.visible = self.panel == 0
         self.plan_folder.visible = self.panel == 1
         self.dynamic_folder.visible = self.panel >= 2

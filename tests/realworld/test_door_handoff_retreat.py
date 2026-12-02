@@ -34,7 +34,7 @@ def _door_records():
 @pytest.mark.parametrize('motion_kind',['plan','linear_tcp'])
 @pytest.mark.parametrize('mode,planning_success,execution_success',[
     (None,True,True),('development',True,True),(None,False,True),(None,True,False)])
-def test_wrap_motion_uses_real_motion_types_and_runtime_signature(
+def test_default_tcp_motion_uses_real_motion_types_and_runtime_signature(
         tmp_path,monkeypatch,mode,planning_success,execution_success,motion_kind):
     import gene_agent.realworld.planning as planning
     import gene_agent.tasks.policies.microwave_task.planning.door_scene as scenes
@@ -49,6 +49,7 @@ def test_wrap_motion_uses_real_motion_types_and_runtime_signature(
         assert actual is scene and isinstance(phase,DoorPhase)
         assert phase.contact_policy=='avoid_door' and phase.motion_kind==motion_kind
         assert phase.gripper_width_m==.0792
+        assert phase.skill_id=='task_transition' and phase.name=='return_default_tcp'
         events.append('export')
         return {**scene,'snapshot':{**scene['snapshot'],'snapshot_sha256':'handoff'}}
     def plan(request):
@@ -77,9 +78,9 @@ def test_wrap_motion_uses_real_motion_types_and_runtime_signature(
     monkeypatch.setattr(scenes,'export_observed_door_stage_scene',export)
     monkeypatch.setattr(planning,'prepare_plan_only_context',context)
     result=door._run_clearance_motion(scene=scene,target=tcp,
-        phase_id='push_open/reposition_outside_edge',contact_policy='avoid_door',
+        phase_id='task/handle_to_push/return_default_tcp',contact_policy='avoid_door',
         make_runtime=runtime,planner_pool=object(),output_dir=tmp_path,seed=123,
-        planner_mode=mode,details={'source':'handle_to_push_free_edge_wrap'},motion_kind=motion_kind)
+        planner_mode=mode,details={'source':'robot_home_fk'},motion_kind=motion_kind)
     assert result['success'] is (planning_success and execution_success)
     assert events==['export','context','plan']+(['execute'] if planning_success else [])
     assert json.loads((tmp_path/'transition_result.json').read_text())['success']==result['success']
@@ -130,37 +131,41 @@ def test_short_lift_and_wrap_go_around_edge_with_continuous_orientation(angle,ti
     assert scene==before
 
 
-@pytest.mark.parametrize('failed_step',[None,0,1])
-def test_wrap_uses_measured_start_after_each_segment_without_visual_hooks(tmp_path,monkeypatch,failed_step):
-    tcp = np.eye(4); tcp[:3,3] = [.4,.25,.2]
-    inner = tcp.copy(); inner[:3,3] = [.38,.35,.21]
-    def observed(pose,revision):
-        return {'snapshot':{'records':_door_records(),'snapshot_sha256':str(revision)},
-                'provenance':{'tcp_poses_world':{'right':pose.tolist()}},}
-    initial = observed(tcp,0); initial['snapshot']['active_group']='right'
-    pending = []; calls = []; hooks=[]
-    def run(**kwargs):
-        index = len(calls)
-        assert kwargs['scene']['snapshot']['snapshot_sha256'] == str(index)
-        assert kwargs['contact_policy'] == 'avoid_door'
-        assert kwargs['motion_kind'] == 'plan'
-        calls.append(kwargs)
-        if index == failed_step:
-            return {'success':False,'execution':{'failure':{'code':'blocked','message':'blocked'}}}
-        next_scene = observed(kwargs['target'],index+1)
-        next_scene['snapshot']['active_group']='right'; pending.append(next_scene)
-        return {'success':True}
-    def observe(): return pending.pop(0)
+@pytest.mark.parametrize('success',[True,False])
+@pytest.mark.parametrize('margin',[0.,.01,.02])
+def test_handle_to_push_uses_home_fk_without_extra_visual_or_state_gates(tmp_path,monkeypatch,success,margin):
+    import gene_agent.realworld.microwave.task as task
+    target = np.eye(4); target[:3,3]=[.1,.2,.3]
+    expected=target.copy();expected[2,3]+=margin
+    config=tmp_path/'door.json'
+    config.write_text(json.dumps({'handle_to_push_height_margin_m':margin}))
+    scene = {'snapshot':{'snapshot_sha256':'same-frame'}, 'provenance':{'door_angle_rad':.56}}
+    calls=[];hooks=[]
+    def observe():calls.append('sdk');return scene
     observe.after_door_phase=lambda *_:hooks.append('unexpected_visual_keyframe')
+    def home(actual):
+        assert actual is scene;calls.append('home_fk');return target
+    def run(**kwargs):
+        assert kwargs['scene'] is scene
+        np.testing.assert_array_equal(kwargs['target'],expected)
+        assert kwargs['details']['height_margin_m']==margin
+        assert kwargs['phase_id']=='task/handle_to_push/return_default_tcp'
+        assert kwargs['motion_kind']=='plan' and kwargs['contact_policy']=='avoid_door'
+        calls.append('plan_and_execute')
+        return {'success':success,'status':'executed' if success else 'failed',
+                'execution':{'failure':{'code':'blocked','message':'blocked'}} if not success else {}}
+    monkeypatch.setattr(task,'_home_tcp_pose',home)
     monkeypatch.setattr(door,'_run_clearance_motion',run)
-    report, actual = door._run_open_door_wrap(scene=initial,inner_target=inner,
-        observe_collision_scene=observe,make_runtime=None,planner_pool=None,
-        output_dir=tmp_path,seed=123,planner_mode=None)
-    assert report['success'] is (failed_step is None)
-    assert len(calls) == (2 if failed_step is None else failed_step+1)
-    assert actual['snapshot']['snapshot_sha256'] == str(2 if failed_step is None else failed_step)
-    assert not hooks and not pending
-    if failed_step is not None: assert report['first_failure']['code']=='blocked'
+    report=door._run_handle_to_push_transition(observe_collision_scene=observe,
+        make_runtime=None,planner_pool=None,output_dir=tmp_path,seed=123,planner_mode=None,config_path=config)
+    assert report['success'] is success
+    assert calls==['sdk','home_fk','plan_and_execute'] and not hooks
+    assert report['target_source']=='robot_home_fk'
+    assert report['height_margin_m']==margin
+    np.testing.assert_array_equal(report['home_tcp_pose_world'],target)
+    np.testing.assert_array_equal(report['target_tcp_pose_world'],expected)
+    assert target[2,3]==.3
+    if not success:assert report['first_failure']['code']=='blocked'
 
 
 def test_finished_subtask_does_not_repeat_retreat(tmp_path,monkeypatch):
@@ -169,18 +174,20 @@ def test_finished_subtask_does_not_repeat_retreat(tmp_path,monkeypatch):
         value={'frame':len(observations)};observations.append(value);return value
     observe.after_door_phase=lambda phase:events.append(phase)
     def skill(**kwargs):
-        assert kwargs['wrap_open_handoff'] is (kwargs['skill_id']=='push_open')
         kwargs['observe_collision_scene']()
         events.append(kwargs['skill_id']+'_complete')
         return {'success':True,'status':'executed','postcondition':{
             'status':'pass','source':'observed_door_angle'}}
     monkeypatch.setattr(door,'run_observed_door_skill',skill)
+    def transition(**kwargs):
+        events.append('return_default_tcp');return {'success':True,'status':'executed'}
+    monkeypatch.setattr(door,'_run_handle_to_push_transition',transition)
     result=door.run_observed_door_subtask(part='open',observe_collision_scene=observe,
         make_runtime=lambda _:None,planner_pool=object(),output_dir=tmp_path,config_path='unused',
         execute=True,max_microwave_translation_m=.005,max_microwave_rotation_rad=.1,
         max_start_error_rad=.02,max_gripper_width_error_m=.005,max_door_angle_error_rad=.05)
     assert result['success']
-    assert events==['handle_pull_complete','post_contact','push_open_complete']
+    assert events==['handle_pull_complete','post_contact','return_default_tcp','push_open_complete']
     assert len(observations)==2
 
 
@@ -205,3 +212,47 @@ def test_short_lift_caps_large_nominal_displacement_without_inspecting_objects(n
     np.testing.assert_array_equal(target[:3,:3],tcp[:3,:3])
     assert target[2,3]==pytest.approx(tcp[2,3]+expected)
     assert details['actual_lift_m']==expected and details['max_lift_m']==.02
+
+
+def test_failed_home_transition_does_not_enter_push_skill(tmp_path,monkeypatch):
+    skills=[]
+    def skill(**kwargs):
+        skills.append(kwargs['skill_id'])
+        return {'success':True,'status':'executed',
+                'postcondition':{'status':'pass','source':'observed_door_angle'}}
+    monkeypatch.setattr(door,'run_observed_door_skill',skill)
+    monkeypatch.setattr(door,'_run_handle_to_push_transition',lambda **kw:{
+        'success':False,'status':'failed','first_failure':{'code':'path_not_found'}})
+    report=door.run_observed_door_subtask(part='open',observe_collision_scene=lambda:None,
+        make_runtime=lambda _:None,planner_pool=object(),output_dir=tmp_path,config_path='unused',
+        execute=True,max_microwave_translation_m=.005,max_microwave_rotation_rad=.1,
+        max_start_error_rad=.02,max_gripper_width_error_m=.005,max_door_angle_error_rad=.05)
+    assert not report['success'] and report['first_failure']['code']=='path_not_found'
+    assert skills==['handle_pull']
+
+
+def test_push_preparation_keeps_original_targets_ids_and_compact_width():
+    from gene_agent.realworld.microwave.door_planning import _prepare_push_open_phases
+    original=tuple(DoorPhase(f'push_open/{i:02d}_{name}','push_open',name,
+        np.eye(4),.56+i*.1,.06,'plan' if i==0 else 'linear_tcp','avoid_door')
+        for i,name in enumerate(('pre_contact','contact','push_01')))
+    prepared=_prepare_push_open_phases(original)
+    assert prepared[0].phase_id=='push_open/prepare_width'
+    assert prepared[0].motion_kind=='gripper' and prepared[0].gripper_width_m==.02
+    assert [p.phase_id for p in prepared[1:]]==[p.phase_id for p in original]
+    for actual,old in zip(prepared[1:],original):
+        np.testing.assert_array_equal(actual.tcp_pose_world,old.tcp_pose_world)
+        assert actual.door_angle_rad==old.door_angle_rad and actual.gripper_width_m==.02
+    assert all(p.gripper_width_m==.06 for p in original)
+
+
+@pytest.mark.parametrize('margin',[0.,.01])
+@pytest.mark.parametrize('nominal,base',[(.015,.015),(.12,.02)])
+def test_short_lift_adds_only_configured_height_margin(nominal,base,margin):
+    tcp=np.eye(4);tcp[:3,3]=[.25,.3,.16]
+    target,record=handle_pull_retreat_pose({},tcp,nominal_lift_m=nominal,height_margin_m=margin)
+    assert target[2,3]==pytest.approx(.16+base+margin)
+    np.testing.assert_array_equal(target[:2,3],tcp[:2,3])
+    np.testing.assert_array_equal(target[:3,:3],tcp[:3,:3])
+    assert record['height_margin_m']==margin and record['base_lift_m']==base
+    assert record['max_lift_m']==pytest.approx(.02+margin)

@@ -134,3 +134,32 @@ def test_explicit_selection_reports_scene_mismatch_and_no_trajectory(tmp_path):
 def test_missing_selection_is_reported_without_fabricating_candidates(tmp_path):
     assert load_pick_debug(tmp_path) is None
     assert pick_debug_summary(None)["available"] is False
+
+
+def test_saved_trajectory_recovers_recorded_target_from_legacy_stage(tmp_path):
+    from gene_agent.visualization.realworld_pick_debug import _load_trajectories
+    trajectory={'joint_names':['right_joint_1'],'times_s':[0.,1.],'positions_rad':[[0.],[.1]]}
+    path=tmp_path/'planned_trajectories/000.json';path.parent.mkdir()
+    path.write_text(json.dumps({'stage':'move','trajectory':trajectory}))
+    stage=tmp_path/'skill_stage.json'
+    stage.write_text(json.dumps({'request':{'target':{'frame':'world_tcp','matrix':_pose(.3)}},
+        'result':{'trajectory':trajectory}}))
+    rows=_load_trajectories(tmp_path,tmp_path/'_viewer_index',{})
+    assert len(rows)==1
+    np.testing.assert_allclose(rows[0]['target_tcp_pose_world'],_pose(.3))
+    assert rows[0]['target_source']==str(stage)
+
+
+def test_approximate_target_and_unknown_frame_are_not_replaced_by_fk(tmp_path):
+    from gene_agent.visualization.realworld_pick_debug import _load_trajectories
+    path=tmp_path/'skill_stage.json'
+    base={'request':{'target':{'frame':'world_tcp','matrix':_pose(.3)}},'result':{
+        'trajectory':{'joint_names':['right_joint_1'],'times_s':[0.,1.],'positions_rad':[[0.],[.1]]},
+        'metrics':{'approximate_ik':{'planned_tcp_pose_world':_pose(.31)}}}}
+    path.write_text(json.dumps(base))
+    row=_load_trajectories(tmp_path,tmp_path/'_viewer_index',{})[0]
+    np.testing.assert_allclose(row['target_tcp_pose_world'],_pose(.31))
+    del base['result']['metrics'];base['request']['target']['frame']='sdk_tcp'
+    path.write_text(json.dumps(base))
+    row=_load_trajectories(tmp_path,tmp_path/'_viewer_index',{})[0]
+    assert row['target_tcp_pose_world'] is None

@@ -817,11 +817,13 @@ data/task_1/realworld/door_strategy.json 与 operation_strategy.json；
 
 拉门结束的25°仅为名义轨迹目标：松爪、撤离并稳定后，保留原有视觉关键帧，不再以“实测角必须位于25°±5°”拒绝交接。拉门结果记录`completion_semantics=measured_angle_handoff`、名义目标及实测角；例如实测32°，后续push_open从同一现场状态中的32°生成Knowledge候选，碰撞场景也使用该实测角，不改回25°，不新增5°网格取整。最终推开/推关到位检查保持原样；缺少终态实测帧仍不能交接。
 
-开门任务在松爪后直接执行`handle_pull/08_retreat`短上抬，不插入额外法向后撤。使用当前SDK/FK实测TCP的XY和姿态，上抬量取原Knowledge的垂直偏移并限制在0–2cm；不再强制TCP到门板顶部以上5cm。`handle_pull/skill_result.json`中的`retreat_clearance`记录原上抬量、限幅和最终TCP目标。完整换位的碰撞约束仍由cuRobo求解处理。
+开门任务在松爪后直接执行`handle_pull/08_retreat`短上抬，不插入额外法向后撤。使用当前SDK/FK实测TCP的XY和姿态，上抬量取原Knowledge的垂直偏移并先限制在0–2cm，再增加真机高度余量（默认10mm，总上抬最大30mm）；不再强制TCP到门板顶部以上5cm。`handle_pull/skill_result.json`中的`retreat_clearance`记录原上抬量、限幅和最终TCP目标。完整换位的碰撞约束仍由cuRobo求解处理。
 
-后续绕门换位继续使用门板与柜内地板的相对位置确定内外侧。进入内侧推门前，先到把手所在自由边外延8cm的外侧过渡点，再绕过自由边到内侧过渡点，外侧点逐步转向原内侧pre_contact姿态（旋转插值中点），内侧点采用原pre_contact姿态；高度在当前TCP与内侧目标高度之间过渡，不附加门顶高度下限。两段均用普通cuRobo避障规划，同时调整位置和姿态，最后接原有Knowledge选出的内侧pre_contact和推门动作；原接触目标不变。
+拉门到内侧推门按Gene_Agent_new仿真编排：先执行`task/handle_to_push/return_default_tcp`，目标为当前机器人profile的home关节FK TCP加世界Z方向高度余量（默认10mm，XY和姿态保持home FK），采用普通cuRobo `plan`、`avoid_door`策略；随后执行`push_open/prepare_width`，显式将夹爪收到20mm，再进入原Knowledge的`push_open/00_pre_contact`和推门路径。所有推门阶段的名义开口统一为20mm，规划场景使用SDK实测开口。删除原外侧/内侧自由边8cm绕门点，原Knowledge接近点及后续接触目标不变。
 
-该换位仅用于已执行handle_pull后的push_open交接；关门与独立推门Skill不额外绕行。原上抬段沿用原有接触策略；后续绕门段把门板作为cuRobo规划障碍。每段后读取原有SDK/FK终态，不增加视觉关键帧或精度门限。`push_open/door_wrap/transition_result.json`记录两个绕门目标和各段真实规划/执行结果。路线需要本轮真机规划及实际执行验证，旧日志回放不会自动变成新轨迹。
+真机额外高度由`data/task_1/realworld/door_strategy.json`中的`handle_to_push_height_margin_m`配置，默认`0.01`m；设为`0`关闭该额外余量。仅影响松爪后的短上抬和回默认TCP过渡目标，不改变pre_contact、接触点或后续推门轨迹，也不增加路点、感知或校验条件。日志中的`height_margin_m`、`home_tcp_pose_world`及最终目标可在Viser中核对。高度余量是目标几何调整，整条路径的避障仍由cuRobo求解，需要真机验证实际净空。
+
+回默认TCP只用于已执行handle_pull后的push_open交接；独立push_open也会先准备20mm开口，关门流程不变。不调用旧默认TCP函数中的新帧、门角不变等交接校验，不增加视觉关键帧、过期判断或独立碰撞复核。`handle_to_push/transition_result.json`记录回默认TCP的目标、cuRobo规划与实际执行结果；`push_open/skill_result.json`记录20mm准备及后续原阶段。新轨迹需要下一轮真机执行验证，旧日志回放不会自动改变。
 
 
 ### 真机阶段交接与碰撞检查策略（2026-12-02）
@@ -842,3 +844,15 @@ data/task_1/realworld/door_strategy.json 与 operation_strategy.json；
 - `progress.jsonl.elapsed_s`表示运行时间轴；调用方的本次操作耗时保存为`duration_s`，避免同名参数异常。终端执行完成行显示`duration_s`。
 
 - 缓存时效仍用于复用决策：Runtime会在复用的SDK样本超龄时重新读取；UDP状态读取会等待更新数据；读取旧感知文件、未明确授权沿用的柜体锚点及清扫任务的旧快照仍按缓存规则检查。清扫任务当轮刚完成采集时跳过快照TTL复核，后续读取旧快照的检查保留。
+
+
+Viser的“2 · 规划轨迹”在选择轨迹段时显示该段保存的规划目标TCP坐标轴、标签及XYZ/四元数（world，米），播放采样帧时目标保持固定。新记录在轻量轨迹文件中保存目标；旧记录从同一阶段请求读取，缺失时明确提示，不使用FK终点冒充目标。重启原viewer命令即可加载此显示改动。
+
+
+### 规划失败证据（2026-12-02）
+
+真机规划失败后补充cuRobo诊断：保存后端状态/约束字段，完整场景IK的返回种子及TCP FK误差，失败起点和收敛目标候选的连杆/碰撞球/障碍归属，以及每条后端返回轨迹的离散点有效性与首个失败点。诊断只记录，不改变执行放行、碰撞策略、目标或实际机器人状态；成功规划不增加这些查询。默认允许两次补充IK（含必要时的无世界障碍对照），沿用软时间预算；诊断出错和跳过项目分别记录，不把缺失项填成无碰撞。
+
+`failure_evidence`区分“起点违反约束”“返回路径含已证实坏点”“目标IK有完整场景/FK见证但轨迹优化失败”“已返回目标候选违反约束”和“本次有限搜索没有有效目标见证”。只有解析几何伸展界连同位姿容差排除目标，才标注保存模型中的不可达证明。有限搜索失败不能证明全局不可达，离散轨迹检查也不等于连续扫掠安全证明。
+
+回默认TCP过渡段失败同样保存`plan.json/result.json`，供失败摘要与Viser失败目标视图定位。原有`transition_result.json`保留执行顺序。

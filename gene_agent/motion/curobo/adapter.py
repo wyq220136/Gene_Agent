@@ -172,7 +172,7 @@ class CuroboPlannerAdapter:
             "scene_scope": self.planner.scene_scope,
             "scene_snapshot_sha256": self.planner.scene_snapshot_sha256,
         }
-        for key in ("collision_mode", "environment_collision_enabled", "planning_attachment_enabled",
+        for key in ("failure_evidence", "collision_mode", "environment_collision_enabled", "planning_attachment_enabled",
                     "self_collision_check", "collision_verification", "start_state_check",
                     "planner_cache", "timing", "pivot_path_metrics", "optimization_mode",
                     "ik_batch_capacity"):
@@ -241,6 +241,8 @@ class CuroboPlannerAdapter:
             details["ik_diagnostic"] = raw["ik_diagnostic"]
         if raw.get("ik_diagnostic_error") is not None:
             details["ik_diagnostic_error"] = raw["ik_diagnostic_error"]
+        if raw.get("failure_evidence") is not None:
+            details["failure_evidence"] = raw["failure_evidence"]
         if raw.get("failure_detail") is not None:
             details["failure_detail"] = raw["failure_detail"]
         if raw.get("collision_verification") is not None:

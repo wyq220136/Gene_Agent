@@ -129,6 +129,7 @@ def test_32_degree_handle_handoff_builds_and_plans_push_from_same_measured_scene
         def run_motion_stage(self,*a,**k):
             return {'source_format':'realworld_motion_stage','success':True,'status':'executed',
                     'measured_end':{'joint_names':['joint_1','joint_2'],'positions_rad':[.1,.2]}}
+    monkeypatch.setattr(door_skill,'_run_handle_to_push_transition',lambda **kw:{'success':True})
     options=_options(tmp_path,observe,lambda _:Runtime(),execute=True);options.pop('skill_id')
     report=door_skill.run_observed_door_subtask(part='open',**options)
     assert report['success'],report.get('first_failure')
@@ -352,7 +353,7 @@ def test_release_lifts_directly_from_measured_pose_by_short_distance(tmp_path,mo
     retreat=replace(release,phase_id='handle_pull/08_retreat',name='retreat',tcp_pose_world=old_lift,
                     motion_kind='linear_tcp',contact_policy='handle_contact')
     targets=_targets();targets.update(phases=(release,retreat),collision_snapshot_sha256='s10')
-    up_pose=release_pose.copy();up_pose[2,3]=.175
+    up_pose=release_pose.copy();up_pose[2,3]=.185
     def scene(frame,q,pose):
         value=_scene('initial',q=q,width=.08,door=.5)
         value['snapshot'].update(snapshot_sha256=f's{frame}',records=[
@@ -397,59 +398,60 @@ def test_release_lifts_directly_from_measured_pose_by_short_distance(tmp_path,mo
     assert events==(['release','plan_lift','lift'] if planning_success else ['release','plan_lift'])
     assert hooks==(['release','retreat'] if planning_success else ['release'])
     assert not observations and 'pre_lift_retreat' not in report
-    assert report['retreat_clearance']['actual_lift_m']==pytest.approx(.015)
-    assert report['retreat_clearance']['max_lift_m']==.02
+    assert report['retreat_clearance']['actual_lift_m']==pytest.approx(.025)
+    assert report['retreat_clearance']['max_lift_m']==pytest.approx(.03)
+    assert report['retreat_clearance']['height_margin_m']==.01
     if not planning_success:assert report['first_failure']['code']=='path_not_found'
     np.testing.assert_array_equal(retreat.tcp_pose_world,old_lift)
 
 
-@pytest.mark.parametrize('enabled,wrap_success',[(True,True),(True,False),(False,True)])
-def test_open_handoff_wraps_before_original_inner_precontact(tmp_path,monkeypatch,enabled,wrap_success):
-    events=[]; hooks=[]
+@pytest.mark.parametrize('gripper_success',[True,False])
+def test_push_width_command_precedes_precontact_and_scene_uses_actual_width(tmp_path,monkeypatch,gripper_success):
+    from gene_agent.realworld.microwave.door_planning import _prepare_push_open_phases
+    events=[]
     goal=np.eye(4);goal[:3,3]=[.3,.4,.2]
-    phase=DoorPhase('push_open/00_pre_contact','push_open','pre_contact',goal,.5,.0,'plan','avoid_door')
-    targets=_targets();targets.update(skill_id='push_open',phases=(phase,))
-    initial=_scene('initial',width=0.,door=.5)
-    inside=_scene('after-gripper',q=(.1,.2),width=0.,door=.5)
-    final=_scene('after-pull',q=(.2,.3),width=0.,door=.5)
-    scenes=[initial,final]
+    phase=DoorPhase('push_open/00_pre_contact','push_open','pre_contact',goal,.5,.06,'plan','avoid_door')
+    targets=_targets();targets.update(skill_id='push_open',phases=_prepare_push_open_phases((phase,)))
+    initial=_scene('initial',width=.0792,door=.5)
+    ready=_scene('initial',width=.0201,door=.5)  # 相同帧号、门角，只有SDK开口更新。
+    final=_scene('after-pull',q=(.2,.3),width=.0201,door=.5)
+    scenes=[initial,ready,final] if gripper_success else [initial,ready]
     def observe():return scenes.pop(0)
-    observe.after_door_phase=lambda p:hooks.append(p.name)
     monkeypatch.setattr(door_skill,'build_observed_door_skill_targets',lambda *a,**kw:targets)
     def select(scene,current,**kw):
-        events.append('selection');return current,{'success':True}
+        if kw['phase_id'].endswith('pre_contact'):
+            assert scene is ready and scene['provenance']['gripper_widths_m']['right']==.0201
+            events.append('select_inner')
+        return current,None
     monkeypatch.setattr(door_skill,'select_observed_door_phase_candidate',select)
-    def wrap(**kwargs):
-        assert events==['selection']
-        assert kwargs['scene'] is initial
-        np.testing.assert_array_equal(kwargs['inner_target'],goal)
-        events.append('wrap')
-        return {'success':wrap_success,'first_failure':{'code':'blocked','message':'blocked'}},inside
-    monkeypatch.setattr(door_skill,'_run_open_door_wrap',wrap)
     def plan(scene,current,**kw):
-        assert scene is (inside if enabled else initial)
+        assert scene is ready
         assert current['collision_snapshot_sha256']==scene['snapshot']['snapshot_sha256']
-        np.testing.assert_array_equal(current['phases'][0].tcp_pose_world,goal)
+        np.testing.assert_array_equal(current['phases'][1].tcp_pose_world,goal)
+        assert current['phases'][1].gripper_width_m==.02
         events.append('plan_inner')
         return {'success':True,'stage_collision_snapshot_sha256':'inner','skill_stage_ref':'inner'}
     monkeypatch.setattr(door_skill,'plan_observed_door_stage',plan)
     monkeypatch.setattr(door_skill,'load_planned_door_skill_stage',lambda _:SimpleNamespace(name='inner'))
     class Runtime:
+        def run_gripper_stage(self,phase_id,**kw):
+            assert phase_id=='push_open/prepare_width' and kw['execute']
+            assert kw['target_width_m']==.02 and kw['planned_start_width_m']==.0792
+            events.append('prepare_20mm')
+            return {'source_format':'realworld_gripper_stage','success':gripper_success,
+                    'status':'executed' if gripper_success else 'failed',
+                    'measured_end_width_m':.0201,'failure':{'code':'gripper_execution_failed'}}
         def run_motion_stage(self,stage,*,execute):
             events.append('execute_inner')
             return {'source_format':'realworld_motion_stage','success':True,'status':'executed',
                     'measured_end':{'joint_names':['joint_1','joint_2'],'positions_rad':[.2,.3]}}
     options=_options(tmp_path,observe,lambda _:Runtime(),execute=True)
-    options.update(skill_id='push_open',wrap_open_handoff=enabled)
+    options.update(skill_id='push_open')
     report=door_skill.run_observed_door_skill(**options)
-    assert report['success'] is (not enabled or wrap_success),report.get('first_failure')
-    if enabled and not wrap_success:
-        assert events==['selection','wrap']
-        assert report['first_failure']['code']=='blocked'
-        assert not hooks
-    else:
-        assert events==['selection']+(['wrap'] if enabled else [])+['plan_inner','execute_inner']
-        assert hooks==['pre_contact']
+    assert report['success'] is gripper_success,report.get('first_failure')
+    assert events==(['prepare_20mm','select_inner','plan_inner','execute_inner']
+                    if gripper_success else ['prepare_20mm'])
+    assert not scenes
 
 
 def test_door_intermediate_assumptions_do_not_reject_measured_handoff_or_sdk_readback(tmp_path,monkeypatch):

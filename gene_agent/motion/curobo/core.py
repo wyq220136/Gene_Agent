@@ -454,7 +454,7 @@ def classify_failure_detail(
         or diagnostic.get("selected_seed_reason") in {"pose_not_converged", "pose_and_constraint"}
     ):
         reason_code = "goal_pose_not_converged"
-        human_summary = "目标 IK 位姿误差未收敛；当前证据不能确认是碰撞还是绝对不可达"
+        human_summary = "本次IK搜索未产生满足记录位姿容差的目标解；种子、FK误差和约束见失败证据"
         strength = "finite_search"
     elif not goal and stage == "trajectory_postcheck":
         reason_code = "path_postcheck_rejected"
@@ -462,11 +462,11 @@ def classify_failure_detail(
         strength = "confirmed_invalid_state"
     elif not goal:
         reason_code = "path_optimization_failed_no_confirmed_collision"
-        human_summary = "目标 IK 已有候选，但轨迹优化未返回完整可行路径；已检查证据未确认碰撞或关节限位"
+        human_summary = "轨迹优化器返回失败；目标可达性与返回路径约束见补充失败证据"
         strength = "solver_result"
     else:
         reason_code = "goal_ik_failure_unresolved"
-        human_summary = "目标 IK 求解失败，但当前记录不足以区分位姿不可达、碰撞或关节限位"
+        human_summary = "目标IK未返回可接受解；后端字段、候选约束及诊断采集状态见失败证据"
         strength = "insufficient_evidence"
 
     return {
@@ -1347,13 +1347,14 @@ class SynchronousPlanner:
             })
         return records
 
-    def _collision_diagnostic(self, positions, *, context_label: str = "failed_solver_best_candidate") -> dict:
+    def _collision_diagnostic(self, positions, *, context_label: str = "failed_solver_best_candidate",
+                              diagnostic_only: bool = False) -> dict:
         """按严格接触策略定位失败姿态的限位、自碰撞和场景物体。
 
         默认外物使用完整球；真机快照可显式声明 AffordToolAct 场景 link
         忽略。自身碰撞始终使用完整球，逐物体查询后恢复球与 enable 状态。
         """
-        if not getattr(self, "independent_collision_checks", True):
+        if not getattr(self, "independent_collision_checks", True) and not diagnostic_only:
             return {"checked": False, "source": "curobo_solver_only",
                     "scene_collision": None, "self_collision": None,
                     "joint_limit_violation": None, "colliding_obstacles": [],
@@ -1465,6 +1466,8 @@ class SynchronousPlanner:
             checked_state, scene_hits=scene_hits, self_hits=self_indices,
         )
         return {
+            "checked": True, "diagnostic_only": bool(diagnostic_only),
+            "joint_positions_rad": list(np.asarray(positions, dtype=float)),
             "joint_limit_violation": bounds,
             "self_collision": self_hit,
             "scene_collision": bool(obstacles),
@@ -1491,7 +1494,7 @@ class SynchronousPlanner:
             },
         }
 
-    def _diagnose_world_obstruction(self, start, goal) -> dict:
+    def _diagnose_world_obstruction(self, start, goal, *, diagnostic_only: bool = False) -> dict:
         """只在 IK 零成功时比较无环境障碍的解，并用原场景复核。"""
         if self.collision_mode is CollisionMode.ROBOT_ONLY:
             return {"world_collision_disabled_for_probe": False, "relaxed_ik_success": None,
@@ -1510,10 +1513,11 @@ class SynchronousPlanner:
             collision = None
             error = None
             if success:
-                positions = raw.solution.detach().cpu().numpy().reshape(-1, len(self.joint_names))[0]
+                successes = raw.success.detach().cpu().numpy().reshape(-1).astype(bool)
+                positions = raw.solution.detach().cpu().numpy().reshape(-1, len(self.joint_names))[int(np.flatnonzero(successes)[0])]
                 try:
                     collision = self._collision_diagnostic(
-                        positions, context_label="world_relaxed_ik_solution"
+                        positions, context_label="world_relaxed_ik_solution", diagnostic_only=diagnostic_only
                     )
                 except Exception as diagnostic_error:
                     error = f"{type(diagnostic_error).__name__}: {diagnostic_error}"
@@ -1528,6 +1532,25 @@ class SynchronousPlanner:
             except Exception:
                 pass
 
+
+    def _attach_failure_evidence(self, result, *, start, goal, target, target_frame,
+                                 operation, positions, raw=None):
+        options = getattr(self, "diagnostic_options", None)
+        if (result.get("success") or getattr(self, "independent_collision_checks", True)
+                or options is None or options.mode != "on_failure"):
+            return
+        try:
+            from .failure_evidence import collect_solver_failure_evidence
+            from gene_agent.feedback.runtime_timing import measure_runtime
+            with measure_runtime("failure_diagnostics", "collect_curobo_failure_evidence"):
+                evidence = collect_solver_failure_evidence(self, result, start=start, goal=goal,
+                    target=target, target_frame=target_frame, operation=operation, positions=positions, raw=raw)
+            result["failure_evidence"] = evidence
+            result["message"] = evidence["conclusion"]
+        except Exception as error:
+            result["failure_evidence"] = {"collection_status": "error", "diagnostic_only": True,
+                "affects_execution_acceptance": False, "errors": [{"operation": "collect_failure_evidence",
+                "error": f"{type(error).__name__}: {error}", "traceback": traceback.format_exc()}]}
 
     def _solve(self, operation, joint_names, positions, target, target_frame, *,
                max_attempts: int = 1, non_terminal_scale: float = 1.0,
@@ -1703,7 +1726,7 @@ class SynchronousPlanner:
                             diagnostic["collision_check"] = self._collision_diagnostic(
                                 diagnostic["selected_joint_positions_rad"]
                             )
-                            diagnostic["collision_checked"] = True
+                            diagnostic["collision_checked"] = bool(diagnostic["collision_check"].get("checked", True))
                             diagnostic["collision_confirmed"] = bool(
                                 diagnostic["collision_check"]["self_collision"]
                                 or diagnostic["collision_check"]["scene_collision"]
@@ -1716,7 +1739,8 @@ class SynchronousPlanner:
                         if diagnostic["successful_seed_count"] == 0 and (budget is None or budget.allow("world_relaxed_ik", solver=True)):
                             try:
                                 diagnostic["world_obstruction_probe"] = (
-                                    self._diagnose_world_obstruction(start, goal)
+                                    self._diagnose_world_obstruction(start, goal,
+                                        diagnostic_only=not getattr(self, "independent_collision_checks", True))
                                 )
                             except Exception as diagnostic_error:
                                 diagnostic["world_obstruction_probe_error"] = (
@@ -1763,6 +1787,10 @@ class SynchronousPlanner:
                         "cuRobo returned no IK seed states or optimizer trajectory; "
                         "a trajectory visualization cannot be generated without inventing a path"
                     )
+                self._attach_failure_evidence(empty, start=start, goal=goal, target=target,
+                    target_frame=target_frame, operation=operation,
+                    positions=ordered_positions(joint_names, positions, self.joint_names))
+                empty["duration_s"] = time.perf_counter()-started
                 return empty
             success = bool(raw.success.all().item())
             result = dict(success=success, status=str(getattr(raw, "status", "success" if success else "solver_failed")),
@@ -1958,6 +1986,9 @@ class SynchronousPlanner:
                 else:
                     result["collision_verification"] = {
                         "checked": False, "valid": None, "source": "curobo_solver_only"}
+            self._attach_failure_evidence(result, start=start, goal=goal, target=target,
+                target_frame=target_frame, operation=operation,
+                positions=ordered_positions(joint_names, positions, self.joint_names), raw=raw)
             if not result.get("success") and operation != "ik" and result.get(
                     "failure_category") in {
                         "path_collision", "path_not_found", "solver_rejected",

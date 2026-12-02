@@ -63,3 +63,27 @@ def test_viser_capture_keeps_pixels_and_provenance_without_touching_run(tmp_path
     assert record['base_scene_snapshot_sha256']=='initial'
     assert original.read_bytes()==before
     assert list(run.iterdir())==[original]
+
+
+def test_plan_target_overlay_switches_pose_and_clears_missing_target():
+    app=module.RealworldDashboard.__new__(module.RealworldDashboard)
+    calls=[];removed=[]
+    def add(kind,path,*args,**kwargs):
+        calls.append((kind,path,args,kwargs))
+        return SimpleNamespace(remove=lambda:removed.append(path))
+    app.server=SimpleNamespace(scene=SimpleNamespace(
+        add_frame=lambda p,**kw:add('frame',p,**kw),
+        add_label=lambda p,*a,**kw:add('label',p,*a,**kw)))
+    app.plan_target_handles=[];app.plan_target_info=SimpleNamespace(content='')
+    target=np.eye(4);target[:3,3]=[.3,.2,.1]
+    app._show_plan_target({'target_tcp_pose_world':target,'target_source':'stage.json'})
+    np.testing.assert_allclose(calls[0][3]['position'],[.3,.2,.1])
+    assert calls[1][2]==('规划目标 TCP',)
+    assert '[0.30000, 0.20000, 0.10000]' in app.plan_target_info.content
+    target=target.copy();target[2,3]=.2
+    app._show_plan_target({'target_tcp_pose_world':target,'target_source':'next.json'})
+    assert len(removed)==2
+    np.testing.assert_allclose(calls[-2][3]['position'],[.3,.2,.2])
+    app._show_plan_target({'target_tcp_pose_world':None})
+    assert len(removed)==4 and app.plan_target_handles==[]
+    assert '未记录' in app.plan_target_info.content

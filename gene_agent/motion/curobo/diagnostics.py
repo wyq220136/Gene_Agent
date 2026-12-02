@@ -18,8 +18,8 @@ class DiagnosticOptions:
     def __post_init__(self):
         if self.mode not in ('off','on_failure') or not math.isfinite(self.budget_s) or self.budget_s < 0:
             raise ValueError('诊断mode/budget无效')
-        if not 0 <= self.max_solver_calls <= 1 or not 0 <= self.max_candidates <= 3:
-            raise ValueError('诊断最多一次补充IK、三个候选')
+        if not 0 <= self.max_solver_calls <= 2 or not 0 <= self.max_candidates <= 3:
+            raise ValueError('诊断最多两次补充IK、三个候选')
 
 
 class DiagnosticBudget:

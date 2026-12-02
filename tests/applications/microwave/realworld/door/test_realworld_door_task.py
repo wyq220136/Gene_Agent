@@ -17,20 +17,27 @@ def _options(tmp_path, part, observe):
 def test_open_subtask_reobserves_after_handle_before_push(tmp_path, monkeypatch):
     angles = iter((0., .43))
     received = []
+    events = []
 
     def skill(**kwargs):
         angle = kwargs["observe_collision_scene"]()
         received.append((kwargs["skill_id"], angle))
+        events.append(kwargs["skill_id"])
         return {"success": True, "status": "executed", "postcondition": {
             "status": "pass", "source": "observed_door_angle",
         }}
 
+    def transition(**kwargs):
+        events.append("return_default_tcp")
+        return {"success": True, "status": "executed"}
+    monkeypatch.setattr(door_task, "_run_handle_to_push_transition", transition)
     monkeypatch.setattr(door_task, "run_observed_door_skill", skill)
     report = door_task.run_observed_door_subtask(
         **_options(tmp_path, "open", lambda: next(angles))
     )
     assert report["success"] is True
     assert received == [("handle_pull", 0.), ("push_open", .43)]
+    assert events == ["handle_pull", "return_default_tcp", "push_open"]
     assert [row["skill_id"] for row in report["skills"]] == ["handle_pull", "push_open"]
     assert (tmp_path / "door/door_subtask_result.json").is_file()
 

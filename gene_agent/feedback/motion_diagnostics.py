@@ -90,6 +90,9 @@ class MotionFailureSummary:
     unknowns: tuple[str, ...] = ()
     next_actions: tuple[str, ...] = ()
     diagnostic_facts: tuple[str, ...] = ()
+    evidence_strength: str | None = None
+    collection_status: str | None = None
+    absolute_unreachability_proven: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         result = asdict(self)
@@ -149,10 +152,11 @@ def summarize_motion_failure(
     collision_snapshot: Mapping[str, Any] | None = None,
 ) -> MotionFailureSummary:
     """从一次后端结果生成稳定摘要，保留“未知”而不臆测碰撞原因。"""
+    evidence = _mapping(result.get("failure_evidence"))
     category = str(result.get("failure_category") or "unknown")
     start = _mapping(result.get("start_state_check"))
     start_collision = _mapping(start.get("collision_diagnostic"))
-    ik = _mapping(result.get("ik_diagnostic"))
+    ik = _mapping(result.get("ik_diagnostic")) or _mapping(_mapping(evidence.get("goal")).get("ik"))
     solver = _mapping(result.get("solver_diagnostic"))
     detail = _mapping(result.get("failure_detail"))
     reason_code = str(detail.get("reason_code")) if detail.get("reason_code") else None
@@ -191,7 +195,7 @@ def summarize_motion_failure(
         collision_evidence_source = collision.get("checked_configuration") or detail.get("evidence_source")
     unknowns, actions = [], []
     if category in {"goal_ik_no_solution", "ik_pose_not_converged", "ik_constraint_rejected"}:
-        if not probe:
+        if not probe and not evidence:
             unknowns.append("未记录去除场景碰撞的对照；失败候选的碰撞结果不等于目标的碰撞结论。")
         if not result.get("target_kinematics"):
             unknowns.append("未记录目标伸展边界、Jacobian或候选关节余量。")
@@ -214,7 +218,7 @@ def summarize_motion_failure(
         )
     elif reason_code == "goal_pose_not_converged":
         kind = "goal_ik_not_converged"
-        conclusion = "目标 IK 位姿误差未收敛；当前证据不能确认碰撞或绝对不可达。"
+        conclusion = "本次IK搜索未产生满足记录位姿容差的目标解。"
     elif reason_code == "path_self_collision":
         kind = "path_self_collision"
         conclusion = "候选路径在记录的 waypoint 发生机器人自碰撞。"
@@ -226,7 +230,7 @@ def summarize_motion_failure(
         conclusion = "候选路径中的记录 waypoint 违反关节限位。"
     elif reason_code == "path_optimization_failed_no_confirmed_collision":
         kind = "path_not_found"
-        conclusion = "目标 IK 已有候选，但轨迹优化未返回完整可行路径；已检查证据未确认碰撞或关节限位。"
+        conclusion = "本次轨迹优化返回失败；原始聚合误差不作为目标可达证明。"
     elif reason_code in {"goal_multiple_constraints", "path_multiple_constraints"}:
         kind = reason_code
         conclusion = str(detail.get("human_summary") or "候选同时违反多项约束。")
@@ -251,7 +255,7 @@ def summarize_motion_failure(
         elif world_disabled_failed:
             conclusion = "目标 IK 未收敛；关闭场景碰撞后仍失败，当前没有证据指向场景碰撞。"
         else:
-            conclusion = "目标 IK 未收敛；现有证据不能确认碰撞是原因。"
+            conclusion = "本次IK搜索没有返回可接受目标解；候选误差及约束按记录分别列出。"
     elif category in {"goal_collision", "collision_postcheck_rejected"}:
         kind = "goal_collision"
         conclusion = "目标姿态或返回轨迹未通过碰撞复核。"
@@ -270,6 +274,30 @@ def summarize_motion_failure(
         kind = category
         conclusion = str(result.get("message") or "规划失败，当前证据不足以进一步归因。")
 
+    facts = list(evidence.get("facts") or ())
+    collection_status = evidence.get("collection_status")
+    strength = detail.get("evidence_strength")
+    if evidence.get("conclusion"):
+        kind = str(evidence.get("classification") or kind)
+        conclusion = str(evidence["conclusion"])
+        strength = ("confirmed_configuration" if str(evidence.get("classification", "")).startswith("confirmed_")
+                    or evidence.get("classification") == "validated_goal_but_path_optimizer_failed" else "finite_search")
+    if evidence:
+        facts.append("失败证据采集状态="+str(collection_status)+"；执行接受条件未改变。")
+        for error in evidence.get("errors", ()):
+            unknowns.append("诊断程序错误："+str(error.get("operation"))+"："+str(error.get("error")))
+        skipped = _mapping(evidence.get("budget")).get("skipped") or ()
+        if skipped:
+            unknowns.append("未完成的具体证据项："+", ".join(skipped))
+    reach = _mapping(_mapping(result.get("target_kinematics")).get("reach_envelope"))
+    proven = reach.get("tolerance_target_outside_envelope") is True
+    if proven:
+        kind = "goal_outside_model_reach_envelope"
+        conclusion = (f"保存模型的必要伸展界已排除此目标：允许位姿容差后仍需肩腕距离 "
+            f"{float(reach['min_required_with_tolerances_m'])*1000:.2f} mm，"
+            f"模型上限 {float(reach['max_shoulder_wrist_m'])*1000:.2f} mm。")
+        strength = "model_bound_proof"
+        facts.append("证明范围：本次模型、TCP标定、目标位置/姿态与所记录容差；不等于对任意姿态/任意摆位不可达。")
     return MotionFailureSummary(
         kind=kind,
         conclusion=conclusion,
@@ -305,6 +333,8 @@ def summarize_motion_failure(
         colliding_obstacles=obstacles,
         collision_groups=groups,
         unknowns=tuple(unknowns), next_actions=tuple(actions),
+        diagnostic_facts=tuple(facts), evidence_strength=strength,
+        collection_status=collection_status, absolute_unreachability_proven=proven,
     )
 
 
@@ -329,7 +359,7 @@ def summarize_motion_result(result, snapshot=None) -> MotionFailureSummary:
     actions = ['查看所选候选及同次规划快照，核对TCP、约束和碰撞几何。']
     if summary.scene_collision or summary.self_collision:
         actions = ['先查看碰撞双方与候选姿态；不能仅放宽IK误差或禁用碰撞。']
-    facts=[]
+    facts=list(summary.diagnostic_facts)
     bundle=_mapping(raw.get('diagnostic'))
     if raw.get('diagnostic_error'):unknowns.append('旁路诊断失败：'+str(raw['diagnostic_error']))
     candidates=_mapping(bundle.get('candidates'))
