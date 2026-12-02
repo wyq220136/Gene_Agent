@@ -343,7 +343,7 @@ def test_closed_contact_rebuilds_remaining_targets_from_new_cabinet_anchor(tmp_p
 
 
 @pytest.mark.parametrize('planning_success',[True,False])
-def test_release_lifts_directly_from_measured_pose_above_door(tmp_path,monkeypatch,planning_success):
+def test_release_lifts_directly_from_measured_pose_by_short_distance(tmp_path,monkeypatch,planning_success):
     from dataclasses import replace
     events=[];hooks=[]
     release_pose=np.eye(4);release_pose[:3,:3]=np.diag([1.,-1.,-1.]);release_pose[:3,3]=[.25,.30,.16]
@@ -352,7 +352,7 @@ def test_release_lifts_directly_from_measured_pose_above_door(tmp_path,monkeypat
     retreat=replace(release,phase_id='handle_pull/08_retreat',name='retreat',tcp_pose_world=old_lift,
                     motion_kind='linear_tcp',contact_policy='handle_contact')
     targets=_targets();targets.update(phases=(release,retreat),collision_snapshot_sha256='s10')
-    up_pose=release_pose.copy();up_pose[2,3]=.31
+    up_pose=release_pose.copy();up_pose[2,3]=.175
     def scene(frame,q,pose):
         value=_scene('initial',q=q,width=.08,door=.5)
         value['snapshot'].update(snapshot_sha256=f's{frame}',records=[
@@ -397,7 +397,8 @@ def test_release_lifts_directly_from_measured_pose_above_door(tmp_path,monkeypat
     assert events==(['release','plan_lift','lift'] if planning_success else ['release','plan_lift'])
     assert hooks==(['release','retreat'] if planning_success else ['release'])
     assert not observations and 'pre_lift_retreat' not in report
-    assert report['retreat_clearance']['door_top_world_z_m']==pytest.approx(.26)
+    assert report['retreat_clearance']['actual_lift_m']==pytest.approx(.015)
+    assert report['retreat_clearance']['max_lift_m']==.02
     if not planning_success:assert report['first_failure']['code']=='path_not_found'
     np.testing.assert_array_equal(retreat.tcp_pose_world,old_lift)
 

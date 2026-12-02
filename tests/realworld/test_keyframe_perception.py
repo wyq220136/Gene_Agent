@@ -130,7 +130,7 @@ def test_closed_door_noise_padding_but_not_gross_wrong_angle(prepared_no_knob):
         LiveArticulationReader(record)(_partial_observation(record,{BOWL,MICROWAVE},door=math.radians(-12.)))
 
 
-def test_cold_registration_expires_then_requires_new_frame(tmp_path,monkeypatch):
+def test_cold_registration_records_age_without_requesting_an_extra_frame(tmp_path,monkeypatch):
     from test_pose_tracking import _settings
     from gene_agent.realworld import pose_tracking as module
     from gene_agent.perception_modules.pose_est.pose_client import PoseSessionMissing
@@ -142,10 +142,11 @@ def test_cold_registration_expires_then_requires_new_frame(tmp_path,monkeypatch)
     monkeypatch.setattr(module.time,'time',lambda:next(stamps))
     def recover(obj,session,**kw):
         return {'ok':True,'session_id':session,'camera_id':'0','T_camera_object':np.eye(4).tolist()}
-    with pytest.raises(module.PoseInitializationNeedsFreshFrame):
-        module.track_observed_scene_from_capture(**settings,recover_session=recover)
+    result=module.track_observed_scene_from_capture(**settings,recover_session=recover)
+    assert result.frame_number==42 and result.timestamp_ms==1000000.
     diagnostic=json.loads((settings['output_dir']/'capture_provenance.json').read_text())
-    assert diagnostic['execution_frame_usable'] is False
+    assert diagnostic['execution_frame_usable'] is None
+    assert diagnostic['frame_age_policy']=='record_only'
     assert diagnostic['processing_age_s']==6.
 
 

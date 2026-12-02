@@ -352,7 +352,8 @@ def run_observed_door_skill(
 
 
 def _run_clearance_motion(*, scene, target, phase_id, contact_policy, make_runtime,
-                          planner_pool, output_dir, seed, planner_mode, details):
+                          planner_pool, output_dir, seed, planner_mode, details,
+                          motion_kind="linear_tcp"):
     """使用原真机运动合同执行换位段；碰撞和执行检查保持原样。"""
     from gene_agent.motion.model import CollisionPolicy, MotionOperation, MotionRequest, PoseTarget
     from gene_agent.realworld.planning import prepare_plan_only_context
@@ -363,7 +364,7 @@ def _run_clearance_motion(*, scene, target, phase_id, contact_policy, make_runti
     group = scene["snapshot"]["active_group"]
     phase = DoorPhase(phase_id, "push_open", "retreat", target,
         float(scene["provenance"]["door_angle_rad"]),
-        float(scene["provenance"]["gripper_widths_m"][group]), "linear_tcp", contact_policy)
+        float(scene["provenance"]["gripper_widths_m"][group]), motion_kind, contact_policy)
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     stage_scene = export_observed_door_stage_scene(scene, phase, output_dir=output)
@@ -371,7 +372,7 @@ def _run_clearance_motion(*, scene, target, phase_id, contact_policy, make_runti
     context = prepare_plan_only_context(stage_scene, group=group, planner_pool=planner_pool,
                                         seed=seed, planner_mode=mode)
     request = MotionRequest(f"{phase_id}:{stage_scene['snapshot']['snapshot_sha256'][:12]}",
-        MotionOperation.LINEAR_TCP, group, context["start"],
+        MotionOperation(motion_kind), group, context["start"],
         PoseTarget("world_tcp", np.asarray(target, dtype=float)), context["scene"],
         CollisionPolicy(), seed=seed, planner_mode=mode)
     planned = context["planner"].plan(request)
@@ -407,7 +408,7 @@ def _run_open_door_wrap(*, scene, inner_target, observe_collision_scene, make_ru
             scene=scene, target=target, phase_id=phase_id, contact_policy="avoid_door",
             make_runtime=make_runtime, planner_pool=planner_pool,
             output_dir=output / name, seed=seed, planner_mode=planner_mode,
-            details={"source": "handle_to_push_free_edge_wrap"})
+            details={"source": "handle_to_push_free_edge_wrap"}, motion_kind="plan")
         report["stages"].append(step)
         if not step["success"]:
             failure = step.get("execution", {}).get("failure") or {}

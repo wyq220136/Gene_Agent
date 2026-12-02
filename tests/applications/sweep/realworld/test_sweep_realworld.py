@@ -234,3 +234,15 @@ def test_nonzero_sdk_model_residual_does_not_move_observed_brush(tmp_path):
     assert provenance["sdk_model_tcp_registration"]["applied_for_planning"] is True
     np.testing.assert_allclose(provenance["T_world_tcp_observed_from_sdk"],
                               observed_flange@profile["T_sdk_flange_operation_tcp"])
+
+
+def test_new_capture_skips_ttl_rejection_but_cached_snapshot_keeps_it():
+    snapshot=snapshot_payload()
+    snapshot['observed_at_unix_ms']-=120000.
+    snapshot['hold']['confirmed_at_unix_ms']-=120000.
+    validate_snapshot(snapshot,max_age_s=1.,check_freshness=False)
+    with pytest.raises(ValueError,match='过期'):
+        validate_snapshot(snapshot,max_age_s=1.)
+    snapshot['pose_frame_verified']=False
+    with pytest.raises(ValueError,match='同帧'):
+        validate_snapshot(snapshot,max_age_s=1.,check_freshness=False)

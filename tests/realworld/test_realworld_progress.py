@@ -75,3 +75,20 @@ def test_readonly_evidence_does_not_rewrite_old_logs(tmp_path):
     before={p:p.read_bytes() for p in tmp_path.rglob('*.json')}
     assert module.stage_failure_evidence(tmp_path)[0]['execution_status'].startswith('not_executed')
     assert before=={p:p.read_bytes() for p in tmp_path.rglob('*.json')}
+
+
+@pytest.mark.parametrize('kind',['execution_result','planning_result'])
+def test_progress_separates_operation_duration_from_run_timeline(tmp_path,monkeypatch,capsys,kind):
+    from gene_agent.feedback import realworld_diagnostics as diagnostics
+    recorder=diagnostics.RealworldRunDiagnostics(tmp_path)
+    recorder._progress_started=100.
+    monkeypatch.setattr(diagnostics.time,'monotonic',lambda:105.)
+    recorder.progress(kind,phase='handle_pull/08_retreat',elapsed_s=1.25,
+        status='executed',success=True,record={})
+    event=json.loads((tmp_path/'progress.jsonl').read_text())
+    assert not recorder.errors
+    assert event['elapsed_s']==5. and event['duration_s']==1.25
+    assert event['kind']==kind
+    text=capsys.readouterr().out
+    assert '+5.00s' in text
+    if kind=='execution_result':assert 'duration_s=1.250' in text

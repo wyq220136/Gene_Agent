@@ -366,7 +366,7 @@ def plan_observed_door_stage(
     start = context["start"]
     names, q = start.joint_names, start.positions_rad
     if phase.phase_id in targets.get("fixed_orientation_phase_ids", ()):
-        # 已经退离门后只做定姿态上抬；不再用局部旋转候选扫向门板。
+        # 松爪后短上抬保持实测姿态；姿态调整留给后续cuRobo绕门换位。
         budget_data = None
         local_search = None
     else:

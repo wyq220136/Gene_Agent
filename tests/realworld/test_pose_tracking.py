@@ -74,15 +74,24 @@ def test_multiobject_tracking_reads_one_frozen_frame_and_composes_frames(tmp_pat
     assert camera["timestamp_ms"] == 1000000.
 
 
-def test_multiobject_tracking_rejects_stale_capture_before_pose_requests(tmp_path):
+@pytest.mark.parametrize('age_at_input_s,age_at_result_s',[(2.,2.),(.5,6.)])
+def test_tracking_records_frame_age_without_rejecting_before_or_after_inference(
+        tmp_path,monkeypatch,age_at_input_s,age_at_result_s):
+    from gene_agent.realworld import pose_tracking as module
+    calls=[]
     class PoseClient:
-        def track_frame(self, *_args, **_kwargs):
-            raise AssertionError("过期帧不应发送给 Pose server")
-
-    settings = _settings(tmp_path, PoseClient())
-    settings["now_ms"] = 1002000.
-    with pytest.raises(ValueError, match="过期"):
-        track_observed_scene_from_capture(**settings)
+        def track_frame(self,session_id,**kwargs):
+            calls.append(session_id)
+            return {'ok':True,'session_id':session_id,'camera_id':'0','T_camera_object':_pose(.2)}
+    settings=_settings(tmp_path,PoseClient());settings.pop('now_ms')
+    stamps=iter([1000.+age_at_input_s,1000.+age_at_result_s])
+    monkeypatch.setattr(module.time,'time',lambda:next(stamps))
+    observed=track_observed_scene_from_capture(**settings)
+    assert len(calls)==2 and observed.timestamp_ms==1000000.
+    record=json.loads((settings['output_dir']/'capture_provenance.json').read_text())
+    assert record['processing_age_s']==age_at_result_s
+    assert record['frame_age_policy']=='record_only'
+    assert record['execution_frame_usable'] is None
 
 
 def test_multiobject_tracking_rejects_files_modified_between_objects(tmp_path):
@@ -107,7 +116,7 @@ def test_multiobject_tracking_rejects_wrong_camera_response(tmp_path):
         track_observed_scene_from_capture(**_settings(tmp_path, PoseClient()))
 
 
-def test_multiobject_tracking_rechecks_age_after_slow_pose_requests(tmp_path, monkeypatch):
+def test_multiobject_tracking_records_slow_pose_request_age_without_rejection(tmp_path, monkeypatch):
     from gene_agent.realworld import pose_tracking as module
 
     class PoseClient:
@@ -119,9 +128,11 @@ def test_multiobject_tracking_rechecks_age_after_slow_pose_requests(tmp_path, mo
     settings.pop("now_ms")
     clock = iter((1000.5, 1002.0))
     monkeypatch.setattr(module.time, "time", lambda: next(clock))
-    with pytest.raises(ValueError, match="完成时.*过期"):
-        track_observed_scene_from_capture(**settings)
-    assert not settings["output_dir"].exists()
+    result=track_observed_scene_from_capture(**settings)
+    assert result.timestamp_ms==1000000.
+    provenance=json.loads((settings['output_dir']/'capture_provenance.json').read_text())
+    assert provenance['processing_age_s']==2.
+    assert provenance['frame_age_policy']=='record_only'
 
 
 def test_tracking_rejects_capture_without_host_time(tmp_path):

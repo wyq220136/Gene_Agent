@@ -174,22 +174,18 @@ def test_no_knob_scene_does_not_require_or_invent_knob_observation(tmp_path, mon
 
 
 @pytest.mark.parametrize("include_knob", [False, True])
-def test_live_scene_rejects_stale_door_reading_before_scene_export(tmp_path, monkeypatch, include_knob):
-    """上一轮门角不能流入新一轮碰撞场景。"""
+def test_fresh_scene_keeps_angle_timestamp_without_rejecting_its_age(tmp_path,monkeypatch,include_knob):
     from gene_agent.realworld.microwave import scene as module
-    monkeypatch.setattr(module.time, "time", lambda: 1000.)
-    observed, robots, grippers, angles, static = _inputs(tmp_path)
-    angles["door"]["observed_at_unix_ms"] = 996000.
-    if not include_knob:
-        del angles["knob"]
-    with pytest.raises(ValueError, match="门角.*过期"):
-        build_live_microwave_collision_scene(
-            observed=observed, robots=robots, grippers=grippers,
-            angles=angles, scene_parameters=static, max_age_s=2.,
-            include_knob=include_knob,
-            microwave_pose_mesh_path="microwave/meshes/obj_mesh.obj",
-        )
-    assert not static["output_dir"].exists()
+    monkeypatch.setattr(module.time,'time',lambda:1000.)
+    observed,robots,grippers,angles,static=_inputs(tmp_path)
+    angles['door']['observed_at_unix_ms']=996000.
+    if not include_knob:del angles['knob']
+    result=build_live_microwave_collision_scene(
+        observed=observed,robots=robots,grippers=grippers,angles=angles,
+        scene_parameters=static,max_age_s=2.,include_knob=include_knob,
+        microwave_pose_mesh_path='microwave/meshes/obj_mesh.obj')
+    assert result['provenance']['live_state']['door']['observed_at_unix_ms']==996000.
+    assert result['provenance']['live_state']['freshness_check']=='fresh_input_age_record_only'
 
 
 def test_live_scene_rejects_missing_other_arm(tmp_path, monkeypatch):
@@ -437,10 +433,17 @@ def test_parallel_robot_sample_rejects_stale_or_misattributed_data(tmp_path, mon
     if bad == "stale": samples["right"]["started_monotonic_s"] -= 10.
     elif bad == "future": samples["right"]["started_monotonic_s"] += 10.
     else: samples["right"]["width_source"] = "confirmed_execution_endpoint"
-    with pytest.raises(ValueError, match="过期|来源"):
-        build_live_microwave_collision_scene(observed=observed, robots=robots, grippers=grippers,
-            angles=angles, scene_parameters=static, max_age_s=2.,
-            microwave_pose_mesh_path="microwave/meshes/obj_mesh.obj", robot_samples=samples)
+    def run():
+        return build_live_microwave_collision_scene(observed=observed,robots=robots,grippers=grippers,
+            angles=angles,scene_parameters=static,max_age_s=2.,
+            microwave_pose_mesh_path="microwave/meshes/obj_mesh.obj",robot_samples=samples)
+    if bad=='stale':
+        result=run()
+        live=result['provenance']['live_state']
+        assert live['robot_sample_age_policy']=='record_only'
+        assert live['robot_sample_times']['right']['started_monotonic_s']==samples['right']['started_monotonic_s']
+    else:
+        with pytest.raises(ValueError,match="时间|来源"):run()
 
 
 @pytest.mark.parametrize("scoped",[True,False])
@@ -470,15 +473,10 @@ def test_task16_export_processing_does_not_expire_accepted_operation_snapshot(
         return build_live_microwave_collision_scene(
             observed=observed,robots=robots,grippers=grippers,angles=angles,
             scene_parameters=static,max_age_s=5.,microwave_pose_mesh_path="handle.obj")
-    if input_age_s>5. or input_age_s< -1.:
-        with pytest.raises(ValueError,match="过期或时间异常"):run()
-        assert exports==[]  # 未通过输入校验的数据依然不能进入导出。
-    elif not scoped:
-        with pytest.raises(ValueError,match="导出完成时物体观测已过期"):run()
-    else:
-        result=run()
-        live=result["provenance"]["live_state"]
-        assert live["freshness_check"]=="input_then_event_scoped_reuse"
-        assert live["object_age_at_input_s"]==pytest.approx(input_age_s)
-        assert live["object_age_at_export_s"]>5.
-        assert exports[0].timestamp_ms==timestamp  # 不重写时间，也不通过重测掩盖。
+    result=run()
+    live=result["provenance"]["live_state"]
+    assert live["freshness_check"]=="fresh_input_age_record_only"
+    assert live["export_age_policy"]=="record_only"
+    assert live["object_age_at_input_s"]==pytest.approx(input_age_s)
+    assert live["object_age_at_export_s"]==pytest.approx(input_age_s+.3)
+    assert exports[0].timestamp_ms==timestamp  # Preserve the actual timestamp.

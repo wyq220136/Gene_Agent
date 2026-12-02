@@ -61,7 +61,8 @@ print("SWEEP_READ_ONLY="+json.dumps({"pose":pose.tolist(),"joints":q.tolist()}))
 
 
 def validate_snapshot(snapshot: dict, *, max_age_s: float, allow_synthetic: bool = False,
-                      allow_first_frame_preview: bool = False) -> None:
+                      allow_first_frame_preview: bool = False,
+                      check_freshness: bool = True) -> None:
     synthetic = snapshot.get("source") == "synthetic_fixture"
     preview = snapshot.get("source") == "first_frame_preview"
     if preview and (not allow_first_frame_preview or snapshot.get("execution_enabled") is not False
@@ -90,7 +91,7 @@ def validate_snapshot(snapshot: dict, *, max_age_s: float, allow_synthetic: bool
     observed = float(snapshot["observed_at_unix_ms"])
     if not np.isfinite(observed) or not np.isfinite(max_age_s) or max_age_s <= 0:
         raise ValueError("采集时间或有效期无效")
-    if not synthetic and not preview and not -1000 <= now-observed <= max_age_s*1000:
+    if check_freshness and not synthetic and not preview and not -1000 <= now-observed <= max_age_s*1000:
         raise ValueError("现场快照已过期或时间异常")
     hold = snapshot.get("hold", {})
     if preview:
@@ -104,7 +105,7 @@ def validate_snapshot(snapshot: dict, *, max_age_s: float, allow_synthetic: bool
     if hold.get("confirmed") is not True or not str(hold.get("source", "")).strip():
         raise ValueError("需要本次人工夹持确认，不能凭规划 attachment 判断已夹稳")
     confirmed = float(hold["confirmed_at_unix_ms"])
-    if not np.isfinite(confirmed) or (not synthetic and not -1000 <= now-confirmed <= max_age_s*1000):
+    if not np.isfinite(confirmed) or (check_freshness and not synthetic and not -1000 <= now-confirmed <= max_age_s*1000):
         raise ValueError("夹持确认已过期")
     if not str(snapshot.get("camera_serial", "")).strip() or int(snapshot["camera_frame_number"]) < 0:
         raise ValueError("缺少相机来源")
@@ -155,6 +156,7 @@ def capture_snapshot(config: dict, output: Path, *, held_brush_confirmed: bool) 
                         for role,row in config["objects"].items()},
         "hold":{"confirmed":True,"source":"manual_cli","confirmed_at_unix_ms":now},
         "pose_sources":dict(observed.sources)}
-    validate_snapshot(snapshot, max_age_s=config["max_snapshot_age_s"])
+    # 本次采集已经完成感知；时效门限只用于后续读取旧快照。
+    validate_snapshot(snapshot, max_age_s=config["max_snapshot_age_s"], check_freshness=False)
     (output / "observation.json").write_text(json.dumps(snapshot,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
     return snapshot

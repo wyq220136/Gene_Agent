@@ -381,17 +381,21 @@ def build_live_microwave_collision_scene(
 
     now_ms = time.time() * 1000.
 
-    def check_age(timestamp_ms: float, name: str, *, retained=False) -> None:
+    def validate_timestamp(timestamp_ms: float, name: str) -> None:
         value = float(timestamp_ms)
         if not math.isfinite(value) or value < 0:
             raise ValueError(f"{name} 时间无效")
+
+    def check_cached_age(timestamp_ms: float, name: str, *, retained=False) -> None:
+        validate_timestamp(timestamp_ms, name)
         if retained:
             return
-        age_ms = now_ms - value
+        age_ms = now_ms - float(timestamp_ms)
         if age_ms < -1000. or age_ms > age_limit * 1000.:
             raise ValueError(f"{name}过期或时间异常：{age_ms / 1000.:.3f} s")
 
-    check_age(observed.timestamp_ms, "物体同帧 pose ")
+    # 本轮新采集的物体/门角只记录帧龄，不因模型计算耗时拒绝。
+    validate_timestamp(observed.timestamp_ms, "物体同帧 pose ")
     joint_limits = microwave_articulated_joint_limits()
     checked_angles = {}
     for key, title in required_angles:
@@ -403,7 +407,7 @@ def build_live_microwave_collision_scene(
         lower, upper = joint_limits[key]
         if not lower - 1e-6 <= angle <= upper + 1e-6:
             raise ValueError(f"{title}规划角超出当前微波炉资产关节限位 [{lower}, {upper}] rad")
-        check_age(reading["observed_at_unix_ms"], title, retained=key in retained_angles)
+        validate_timestamp(reading["observed_at_unix_ms"], title)
         checked_angles[key] = {
             "angle_rad": angle,
             "observed_at_unix_ms": float(reading["observed_at_unix_ms"]),
@@ -429,7 +433,7 @@ def build_live_microwave_collision_scene(
     if microwave_root_anchor is not None:
         # 几何和来源字段由下层碰撞场景再次校验。这里先检查本次人工或
         # 传感器对机身静止的核对时间，拒绝把旧确认无限期沿用。
-        check_age(microwave_root_anchor["verified_at_unix_ms"], "微波炉本体锚点", retained=retained_anchor)
+        check_cached_age(microwave_root_anchor["verified_at_unix_ms"], "微波炉本体锚点", retained=retained_anchor)
         anchor = dict(microwave_root_anchor)
     if abs(checked_angles["door"]["angle_rad"]) > math.radians(1.) and (
         "handle" in mesh_name or "door" in mesh_name
@@ -479,16 +483,13 @@ def build_live_microwave_collision_scene(
                       "started_at_unix_ms", "sampled_at_unix_ms", "started_monotonic_s", "ended_monotonic_s")})
         if (not all(math.isfinite(float(v)) for v in stamps.values())
                 or stamps["sampled_at_unix_ms"] < stamps["started_at_unix_ms"]
-                or not 0 <= time.monotonic() - stamps["started_monotonic_s"] <= age_limit
-                or not 0 <= stamps["ended_monotonic_s"] - stamps["started_monotonic_s"] <= age_limit
-                or abs(stamps["started_at_unix_ms"] - observed.timestamp_ms) > age_limit * 1000.):
-            raise ValueError(f"{group} 机器人状态过期或与相机帧不同步")
+                or stamps["started_monotonic_s"] > time.monotonic()
+                or stamps["ended_monotonic_s"] < stamps["started_monotonic_s"]):
+            raise ValueError(f"{group} 机器人采样时间无效")
         if sample is not None and sample["width_source"] != source:
             raise ValueError("夹爪并行采样来源与本次复用声明不一致")
         sample_times[group] = stamps
     sampled_at_ms = max(row["sampled_at_unix_ms"] for row in sample_times.values())
-    if sampled_at_ms - now_ms > age_limit * 1000.:
-        raise ValueError("读取两臂状态耗时超过现场快照有效期")
 
     result = build_observed_collision_scene(
         observed, **dict(scene_parameters),
@@ -510,21 +511,11 @@ def build_live_microwave_collision_scene(
         "reference": "AffordToolAct/robots/realman/realman_arm.py:get_tcp_pose",
         "physical_contact_evidence": False}
     completed_at_ms = time.time() * 1000.
-    # 按操作复用时，输入已经验证帧龄/SDK采样；此处只有同步FK与文件导出，
-    # 没有下发交互命令。不能把导出的计算耗时再次当成现场状态变化而要求重测。
-    # 下一条硬件命令仍经过既有的现场守卫和SDK起点检查；不改写测量时间。
-    if not refresh:
-        if any(time.monotonic() - row["started_monotonic_s"] > age_limit for row in sample_times.values()):
-            raise ValueError("碰撞场景导出完成时机器人状态已过期")
-        if completed_at_ms - observed.timestamp_ms > age_limit * 1000.:
-            raise ValueError("碰撞场景导出完成时物体观测已过期，必须重新采集")
-        for key, title in required_angles:
-            if key not in retained_angles and completed_at_ms - checked_angles[key]["observed_at_unix_ms"] > age_limit * 1000.:
-                raise ValueError(f"碰撞场景导出完成时{title}已过期，必须重新测量")
-        if anchor is not None and not retained_anchor and completed_at_ms - float(anchor["verified_at_unix_ms"]) > age_limit * 1000.:
-            raise ValueError("碰撞场景导出完成时微波炉本体锚点已过期")
+    # 导出耗时只记录，不据此二次拒绝已构建的现场快照或触发重测。
     result["provenance"]["live_state"] = {
-        "freshness_check": "input_then_event_scoped_reuse" if refresh else "input_and_export",
+        "freshness_check": "fresh_input_age_record_only",
+        "robot_sample_age_policy": "record_only",
+        "export_age_policy": "record_only",
         "object_age_at_input_s": (now_ms - observed.timestamp_ms) / 1000.,
         "object_age_at_export_s": (completed_at_ms - observed.timestamp_ms) / 1000.,
         "robot_sampled_at_unix_ms": sampled_at_ms,

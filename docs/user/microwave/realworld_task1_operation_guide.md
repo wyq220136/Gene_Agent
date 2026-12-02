@@ -817,9 +817,9 @@ data/task_1/realworld/door_strategy.json 与 operation_strategy.json；
 
 拉门结束的25°仅为名义轨迹目标：松爪、撤离并稳定后，保留原有视觉关键帧，不再以“实测角必须位于25°±5°”拒绝交接。拉门结果记录`completion_semantics=measured_angle_handoff`、名义目标及实测角；例如实测32°，后续push_open从同一现场状态中的32°生成Knowledge候选，碰撞场景也使用该实测角，不改回25°，不新增5°网格取整。最终推开/推关到位检查保持原样；缺少终态实测帧仍不能交接。
 
-开门任务在松爪后直接执行`handle_pull/08_retreat`上抬，不再插入5cm/3cm/2cm法向后撤候选。上抬保留当前SDK/FK实测TCP的XY和姿态：目标高度取“当前高度＋原上抬量（最小0）＋5cm”和“当前门板最高点＋5cm”中的较大值。门板最高点由已观测的门板包围盒变换到world后计算，包含门板倾斜；这属于目标生成，不增加碰撞检测或退出条件。`handle_pull/skill_result.json`中的`retreat_clearance`记录门顶高度、额外抬升量和最终TCP目标。TCP高于门顶不代表整条轨迹或全部夹爪几何已无碰撞，仍由cuRobo在当前场景中规划。
+开门任务在松爪后直接执行`handle_pull/08_retreat`短上抬，不插入额外法向后撤。使用当前SDK/FK实测TCP的XY和姿态，上抬量取原Knowledge的垂直偏移并限制在0–2cm；不再强制TCP到门板顶部以上5cm。`handle_pull/skill_result.json`中的`retreat_clearance`记录原上抬量、限幅和最终TCP目标。完整换位的碰撞约束仍由cuRobo求解处理。
 
-后续绕门换位继续使用门板与柜内地板的相对位置确定内外侧。进入内侧推门前，先到把手所在自由边外延8cm的外侧过渡点，再绕过自由边到内侧过渡点，两个过渡点保持实测上抬高度且至少高于当前门顶5cm，最后接原有Knowledge选出的内侧pre_contact和推门动作；原接触目标不变。
+后续绕门换位继续使用门板与柜内地板的相对位置确定内外侧。进入内侧推门前，先到把手所在自由边外延8cm的外侧过渡点，再绕过自由边到内侧过渡点，外侧点逐步转向原内侧pre_contact姿态（旋转插值中点），内侧点采用原pre_contact姿态；高度在当前TCP与内侧目标高度之间过渡，不附加门顶高度下限。两段均用普通cuRobo避障规划，同时调整位置和姿态，最后接原有Knowledge选出的内侧pre_contact和推门动作；原接触目标不变。
 
 该换位仅用于已执行handle_pull后的push_open交接；关门与独立推门Skill不额外绕行。原上抬段沿用原有接触策略；后续绕门段把门板作为cuRobo规划障碍。每段后读取原有SDK/FK终态，不增加视觉关键帧或精度门限。`push_open/door_wrap/transition_result.json`记录两个绕门目标和各段真实规划/执行结果。路线需要本轮真机规划及实际执行验证，旧日志回放不会自动变成新轨迹。
 
@@ -829,7 +829,16 @@ data/task_1/realworld/door_strategy.json 与 operation_strategy.json；
 - 门的pull/swing/push中间指令完成后不再比较名义门角与执行推测值，也不以新旧帧递增或SDK终点二次读取差异拒绝门阶段交接。完整门Skill结束仍按已有关键帧策略稳定后重感知；后续Skill以该实测门角生成目标和碰撞场景，不增加逐指令视觉注册。
 - 声明沿用的物体不再要求旧观测来源或pose逐元素完全相同；沿用普通场景漂移容差。公共execution_handoff_error仅保留兼容签名，不再以帧号、时间递增和SDK终点差异终止Pick/Insert/Extract/Place交接。
 - 真机规划设置independent_collision_checks=False：不做独立起点碰撞预检、规划返回后的离散/连续碰撞拒绝、MuJoCo预测接触二次拒绝；cuRobo求解本身的场景避障、自碰撞和规划成败仍有效。仿真默认True，行为不变。日志中的独立collision_verification记checked=False、valid=null，不伪称独立复核通过。
-- 松爪后的额外法向后撤已删除，直接采用上述加高的上抬目标。push_open的pre_contact允许活动门板残留接触，柜体、桌面和其他障碍保留；此设置不扩展到push_close或其他任务。
+- 松爪后的额外法向后撤已删除，直接采用上述短上抬目标。push_open的pre_contact允许活动门板残留接触，柜体、桌面和其他障碍保留；此设置不扩展到push_close或其他任务。
 - 首选旧轨迹需要在新现场重新确认时，交给cuRobo重新规划，不做另一套独立碰撞复核。仅在实际状态/请求身份完全一致时复用已经成功的规划结果。
 
 上述改变不代表一次动作执行就证明完整任务成功；最终推开/关门及可见关键帧的任务后置条件按现有流程记录。真机效果须以新一轮实际运行验收。
+
+
+### 帧龄检查与进度耗时字段（2026-12-02）
+
+- 删除碰撞场景导出完成后的帧龄拒绝，以及新采集物体/门角进入场景时、新SDK采样因感知计算延迟产生的重复时效拒绝。`live_state.freshness_check=fresh_input_age_record_only`，`robot_sample_age_policy=record_only`，导出后的帧龄仅记录，`export_age_policy=record_only`。时间戳和采样来源保留，不伪造新时间。
+- 删除`track_observed_scene_from_capture`中位姿处理前、后的相机帧龄拒绝，不再因注册耗时导致帧龄超限而补采一次。仍记录原采集时间和`processing_age_s`；`frame_age_policy=record_only`，不把未检查的有效性标成通过。相机身份、帧号一致性、数据格式及文件完整性检查保留。
+- `progress.jsonl.elapsed_s`表示运行时间轴；调用方的本次操作耗时保存为`duration_s`，避免同名参数异常。终端执行完成行显示`duration_s`。
+
+- 缓存时效仍用于复用决策：Runtime会在复用的SDK样本超龄时重新读取；UDP状态读取会等待更新数据；读取旧感知文件、未明确授权沿用的柜体锚点及清扫任务的旧快照仍按缓存规则检查。清扫任务当轮刚完成采集时跳过快照TTL复核，后续读取旧快照的检查保留。

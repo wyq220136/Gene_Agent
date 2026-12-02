@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import numpy as np
+from scipy.spatial.transform import Rotation, Slerp
 
 
 def opened_door_geometry(scene: dict) -> dict:
@@ -45,27 +46,21 @@ def opened_door_geometry(scene: dict) -> dict:
 
 
 def handle_pull_retreat_pose(scene: dict, tcp: np.ndarray, *, nominal_lift_m: float,
-                             extra_lift_m: float = .05,
-                             door_top_clearance_m: float = .05) -> tuple[np.ndarray, dict]:
-    """直接上抬；保留实际XY/姿态，TCP至少高于门板最高点5cm。"""
-    geometry = opened_door_geometry(scene)
+                             max_lift_m: float = .02) -> tuple[np.ndarray, dict]:
+    """松爪后只做原有短上抬；不要求固定XY/姿态时TCP必须高过门顶。"""
     target = np.asarray(tcp, dtype=float).copy()
-    target[2, 3] = max(
-        target[2, 3] + max(0., nominal_lift_m) + extra_lift_m,
-        geometry["top_world_z_m"] + door_top_clearance_m)
+    lift_m = float(np.clip(nominal_lift_m, 0., max_lift_m))
+    target[2, 3] += lift_m
     return target, {
-        "source": "measured_tcp_and_door_top",
-        "nominal_lift_m": float(nominal_lift_m), "extra_lift_m": float(extra_lift_m),
-        "door_top_world_z_m": float(geometry["top_world_z_m"]),
-        "door_top_clearance_m": float(door_top_clearance_m),
-        "actual_lift_m": float(target[2, 3] - tcp[2, 3]),
-        "target_tcp_world": target.tolist(),
+        "source": "measured_tcp_short_lift",
+        "nominal_lift_m": float(nominal_lift_m), "max_lift_m": float(max_lift_m),
+        "actual_lift_m": lift_m, "target_tcp_world": target.tolist(),
     }
 
 
 def door_wrap_poses(scene: dict, tcp: np.ndarray, inner_target: np.ndarray,
                     *, edge_clearance_m: float = .08) -> tuple[tuple[np.ndarray, ...], dict]:
-    """先到自由边外侧再绕入内侧；保持姿态和已上抬高度，至少高于门顶5cm。"""
+    """绕自由边换位并渐变到内侧推门姿态，不再强制TCP越过门顶。"""
     geometry = opened_door_geometry(scene)
     center, normal = geometry["center_xy"], geometry["outward_xy"]
     beyond_edge = (geometry["free_edge_xy"]
@@ -73,8 +68,12 @@ def door_wrap_poses(scene: dict, tcp: np.ndarray, inner_target: np.ndarray,
     outer_distance = max(edge_clearance_m, float(np.dot(tcp[:2, 3] - center, normal)))
     inner_distance = max(edge_clearance_m, -float(np.dot(inner_target[:2, 3] - center, normal)))
     outside = np.asarray(tcp, dtype=float).copy()
-    outside[2, 3] = max(outside[2, 3], geometry["top_world_z_m"] + .05)
-    inside = outside.copy()
+    inside = np.asarray(inner_target, dtype=float).copy()
+    # 在自由边外侧完成一半姿态调整，绕至内侧时衔接原pre_contact姿态。
+    rotations = Rotation.from_matrix(np.stack((tcp[:3, :3], inner_target[:3, :3])))
+    outside[:3, :3] = Slerp([0., 1.], rotations)(.5).as_matrix()
+    inside[2, 3] = max(float(tcp[2, 3]), float(inner_target[2, 3]))
+    outside[2, 3] = .5 * (float(tcp[2, 3]) + inside[2, 3])
     outside[:2, 3] = beyond_edge + outer_distance * normal
     inside[:2, 3] = beyond_edge - inner_distance * normal
     return (outside, inside), geometry

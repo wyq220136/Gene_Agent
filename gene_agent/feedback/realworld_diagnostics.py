@@ -201,6 +201,9 @@ class RealworldRunDiagnostics:
             self.record_error('progress', error)
 
     def _progress(self, kind, **fields):
+        # elapsed_s始终表示运行时间轴；调用方传入的是本次操作耗时。
+        if 'elapsed_s' in fields:
+            fields.setdefault('duration_s', fields.pop('elapsed_s'))
         self._progress_sequence += 1
         elapsed = time.monotonic()-self._progress_started
         event = dict(schema_version=1, sequence=self._progress_sequence,
@@ -225,7 +228,7 @@ class RealworldRunDiagnostics:
             confirm = record.get('endpoint_confirmation') or {}
             readings = confirm.get('readings') or []
             final_sdk = (readings[-1].get('sdk_reading') or {}) if readings else {}
-            text += (f" elapsed_s={fields.get('elapsed_s',0.):.3f}"
+            text += (f" duration_s={fields.get('duration_s',0.):.3f}"
                      f" end_width_m={record.get('measured_end_width_m')}"
                      f" motion_complete={confirm.get('motion_complete')}"
                      f" endpoint_joint_error_rad={record.get('endpoint_error_rad')}"

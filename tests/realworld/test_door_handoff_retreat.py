@@ -1,4 +1,4 @@
-"""验证松爪后直接上抬、门顶净空和绕自由边的真机交接合同。"""
+"""验证松爪后短上抬、绕自由边换位及姿态交接的真机合同。"""
 from copy import deepcopy
 from types import SimpleNamespace
 import json
@@ -31,10 +31,11 @@ def _door_records():
     return records
 
 
+@pytest.mark.parametrize('motion_kind',['plan','linear_tcp'])
 @pytest.mark.parametrize('mode,planning_success,execution_success',[
     (None,True,True),('development',True,True),(None,False,True),(None,True,False)])
 def test_wrap_motion_uses_real_motion_types_and_runtime_signature(
-        tmp_path,monkeypatch,mode,planning_success,execution_success):
+        tmp_path,monkeypatch,mode,planning_success,execution_success,motion_kind):
     import gene_agent.realworld.planning as planning
     import gene_agent.tasks.policies.microwave_task.planning.door_scene as scenes
     tcp=np.eye(4);tcp[:3,3]=[.25,.3,.4]
@@ -46,14 +47,14 @@ def test_wrap_motion_uses_real_motion_types_and_runtime_signature(
     resolved=PlannerMode(mode or PlannerMode.CUDA_GRAPH_BENCHMARK)
     def export(actual,phase,*,output_dir):
         assert actual is scene and isinstance(phase,DoorPhase)
-        assert phase.contact_policy=='avoid_door' and phase.motion_kind=='linear_tcp'
+        assert phase.contact_policy=='avoid_door' and phase.motion_kind==motion_kind
         assert phase.gripper_width_m==.0792
         events.append('export')
         return {**scene,'snapshot':{**scene['snapshot'],'snapshot_sha256':'handoff'}}
     def plan(request):
         assert isinstance(request,MotionRequest)
         assert request.start is start and request.scene is ref
-        assert request.operation is MotionOperation.LINEAR_TCP
+        assert request.operation is MotionOperation(motion_kind)
         assert request.planner_mode is resolved and request.seed==123
         np.testing.assert_array_equal(request.target.matrix,tcp)
         received.append(request);events.append('plan')
@@ -78,7 +79,7 @@ def test_wrap_motion_uses_real_motion_types_and_runtime_signature(
     result=door._run_clearance_motion(scene=scene,target=tcp,
         phase_id='push_open/reposition_outside_edge',contact_policy='avoid_door',
         make_runtime=runtime,planner_pool=object(),output_dir=tmp_path,seed=123,
-        planner_mode=mode,details={'source':'handle_to_push_free_edge_wrap'})
+        planner_mode=mode,details={'source':'handle_to_push_free_edge_wrap'},motion_kind=motion_kind)
     assert result['success'] is (planning_success and execution_success)
     assert events==['export','context','plan']+(['execute'] if planning_success else [])
     assert json.loads((tmp_path/'transition_result.json').read_text())['success']==result['success']
@@ -87,8 +88,9 @@ def test_wrap_motion_uses_real_motion_types_and_runtime_signature(
 @pytest.mark.parametrize('angle',[0.,.5,-1.2,np.pi])
 @pytest.mark.parametrize('tilt',[0.,np.deg2rad(15.)])
 @pytest.mark.parametrize('start_z',[.20,.65])
-def test_direct_lift_clears_tilted_door_and_wrap_preserves_height(angle,tilt,start_z):
+def test_short_lift_and_wrap_go_around_edge_with_continuous_orientation(angle,tilt,start_z):
     from itertools import product
+    from scipy.spatial.transform import Rotation
     c,s=np.cos(angle),np.sin(angle);ct,st=np.cos(tilt),np.sin(tilt)
     transform=np.eye(4)
     transform[:3,:3]=np.array([[c,-s,0.],[s,c,0.],[0.,0.,1.]])@np.array([[1.,0.,0.],[0.,ct,-st],[0.,st,ct]])
@@ -99,14 +101,14 @@ def test_direct_lift_clears_tilted_door_and_wrap_preserves_height(angle,tilt,sta
     before=deepcopy(scene)
     tcp=transform@np.eye(4);tcp[:3,3]=[.4,.29,start_z]
     inner=tcp.copy();inner[:3,3]=[.38,.35,.21]
+    inner[:3,:3]=tcp[:3,:3]@Rotation.from_euler("x",60.,degrees=True).as_matrix()
     panel=np.asarray(records[0]['T_world_geom']);size=np.asarray(records[0]['geom_size'])
     corners=np.array([panel[:3,3]+panel[:3,:3]@(size*sign) for sign in product((-1.,1.),repeat=3)])
     actual_top=corners[:,2].max()
     lifted,details=handle_pull_retreat_pose(scene,tcp,nominal_lift_m=.015)
     np.testing.assert_array_equal(lifted[:2,3],tcp[:2,3])
     np.testing.assert_array_equal(lifted[:3,:3],tcp[:3,:3])
-    assert lifted[2,3]==pytest.approx(max(start_z+.065,actual_top+.05))
-    assert details['door_top_world_z_m']==pytest.approx(actual_top)
+    assert lifted[2,3]==pytest.approx(start_z+.015)
     assert details['actual_lift_m']==pytest.approx(lifted[2,3]-start_z)
     waypoints,geometry=door_wrap_poses(scene,lifted,inner)
     n,tangent=geometry['outward_xy'],geometry['toward_free_edge_xy']
@@ -116,12 +118,15 @@ def test_direct_lift_clears_tilted_door_and_wrap_preserves_height(angle,tilt,sta
     for alpha in np.linspace(0.,1.,11):
         point=(1-alpha)*outer[:2,3]+alpha*inside[:2,3]
         assert np.dot(point-geometry['free_edge_xy'],tangent)>=.08-1e-12
-    for target in waypoints:
-        np.testing.assert_array_equal(target[:3,:3],tcp[:3,:3])
-        assert target[2,3]==lifted[2,3]
-    # Even a lower measured lift endpoint must not lower the wrap targets below the door top.
-    for target in door_wrap_poses(scene,tcp,inner)[0]:
-        assert target[2,3]>=actual_top+.05-1e-12
+    expected_height=max(lifted[2,3],inner[2,3])
+    assert outer[2,3]==pytest.approx(.5*(lifted[2,3]+expected_height))
+    assert inside[2,3]==expected_height
+    angle=Rotation.from_matrix(tcp[:3,:3].T@outer[:3,:3]).magnitude()
+    assert angle==pytest.approx(np.deg2rad(30.))
+    np.testing.assert_allclose(inside[:3,:3],inner[:3,:3],atol=1e-12)
+    if start_z==.20:
+        # A low TCP is allowed to go around the free edge instead of being forced over the top.
+        assert max(outer[2,3],inside[2,3])<actual_top+.05
     assert scene==before
 
 
@@ -138,6 +143,7 @@ def test_wrap_uses_measured_start_after_each_segment_without_visual_hooks(tmp_pa
         index = len(calls)
         assert kwargs['scene']['snapshot']['snapshot_sha256'] == str(index)
         assert kwargs['contact_policy'] == 'avoid_door'
+        assert kwargs['motion_kind'] == 'plan'
         calls.append(kwargs)
         if index == failed_step:
             return {'success':False,'execution':{'failure':{'code':'blocked','message':'blocked'}}}
@@ -189,3 +195,13 @@ def test_other_paths_keep_original_observer_and_never_retreat(tmp_path,monkeypat
         make_runtime=lambda _:None,planner_pool=object(),output_dir=tmp_path,config_path='unused',
         execute=execute,max_microwave_translation_m=.005,max_microwave_rotation_rad=.1,
         max_start_error_rad=.02,max_gripper_width_error_m=.005,max_door_angle_error_rad=.05)
+
+
+@pytest.mark.parametrize('nominal,expected',[(.014956453082817872,.014956453082817872),(.12,.02)])
+def test_short_lift_caps_large_nominal_displacement_without_inspecting_objects(nominal,expected):
+    tcp=np.eye(4);tcp[:3,3]=[.248678899,.318414435,.161028233]
+    target,details=handle_pull_retreat_pose({},tcp,nominal_lift_m=nominal)
+    np.testing.assert_array_equal(target[:2,3],tcp[:2,3])
+    np.testing.assert_array_equal(target[:3,:3],tcp[:3,:3])
+    assert target[2,3]==pytest.approx(tcp[2,3]+expected)
+    assert details['actual_lift_m']==expected and details['max_lift_m']==.02
