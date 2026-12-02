@@ -129,7 +129,8 @@ def test_32_degree_handle_handoff_builds_and_plans_push_from_same_measured_scene
         def run_motion_stage(self,*a,**k):
             return {'source_format':'realworld_motion_stage','success':True,'status':'executed',
                     'measured_end':{'joint_names':['joint_1','joint_2'],'positions_rad':[.1,.2]}}
-    monkeypatch.setattr(door_skill,'_run_handle_to_push_transition',lambda **kw:{'success':True})
+    import gene_agent.realworld.microwave.door_handoff as handoff
+    monkeypatch.setattr(handoff,'choose_push_open_handoff',lambda *a,**kw:{'selected':'direct_prepare_main_path'})
     options=_options(tmp_path,observe,lambda _:Runtime(),execute=True);options.pop('skill_id')
     report=door_skill.run_observed_door_subtask(part='open',**options)
     assert report['success'],report.get('first_failure')

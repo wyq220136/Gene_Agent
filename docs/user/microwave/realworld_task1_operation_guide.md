@@ -819,11 +819,11 @@ data/task_1/realworld/door_strategy.json 与 operation_strategy.json；
 
 开门任务在松爪后直接执行`handle_pull/08_retreat`短上抬，不插入额外法向后撤。使用当前SDK/FK实测TCP的XY和姿态，上抬量取原Knowledge的垂直偏移并先限制在0–2cm，再增加真机高度余量（默认10mm，总上抬最大30mm）；不再强制TCP到门板顶部以上5cm。`handle_pull/skill_result.json`中的`retreat_clearance`记录原上抬量、限幅和最终TCP目标。完整换位的碰撞约束仍由cuRobo求解处理。
 
-拉门到内侧推门按Gene_Agent_new仿真编排：先执行`task/handle_to_push/return_default_tcp`，目标为当前机器人profile的home关节FK TCP加世界Z方向高度余量（默认10mm，XY和姿态保持home FK），采用普通cuRobo `plan`、`avoid_door`策略；随后执行`push_open/prepare_width`，显式将夹爪收到20mm，再进入原Knowledge的`push_open/00_pre_contact`和推门路径。所有推门阶段的名义开口统一为20mm，规划场景使用SDK实测开口。删除原外侧/内侧自由边8cm绕门点，原Knowledge接近点及后续接触目标不变。
+拉门到推门迁移Gene_Agent_new物理执行器`_refresh_push_start_from_actual`的完整分支。先用当前已感知/SDK状态建立20mm夹爪的私有几何副本，由原cuRobo正式门阶段规划器尝试内侧pre_contact完整路径；这里只改变夹爪几何，不推进MuJoCo动力学、不修改实测状态。能生成路径则选择`direct_prepare_main_path`，直接执行`push_open/prepare_width`收到20mm，再进入内侧接近；失败或探针异常则选择`safe_return_default_then_prepare`，先执行`task/handle_to_push/return_default_tcp`，再收到20mm并接近。两条路线复用既有真机pre_contact接触策略，允许该交接阶段的残留贴门；保留炉体、桌面、另一臂等原有cuRobo障碍与自身碰撞。没有重新引入独立起点碰撞、路径碰撞或MuJoCo接触拒绝。实际收爪后读取SDK终态，正式路径从该状态规划；预测轨迹只用于选择分支，不作为实际执行结果。所有推门阶段名义开口仍为20mm，后续接触与推门目标不变。
 
 真机额外高度由`data/task_1/realworld/door_strategy.json`中的`handle_to_push_height_margin_m`配置，默认`0.01`m；设为`0`关闭该额外余量。仅影响松爪后的短上抬和回默认TCP过渡目标，不改变pre_contact、接触点或后续推门轨迹，也不增加路点、感知或校验条件。日志中的`height_margin_m`、`home_tcp_pose_world`及最终目标可在Viser中核对。高度余量是目标几何调整，整条路径的避障仍由cuRobo求解，需要真机验证实际净空。
 
-回默认TCP只用于已执行handle_pull后的push_open交接；独立push_open也会先准备20mm开口，关门流程不变。不调用旧默认TCP函数中的新帧、门角不变等交接校验，不增加视觉关键帧、过期判断或独立碰撞复核。`handle_to_push/transition_result.json`记录回默认TCP的目标、cuRobo规划与实际执行结果；`push_open/skill_result.json`记录20mm准备及后续原阶段。新轨迹需要下一轮真机执行验证，旧日志回放不会自动改变。
+回默认TCP仅作为已执行handle_pull后交接的备选；独立push_open仍直接准备20mm，关门流程不变。仿真中的接触计数、法向冲量、门角偏差、新帧/SDK连续性检查不迁入真机；不增加视觉关键帧或感知过期判定。分支探针失败只选择备选路线，不作为正式任务失败。终端`[door_handoff_strategy] status=...`以及`push_open/handoff/handoff_strategy.json`明确记录采用哪条路线、探针的真实cuRobo结果。采用备选时，`push_open/handle_to_push/transition_result.json`记录回默认TCP结果；`push_open/skill_result.json`记录实际20mm准备和后续阶段。需要下一轮真机运行确认实际脱离及推门效果。
 
 
 ### 真机阶段交接与碰撞检查策略（2026-12-02）
@@ -846,7 +846,7 @@ data/task_1/realworld/door_strategy.json 与 operation_strategy.json；
 - 缓存时效仍用于复用决策：Runtime会在复用的SDK样本超龄时重新读取；UDP状态读取会等待更新数据；读取旧感知文件、未明确授权沿用的柜体锚点及清扫任务的旧快照仍按缓存规则检查。清扫任务当轮刚完成采集时跳过快照TTL复核，后续读取旧快照的检查保留。
 
 
-Viser的“2 · 规划轨迹”在选择轨迹段时显示该段保存的规划目标TCP坐标轴、标签及XYZ/四元数（world，米），播放采样帧时目标保持固定。新记录在轻量轨迹文件中保存目标；旧记录从同一阶段请求读取，缺失时明确提示，不使用FK终点冒充目标。重启原viewer命令即可加载此显示改动。
+Viser的“2 · 规划轨迹”通过“规划阶段（轨迹 / 失败目标）”选择查看对象。默认勾选“显示规划目标（粉色球 + 坐标轴）”，显示目标标签及XYZ/四元数（world，米），播放采样帧时目标保持固定。没有生成轨迹的失败阶段也列在这里，标记“目标（无轨迹）”；选中后显示保存的请求目标和起始关节，停用轨迹播放，不补造路径或执行结果。比如回默认TCP失败时，可直接在本视图选择`task/handle_to_push/return_default_tcp`查看目标。新记录在轻量轨迹文件中保存目标；旧记录从同一阶段请求读取，缺失时明确提示，不使用FK终点冒充目标。重启原viewer命令即可加载此显示改动。
 
 
 ### 规划失败证据（2026-12-02）

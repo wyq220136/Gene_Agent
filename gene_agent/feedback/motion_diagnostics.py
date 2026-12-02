@@ -163,7 +163,8 @@ def summarize_motion_failure(
     diagnostic = ik or solver
     collision = (_mapping(detail.get("collision_check"))
                  or _mapping(diagnostic.get("collision_check")) or start_collision)
-    probe = _mapping(ik.get("world_obstruction_probe"))
+    probe = (_mapping(ik.get("world_obstruction_probe"))
+             or _mapping(_mapping(evidence.get("goal")).get("world_obstruction_probe")))
     collision_evidence_source = None
     probe_collision = _mapping(probe.get("strict_collision_check"))
     if (
@@ -177,6 +178,11 @@ def summarize_motion_failure(
         # 该解放回完整场景严格复核所得的碰撞证据。
         collision = probe_collision
         collision_evidence_source = "world_relaxed_ik_solution"
+    confirmed_start = _mapping(evidence.get("start"))
+    if evidence.get("classification") == "confirmed_invalid_start" and confirmed_start.get("checked"):
+        # 失败后取证得到的起点事实，不是重新启用执行前的独立碰撞门限。
+        collision = confirmed_start
+        collision_evidence_source = "failed_request_start"
     obstacles = tuple(str(value) for value in collision.get("colliding_obstacles") or ())
     if not obstacles and collision_evidence_source is not None:
         obstacles = tuple(str(value) for value in probe.get("blocking_obstacles") or ())
@@ -188,8 +194,10 @@ def summarize_motion_failure(
     self_collision = _optional_bool(collision.get("self_collision"))
     joint_limit = _optional_bool(collision.get("joint_limit_violation"))
     start_valid = _optional_bool(start.get("valid"))
+    if collision_evidence_source == "failed_request_start":
+        start_valid = False
     world_disabled_failed = None
-    if probe.get("world_collision_disabled_for_probe"):
+    if probe.get("world_collision_disabled_for_probe") and probe.get("relaxed_ik_success") is not None:
         world_disabled_failed = not bool(probe.get("relaxed_ik_success"))
     if collision_evidence_source is None:
         collision_evidence_source = collision.get("checked_configuration") or detail.get("evidence_source")

@@ -21,6 +21,7 @@ def test_open_subtask_reobserves_after_handle_before_push(tmp_path, monkeypatch)
 
     def skill(**kwargs):
         angle = kwargs["observe_collision_scene"]()
+        assert kwargs["select_push_handoff"] is (kwargs["skill_id"] == "push_open")
         received.append((kwargs["skill_id"], angle))
         events.append(kwargs["skill_id"])
         return {"success": True, "status": "executed", "postcondition": {
@@ -37,7 +38,7 @@ def test_open_subtask_reobserves_after_handle_before_push(tmp_path, monkeypatch)
     )
     assert report["success"] is True
     assert received == [("handle_pull", 0.), ("push_open", .43)]
-    assert events == ["handle_pull", "return_default_tcp", "push_open"]
+    assert events == ["handle_pull", "push_open"]
     assert [row["skill_id"] for row in report["skills"]] == ["handle_pull", "push_open"]
     assert (tmp_path / "door/door_subtask_result.json").is_file()
 

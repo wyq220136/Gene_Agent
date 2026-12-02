@@ -112,3 +112,19 @@ def test_effective_spheres_reuses_public_to_planner_joint_mapping():
     rows,_=effective_spheres(planner,[.2],{'active_group':'right'})
     assert calls==[(['public_q'],[.2])]
     assert rows[0]['center_world_m']==[.1,0,0]
+
+
+def test_two_solver_diagnostic_budget_keeps_exact_omission_reason():
+    b=DiagnosticBudget(DiagnosticOptions(max_solver_calls=2))
+    assert b.allow('followup_ik',solver=True)
+    assert b.allow('world_relaxed_ik',solver=True)
+    assert not b.allow('another',solver=True)
+    data=b.to_dict()
+    assert data['solver_calls']==data['max_solver_calls']==2
+    assert data['skip_reasons']['another']==['max_solver_calls_reached']
+
+
+def test_time_budget_omission_is_distinguished_from_solver_cap():
+    b=DiagnosticBudget(DiagnosticOptions(budget_s=0,max_solver_calls=2))
+    assert not b.allow('followup_ik',solver=True)
+    assert b.to_dict()['skip_reasons']['followup_ik']==['wall_time_budget_exhausted']

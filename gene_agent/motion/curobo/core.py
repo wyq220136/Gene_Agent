@@ -1739,7 +1739,7 @@ class SynchronousPlanner:
                         if diagnostic["successful_seed_count"] == 0 and (budget is None or budget.allow("world_relaxed_ik", solver=True)):
                             try:
                                 diagnostic["world_obstruction_probe"] = (
-                                    self._diagnose_world_obstruction(start, goal,
+                                    self._diagnose_world_obstruction(start, diagnostic_goal,
                                         diagnostic_only=not getattr(self, "independent_collision_checks", True))
                                 )
                             except Exception as diagnostic_error:

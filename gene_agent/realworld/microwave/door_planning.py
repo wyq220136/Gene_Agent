@@ -481,6 +481,7 @@ def plan_observed_door_stage(
             failure_category = "invalid_trajectory"
     result = {
         "kind": "observed_door_stage_plan_only",
+        "planning_role": targets.get("planning_role", "execution"),
         "phase_id": phase.phase_id,
         "skill_id": phase.skill_id,
         "success": success,
@@ -570,6 +571,7 @@ def plan_observed_door_stage(
         encoding="utf-8",
     )
     emit_lazy('planning_result', lambda:dict(phase=phase.phase_id, success=success, status=result['status'],
+         planning_role=result['planning_role'],
          elapsed_s=result['timing']['stage_wall_s'], result_ref=str(output/'result.json'),
          failure_summary=result.get('failure_summary'), target_kinematics=raw.get('target_kinematics')))
     return result

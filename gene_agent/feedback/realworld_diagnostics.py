@@ -156,7 +156,9 @@ class RealworldRunDiagnostics:
             try:
                 import subprocess
                 project = Path(__file__).resolve().parents[2]
-                files = ('gene_agent/realworld/microwave/door_plane.py',
+                files = ('gene_agent/realworld/microwave/door.py',
+                         'gene_agent/realworld/microwave/door_handoff.py',
+                         'gene_agent/realworld/microwave/door_plane.py',
                          'gene_agent/realworld/microwave/door_planning.py',
                          'gene_agent/realworld/microwave/operation_perception.py',
                          'gene_agent/knowledge/operation/handle_pull.py',
@@ -249,7 +251,8 @@ class RealworldRunDiagnostics:
                 with (self.root/'visual_index.jsonl').open('a', encoding='utf-8') as stream:
                     stream.write(json.dumps(index,ensure_ascii=False)+'\n')
                 print(f"[visual] source=physical_camera_rgbd frame={fields.get('frame')} rgb={visual['rgb']} depth={visual['depth']}",flush=True)
-            if kind == 'planning_result' and fields.get('success') is False:
+            if (kind == 'planning_result' and fields.get('success') is False
+                    and fields.get('planning_role') != 'branch_probe'):
                 summary = fields.get('failure_summary') or {}
                 from .realworld_progress import print_failure_evidence
                 print_failure_evidence(dict(phase_id=fields.get('phase'), execution_status='not_executed',

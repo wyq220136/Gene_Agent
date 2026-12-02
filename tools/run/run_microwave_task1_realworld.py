@@ -850,7 +850,8 @@ def _main(argv: list[str] | None = None) -> int:
     if args.collision_mode is not None:
         config['motion'] = {**config.get('motion', {}), 'collision_mode': args.collision_mode}
     from gene_agent.motion.curobo.diagnostics import DiagnosticOptions
-    diagnostic_options = DiagnosticOptions(mode=args.diagnostic_mode, budget_s=args.diagnostic_budget_s)
+    diagnostic_options = DiagnosticOptions(mode=args.diagnostic_mode, budget_s=args.diagnostic_budget_s,
+                                           max_solver_calls=2)
     config["diagnostics"] = asdict(diagnostic_options)
     config["curobo_optimization"] = args.curobo_optimization
     if args.check_config:

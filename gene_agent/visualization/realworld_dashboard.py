@@ -49,6 +49,8 @@ class RealworldDashboard:
         self.dynamic_handles, self.path_handle = [], None
         self.previous_path = None
         self.plan_target_handles = []
+        from gene_agent.feedback.realworld_progress import stage_failure_evidence
+        self.failures = stage_failure_evidence(timeline.root)
         server.gui.add_markdown("## 真机统一回放\n\n七个视图共用保存的 world 坐标系，单位米。"
             "动态视图播放运行中已采集的 RGB-D；不重新感知、配准、规划或控制硬件。")
         with server.gui.add_folder("视图选择（七个按钮）"):
@@ -102,14 +104,17 @@ class RealworldDashboard:
             self.next.on_click(lambda _: self.step(1))
             self.play.on_click(lambda _: self.toggle_play())
         with server.gui.add_folder("规划时间轴（保存轨迹，非实测执行）") as self.plan_folder:
-            options = tuple(f"{i:03d} · {row['label']}" for i, row in enumerate(timeline.trajectories)) or ("无保存轨迹",)
-            self.plan = server.gui.add_dropdown("轨迹段", options=options, initial_value=options[0],
-                                                disabled=not timeline.trajectories)
+            entries = self._plan_entries()
+            options = tuple(f"{i:03d} · {row['label']}" for i, row in enumerate(entries)) or ("无保存规划",)
+            self.plan = server.gui.add_dropdown("规划阶段（轨迹 / 失败目标）", options=options, initial_value=options[0],
+                                                disabled=not entries)
             self.plan_frame = server.gui.add_slider("轨迹采样帧", min=0, max=1, step=1, initial_value=0,
                                                    disabled=not timeline.trajectories)
             self.plan_play = server.gui.add_button("播放 / 暂停轨迹", disabled=not timeline.trajectories)
             self.plan_info = server.gui.add_markdown("没有保存轨迹时保持空白，不补造规划。")
-            self.plan_target_info = server.gui.add_markdown("规划目标随所选轨迹显示，单位米。")
+            self.plan_target_visible = server.gui.add_checkbox("显示规划目标（粉色球 + 坐标轴）", initial_value=True)
+            self.plan_target_visible.on_update(lambda _: self.invalidate())
+            self.plan_target_info = server.gui.add_markdown("目标随所选规划阶段显示；失败目标也可选，单位米。")
             self.plan.on_update(lambda _: self.change_plan())
             self.plan_frame.on_update(lambda _: self.invalidate())
             self.plan_play.on_click(lambda _: self.toggle_play())
@@ -118,8 +123,6 @@ class RealworldDashboard:
             self.capture_button = server.gui.add_button('保存当前 Viser 视图截图')
             self.capture_notice = server.gui.add_markdown('截图来源为保存状态的 Viser 重绘；与真实相机观测分开标记。')
             self.capture_button.on_click(self.capture_view)
-        from gene_agent.feedback.realworld_progress import stage_failure_evidence
-        self.failures = stage_failure_evidence(timeline.root)
         with server.gui.add_folder('失败阶段证据') as self.failure_folder:
             options = tuple(f'{i:03d} · {r["phase_id"]}' for i,r in enumerate(self.failures)) or ('无失败规划',)
             self.failure_select = server.gui.add_dropdown('失败阶段', options=options, initial_value=options[0], disabled=not self.failures)
@@ -189,6 +192,9 @@ class RealworldDashboard:
         self.dirty = True
 
     def toggle_play(self):
+        if self.panel == 1 and not len((self._selected_plan() or {}).get("positions_rad", ())):
+            self.playing = False
+            return
         self.playing = not self.playing
         self.last_tick = time.monotonic()
 
@@ -310,6 +316,37 @@ class RealworldDashboard:
             self.robot_root.visible = False
             self.frame_info.content = f"本帧无法显示：{error}；没有替换成其他帧。"
 
+    def _plan_entries(self):
+        """成功轨迹与失败目标分开标记；目标行不补造零长度轨迹。"""
+        rows = [dict(row, entry_kind="trajectory") for row in self.timeline.trajectories]
+        for failure in self.failures:
+            target = failure.get("target_tcp_pose_world")
+            if target is None:
+                continue
+            rows.append(dict(entry_kind="failed_target", label=f"{failure['phase_id']} · 目标（无轨迹）",
+                target_tcp_pose_world=target, target_source=failure.get("plan_ref") or failure["result_ref"],
+                source=failure["result_ref"], joint_names=failure.get("start_joint_names") or (),
+                start_positions_rad=failure.get("start_joint_positions_rad") or (),
+                failure_summary=failure.get("summary") or {}))
+        return rows
+
+    def _selected_plan(self):
+        entries = self._plan_entries()
+        if not entries:
+            return None
+        return entries[min(int(self.plan.value.split(" · ")[0]), len(entries)-1)]
+
+    def _refresh_plan_options(self):
+        entries = self._plan_entries()
+        label = str(self.plan.value).partition(" · ")[2]
+        options = tuple(f"{i:03d} · {row['label']}" for i, row in enumerate(entries)) or ("无保存规划",)
+        selected = next((option for option in options if option.partition(" · ")[2] == label), options[0])
+        self.plan.options = options
+        self.plan.value = selected
+        self.plan.disabled = not entries
+        self.previous_path = None
+        self.dirty = True
+
     def _show_plan_target(self, row):
         for handle in self.plan_target_handles:
             handle.remove()
@@ -323,19 +360,45 @@ class RealworldDashboard:
             self.server.scene.add_frame("/unified/planning_target/tcp", position=pose[:3, 3],
                 wxyz=_wxyz(pose), axes_length=.12, axes_radius=.003),
             self.server.scene.add_label("/unified/planning_target/label", "规划目标 TCP",
-                position=pose[:3, 3]),
+                position=pose[:3, 3] + np.array([0., 0., .025])),
+            self.server.scene.add_icosphere("/unified/planning_target/marker", radius=.008,
+                color=(255, 45, 165), position=pose[:3, 3]),
         ]
         xyz = ", ".join(f"{v:.5f}" for v in pose[:3, 3])
-        self.plan_target_info.content = (f"**规划目标 TCP · world · 米**\n\nXYZ：`[{xyz}]`"
+        state = " · 未生成轨迹 / 未执行" if row.get("entry_kind") == "failed_target" else ""
+        self.plan_target_info.content = (f"**规划目标 TCP · world · 米{state}**\n\nXYZ：`[{xyz}]`"
             f"\n\n四元数 wxyz：`{[round(float(v), 5) for v in _wxyz(pose)]}`"
             f"\n\n目标来源：`{row.get('target_source')}`。这是规划目标，非实测终态。")
 
     def _planning(self):
-        if not self.timeline.trajectories:
+        row = self._selected_plan()
+        if row is None:
             self._show_plan_target(None)
+            self.plan_info.content = "没有已保存的规划轨迹或目标。"
             return
         index = int(self.plan.value.split(" · ")[0])
-        row = self.timeline.trajectories[index]
+        target_only = row["entry_kind"] == "failed_target"
+        self.plan_frame.disabled = self.plan_play.disabled = target_only
+        if target_only:
+            self.playing = False
+            self.plan_frame.max = 1
+            self.plan_frame.value = 0
+            self._show_plan_target(row)
+            if self.path_handle is not None:
+                self.path_handle.remove()
+                self.path_handle = None
+            self.data.qpos[:] = self.base_qpos
+            for name, value in zip(row["joint_names"], row["start_positions_rad"]):
+                self.data.qpos[self.model.joint(name).qposadr[0]] = value
+            mujoco.mj_forward(self.model, self.data)
+            self.static.geometry.update_visuals(self.data)
+            self.static.geometry.set_robot_spheres_visible(False)
+            self.previous_path = index
+            self.plan_info.content = ("**该阶段仅保存目标：未生成轨迹、未执行。**\n\n"
+                "粉色球和坐标轴为请求目标；机器人显示保存的起始关节。\n\n"
+                + str(row["failure_summary"].get("conclusion", ""))
+                + f"\n\n来源 `{row['source']}`；没有补造轨迹。")
+            return
         self.plan_frame.max = max(1, len(row["positions_rad"])-1)
         frame = min(int(self.plan_frame.value), len(row["positions_rad"])-1)
         if self.previous_path != index:
@@ -420,9 +483,7 @@ class RealworldDashboard:
             previous = [(r["label"], r["revision"]) for r in self.timeline.frames]
             self.timeline.refresh()
             if self.timeline.refresh_reports():
-                self.previous_path = None
-                self.plan.options = tuple(f"{i:03d} · {r['label']}" for i, r in enumerate(self.timeline.trajectories)) or ("无保存轨迹",)
-                self.plan.disabled = self.plan_frame.disabled = self.plan_play.disabled = not self.timeline.trajectories
+                self._refresh_plan_options()
                 self.sample_mode.disabled = self.feedback_frame.disabled = not self.timeline.feedback
                 self.feedback_frame.max = max(1, len(self.timeline.feedback)-1)
                 self.dirty = True
@@ -435,6 +496,7 @@ class RealworldDashboard:
             failures = stage_failure_evidence(self.timeline.root)
             if failures != self.failures:
                 self.failures = failures
+                self._refresh_plan_options()
                 self.failure_select.options = tuple(f'{i:03d} · {r["phase_id"]}' for i,r in enumerate(failures)) or ('无失败规划',)
                 self.failure_select.disabled = not failures
                 self.dirty = True
@@ -442,9 +504,12 @@ class RealworldDashboard:
             period = .08 if self.panel == 1 else 1 / self.fps.value
             if now-self.last_tick >= period:
                 self.last_tick = now
-                if self.panel == 1 and self.timeline.trajectories:
-                    row = self.timeline.trajectories[int(self.plan.value.split(" · ")[0])]
-                    self.plan_frame.value = (int(self.plan_frame.value)+1) % len(row["positions_rad"])
+                if self.panel == 1:
+                    row = self._selected_plan()
+                    if row is not None and row["entry_kind"] == "trajectory":
+                        self.plan_frame.value = (int(self.plan_frame.value)+1) % len(row["positions_rad"])
+                    else:
+                        self.playing = False
                 elif self.panel in (3, 5) and self.sample_mode.value and self.timeline.feedback:
                     self.feedback_frame.value = (int(self.feedback_frame.value)+1) % len(self.timeline.feedback)
                 elif self.panel >= 2 and self.timeline.frames:
@@ -457,7 +522,7 @@ class RealworldDashboard:
         self.static_root.visible = self.panel < 2
         self.dynamic_root.visible = self.panel >= 2
         self.robot_root.visible = False
-        self.plan_target_root.visible = self.panel == 1
+        self.plan_target_root.visible = self.panel == 1 and self.plan_target_visible.value
         self.static_folder.visible = self.panel == 0
         self.plan_folder.visible = self.panel == 1
         self.dynamic_folder.visible = self.panel >= 2

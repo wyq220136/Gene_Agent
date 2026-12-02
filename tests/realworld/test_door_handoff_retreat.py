@@ -187,7 +187,7 @@ def test_finished_subtask_does_not_repeat_retreat(tmp_path,monkeypatch):
         execute=True,max_microwave_translation_m=.005,max_microwave_rotation_rad=.1,
         max_start_error_rad=.02,max_gripper_width_error_m=.005,max_door_angle_error_rad=.05)
     assert result['success']
-    assert events==['handle_pull_complete','post_contact','return_default_tcp','push_open_complete']
+    assert events==['handle_pull_complete','post_contact','push_open_complete']
     assert len(observations)==2
 
 
@@ -214,10 +214,13 @@ def test_short_lift_caps_large_nominal_displacement_without_inspecting_objects(n
     assert details['actual_lift_m']==expected and details['max_lift_m']==.02
 
 
-def test_failed_home_transition_does_not_enter_push_skill(tmp_path,monkeypatch):
+def test_subtask_propagates_push_handoff_failure(tmp_path,monkeypatch):
     skills=[]
     def skill(**kwargs):
         skills.append(kwargs['skill_id'])
+        if kwargs['skill_id']=='push_open':
+            assert kwargs['select_push_handoff']
+            return {'success':False,'status':'failed','first_failure':{'code':'path_not_found'}}
         return {'success':True,'status':'executed',
                 'postcondition':{'status':'pass','source':'observed_door_angle'}}
     monkeypatch.setattr(door,'run_observed_door_skill',skill)
@@ -228,7 +231,7 @@ def test_failed_home_transition_does_not_enter_push_skill(tmp_path,monkeypatch):
         execute=True,max_microwave_translation_m=.005,max_microwave_rotation_rad=.1,
         max_start_error_rad=.02,max_gripper_width_error_m=.005,max_door_angle_error_rad=.05)
     assert not report['success'] and report['first_failure']['code']=='path_not_found'
-    assert skills==['handle_pull']
+    assert skills==['handle_pull','push_open']
 
 
 def test_push_preparation_keeps_original_targets_ids_and_compact_width():

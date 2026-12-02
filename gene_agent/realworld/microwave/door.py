@@ -89,6 +89,7 @@ def run_observed_door_skill(
     seed: int = 123,
     planner_mode: PlannerMode | str | None = None,
     handle_grasp_force: float = 1.0,
+    select_push_handoff: bool = False,
 ) -> dict:
     """从现场状态运行一个门 Skill；未执行时只验证首个状态改变阶段。
 
@@ -130,6 +131,24 @@ def run_observed_door_skill(
         targets = build_observed_door_skill_targets(
             scene, skill_id=skill_id, config_path=config_path,
         )
+        if execute and select_push_handoff and skill_id == "push_open":
+            from .door_handoff import choose_push_open_handoff
+            strategy = choose_push_open_handoff(
+                scene, targets, planner_pool=planner_pool,
+                output_dir=destination / "handoff", seed=seed, planner_mode=planner_mode)
+            report["push_open_prepare_width_strategy"] = strategy
+            # 两条路线共用原真机接近阶段及其既定接触策略。
+            if strategy["selected"] == "safe_return_default_then_prepare":
+                transition = _run_handle_to_push_transition(
+                    observe_collision_scene=observe_collision_scene, make_runtime=make_runtime,
+                    planner_pool=planner_pool, output_dir=destination / "handle_to_push",
+                    seed=seed, planner_mode=planner_mode, config_path=config_path,
+                    observed_scene=scene)
+                report["handle_to_push_transition"] = transition
+                if not transition["success"]:
+                    report.update(status=transition["status"], first_failure=transition["first_failure"])
+                    return save()
+                scene = observe_collision_scene()  # 更新SDK起点；不请求视觉关键帧。
         from gene_agent.feedback.realworld_progress import emit, emit_lazy
         emit_lazy('skill_targets', lambda:dict(skill=skill_id, config_path=targets.get('config_path'),
              config_sha256=targets.get('config_sha256'),
@@ -402,8 +421,9 @@ def _run_clearance_motion(*, scene, target, phase_id, contact_policy, make_runti
 
 
 def _run_handle_to_push_transition(*, observe_collision_scene, make_runtime,
-                                   planner_pool, output_dir, seed, planner_mode, config_path=None):
-    """与仿真一致：拉门后回机器人 home TCP，再由推门 Skill 收到20mm。
+                                   planner_pool, output_dir, seed, planner_mode, config_path=None,
+                                   observed_scene=None):
+    """备选路线：回机器人home TCP，再由推门Skill收到20mm。
 
     这里只编排运动；保留本轮实测门角，不添加视觉刷新或交接校验。
     home 使用当前 profile 的 FK，真机只在世界Z方向增加配置的高度余量。
@@ -414,7 +434,7 @@ def _run_handle_to_push_transition(*, observe_collision_scene, make_runtime,
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     try:
-        scene = observe_collision_scene()  # SDK实读，物体仍用已有关键帧。
+        scene = observed_scene if observed_scene is not None else observe_collision_scene()
         config = ({} if config_path is None else
                   json.loads(Path(config_path).read_text(encoding="utf-8")))
         height_margin_m = float(config.get("handle_to_push_height_margin_m", .01))
@@ -490,15 +510,6 @@ def run_observed_door_subtask(
         return result
 
     for skill_id in skill_order:
-        if execute and skill_id == "push_open":
-            transition = _run_handle_to_push_transition(
-                observe_collision_scene=observe_collision_scene, make_runtime=make_runtime,
-                planner_pool=planner_pool, output_dir=output / "handle_to_push",
-                seed=seed, planner_mode=planner_mode, config_path=config_path)
-            result["handle_to_push_transition"] = transition
-            if not transition["success"]:
-                result.update(status=transition["status"], first_failure=transition["first_failure"])
-                return save()
         skill = run_observed_door_skill(
             skill_id=skill_id,
             observe_collision_scene=observe_collision_scene,
@@ -514,7 +525,12 @@ def run_observed_door_subtask(
             max_door_angle_error_rad=max_door_angle_error_rad,
             seed=seed, planner_mode=planner_mode,
             handle_grasp_force=handle_grasp_force,
+            select_push_handoff=bool(execute and skill_id == "push_open"),
         )
+        if skill.get("push_open_prepare_width_strategy") is not None:
+            result["push_open_prepare_width_strategy"] = skill["push_open_prepare_width_strategy"]
+        if skill.get("handle_to_push_transition") is not None:
+            result["handle_to_push_transition"] = skill["handle_to_push_transition"]
         rows.append({"skill_id": skill_id, "success": skill["success"],
                      "status": skill["status"],
                      "result_ref": str(output / skill_id / "skill_result.json"),

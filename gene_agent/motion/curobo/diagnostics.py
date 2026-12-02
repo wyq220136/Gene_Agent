@@ -26,12 +26,17 @@ class DiagnosticBudget:
     """软时限：单个CUDA调用不可强行打断，记录超支并停止后续检查。"""
     def __init__(self, options):
         self.options=options; self.started=time.monotonic(); self.solver_calls=0
-        self.skipped=[]; self.checks=[]
+        self.skipped=[]; self.checks=[]; self.skip_reasons={}
 
     def allow(self, name, *, solver=False):
-        if (time.monotonic()-self.started >= self.options.budget_s or
-                solver and self.solver_calls >= self.options.max_solver_calls):
-            self.skipped.append(name);return False
+        reasons = []
+        if time.monotonic()-self.started >= self.options.budget_s:
+            reasons.append("wall_time_budget_exhausted")
+        if solver and self.solver_calls >= self.options.max_solver_calls:
+            reasons.append("max_solver_calls_reached")
+        if reasons:
+            self.skipped.append(name); self.skip_reasons[name]=reasons
+            return False
         self.checks.append(name)
         if solver:self.solver_calls+=1
         return True
@@ -39,7 +44,8 @@ class DiagnosticBudget:
     def to_dict(self):
         elapsed=time.monotonic()-self.started
         return dict(budget_s=self.options.budget_s,elapsed_s=elapsed,over_budget=elapsed>self.options.budget_s,
-                    solver_calls=self.solver_calls,checks=self.checks,skipped=self.skipped,hard_timeout=False)
+                    solver_calls=self.solver_calls,max_solver_calls=self.options.max_solver_calls,
+                    checks=self.checks,skipped=self.skipped,skip_reasons=self.skip_reasons,hard_timeout=False)
 
 
 def digest(value):

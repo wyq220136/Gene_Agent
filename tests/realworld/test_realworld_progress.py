@@ -125,3 +125,56 @@ def test_legacy_failed_wrap_target_is_indexed_without_a_result_file(tmp_path):
     assert rows[0]['selected_fk_tcp_pose_world'] is None
     assert rows[0]['result_ref'].endswith('transition_result.json')
     assert not (folder/'result.json').exists()
+
+
+def test_confirmed_start_collision_does_not_require_execution_video_or_generic_goal_probe(tmp_path,capsys):
+    report=failed_run(tmp_path)
+    path=tmp_path/'open_door_first/handle_pull/phase_06/plan.json'
+    raw=json.loads(path.read_text())
+    raw['failure_evidence']={
+        'classification':'confirmed_invalid_start',
+        'conclusion':'规划起点手指与门板重叠', 'collection_status':'partial',
+        'start':{'checked':True,'scene_collision':True,'self_collision':False,
+                 'joint_limit_violation':False,'colliding_obstacles':['door_panel']},
+        'goal':{},'facts':['r_inspire_jaw_link22/sphere#136 ↔ door_panel'],
+        'budget':{'solver_calls':1,'max_solver_calls':1,
+                  'skipped':['world_relaxed_ik'],
+                  'skip_reasons':{'world_relaxed_ik':['max_solver_calls_reached']}}}
+    path.write_text(json.dumps(raw))
+    evidence=module.stage_failure_evidence(tmp_path,report)[0]
+    assert evidence['evidence_strength']=='confirmed_configuration'
+    assert evidence['root_cause_status']=='confirmed_configuration_violation'
+    assert evidence['summary']['scene_collision'] is True
+    assert evidence['summary']['start_state_valid'] is False
+    assert evidence['summary']['collision_evidence_source']=='failed_request_start'
+    assert evidence['summary']['colliding_obstacles']==['door_panel']
+    module.print_failure_evidence(evidence)
+    out=capsys.readouterr().out
+    assert '缺少执行视频' not in out and '没有实际执行视频' not in out
+    assert '[unknown] 没有关闭场景碰撞' not in out
+    assert '[diagnostic]' in out and 'max_solver_calls_reached' in out
+    assert 'scene=True' in out and 'r_inspire_jaw_link22' in out
+
+
+def test_probe_saved_in_new_evidence_is_not_reported_missing(tmp_path):
+    report=failed_run(tmp_path)
+    path=tmp_path/'open_door_first/handle_pull/phase_06/plan.json'
+    raw=json.loads(path.read_text())
+    raw['failure_evidence']={'goal':{'world_obstruction_probe':{
+        'world_collision_disabled_for_probe':True,'relaxed_ik_success':True,
+        'strict_collision_check':{'scene_collision':True,'self_collision':False,
+            'joint_limit_violation':False,'colliding_obstacles':['door_panel']}}}}
+    path.write_text(json.dumps(raw))
+    evidence=module.stage_failure_evidence(tmp_path,report)[0]
+    assert not any('关闭场景碰撞' in text for text in evidence['missing_evidence'])
+    assert evidence['summary']['world_disabled_still_failed'] is False
+    assert evidence['summary']['collision_evidence_source']=='world_relaxed_ik_solution'
+    assert evidence['summary']['colliding_obstacles']==['door_panel']
+
+
+def test_branch_probe_failure_is_not_indexed_as_terminal_operation_failure(tmp_path):
+    report=failed_run(tmp_path)
+    path=tmp_path/'open_door_first/handle_pull/phase_06/result.json'
+    result=json.loads(path.read_text());result['planning_role']='branch_probe'
+    path.write_text(json.dumps(result))
+    assert module.stage_failure_evidence(tmp_path,report)==[]

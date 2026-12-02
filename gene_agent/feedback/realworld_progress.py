@@ -117,6 +117,8 @@ def stage_failure_evidence(root, report=None):
                     'start_joint_names':(request.get('start') or {}).get('joint_names'),
                     'start_joint_positions_rad':(request.get('start') or {}).get('positions_rad'),
                     'stage_collision_snapshot_sha256':(request.get('scene') or {}).get('snapshot_sha256')}
+            if result.get('planning_role') == 'branch_probe':
+                continue  # 路线筛选失败会切换到回home，不是正式任务停止点。
             if result.get('success') is not False or not result.get('phase_id'):
                 continue
             if phase and result['phase_id'] != phase:
@@ -127,7 +129,9 @@ def stage_failure_evidence(root, report=None):
             continue
         from gene_agent.feedback.motion_diagnostics import summarize_motion_failure
         summary = summarize_motion_failure(raw).to_dict() if raw else result.get('failure_summary', {})
-        ik = raw.get('ik_diagnostic') or {}
+        collected = raw.get('failure_evidence') or {}
+        goal = collected.get('goal') or {}
+        ik = raw.get('ik_diagnostic') or goal.get('ik') or {}
         provenance_path = path.with_name('observed_stage_provenance.json')
         try:
             provenance = json.loads(provenance_path.read_text(encoding='utf-8')) if provenance_path.is_file() else {}
@@ -139,10 +143,21 @@ def stage_failure_evidence(root, report=None):
             missing.append('缺少原始 plan.json')
         if not raw.get('target_kinematics'):
             missing.append('缺少目标伸展边界与起点/候选 Jacobian 诊断')
-        if not ik.get('world_obstruction_probe'):
-            missing.append('没有关闭场景碰撞的对照求解；失败候选无碰撞不证明目标可行')
-        if not list(root.rglob('*.mp4')):
-            missing.append('没有实际执行视频；RGB-D 离散帧不能证明连续接触保持')
+        diagnostic_notes = []
+        probe = ik.get('world_obstruction_probe') or goal.get('world_obstruction_probe')
+        if not probe:
+            budget = collected.get('budget') or {}
+            skipped = [item for item in budget.get('skipped', ()) if 'world_relaxed_ik' in item]
+            if skipped:
+                reasons = budget.get('skip_reasons') or {}
+                diagnostic_notes.append('关闭场景碰撞的对照未执行：'+
+                    ', '.join(item+':'+','.join(reasons.get(item) or ['legacy_budget_rejection_reason_not_recorded'])
+                              for item in skipped)+
+                    f"；已用补充求解={budget.get('solver_calls')}/{budget.get('max_solver_calls', '旧记录未保存上限')}")
+            if summary.get('kind') != 'confirmed_invalid_start':
+                missing.append('没有关闭场景碰撞的对照求解；目标可行性按已记录的IK结果报告')
+        # 本函数索引的是未执行的规划失败，执行视频不是该层故障归因的前提。
+
         rows.append(dict(phase_id=result['phase_id'], result_ref=str(path.relative_to(root)),
             stage_snapshot_sha256=result.get('stage_collision_snapshot_sha256'),
             plan_ref=str(raw_path.relative_to(root)) if raw else None,
@@ -153,8 +168,10 @@ def stage_failure_evidence(root, report=None):
             selected_fk_tcp_pose_world=selected.get('fk_tcp_pose_world'),
             selected_joint_positions_rad=selected.get('joint_positions_rad'),
             target_kinematics=raw.get('target_kinematics'),
-            missing_evidence=missing, evidence_strength=(raw.get('failure_detail') or {}).get('evidence_strength', 'insufficient_evidence'),
-            root_cause_status='bounded_evidence; no calibrated probability estimate'))
+            missing_evidence=missing, diagnostic_notes=diagnostic_notes,
+            evidence_strength=summary.get('evidence_strength') or (raw.get('failure_detail') or {}).get('evidence_strength', 'insufficient_evidence'),
+            root_cause_status=('confirmed_configuration_violation' if summary.get('kind') == 'confirmed_invalid_start'
+                               else 'bounded_evidence; no calibrated probability estimate')))
     return rows
 
 
@@ -210,6 +227,8 @@ def print_failure_evidence(evidence):
         if state:
             print(f"[kinematics] configuration={label} Jacobian_condition_m_rad={state.get('jacobian_condition_number')} "
                   f"joint_limit_margins_rad={state.get('joint_limit_margin_rad')}",flush=True)
+    for item in evidence.get('diagnostic_notes', []):
+        print('[diagnostic] '+item, flush=True)
     for item in evidence.get('missing_evidence', []):
         print('[unknown] '+item, flush=True)
     print(f"[evidence] result={evidence['result_ref']} plan={evidence.get('plan_ref')}", flush=True)
