@@ -126,6 +126,9 @@ def retain_failed_trajectories(values, joint_count):
 
 def check_failed_trajectories(planner, paths, budget):
     """失败后的旁路采样：最多两条、每条64点，不削减正式轨迹验证。"""
+    if not getattr(planner, 'independent_collision_checks', True):
+        return dict(sampled_waypoints=0, first_invalid=None, checked=False,
+                    source='curobo_solver_only')
     count=0;first=None
     for path in paths[:2]:
         if not budget.allow('failed_trajectory_samples'):break
@@ -262,7 +265,8 @@ def capture_request_context(planner, request, snapshot):
         mounting_contact_policy=planner.mounting_contact_policy,gripper_snapshot=planner._gripper_snapshot,
         held_object=planner.held_object,attachment_spheres_tool=planner.attachment_spheres_tool,
         planner_mode=planner.planner_mode.value,random_seed=planner.random_seed,
-        collision_mode=planner.collision_mode.value)
+        collision_mode=planner.collision_mode.value,
+        independent_collision_checks=getattr(planner, "independent_collision_checks", True))
     optimization = getattr(planner, 'optimization_mode', 'baseline')
     if optimization != 'baseline':
         replay.update(optimization_mode=optimization, planner_variant='v2')
@@ -313,7 +317,8 @@ def collect_failure_diagnostics(planner, request, raw, snapshot, options, *, con
         else:check_failed_trajectories(planner,trajectories,budget)
     q,configuration=select_failure_configuration(raw,trajectories,candidates['nearest_checked'],request.start.positions_rad)
     collisions=None;errors=[]
-    if budget.allow('sphere_identity_and_pairs'):
+    if (getattr(planner, 'independent_collision_checks', True)
+            and budget.allow('sphere_identity_and_pairs')):
         try:collisions=sphere_collisions(planner,q,snapshot,budget)
         except Exception as exc:errors.append(f'spheres: {type(exc).__name__}: {exc}')
     captured = capture_request_context(planner, request, snapshot) if context is None else context

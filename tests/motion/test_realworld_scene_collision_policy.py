@@ -163,13 +163,14 @@ def test_gpu_reuse_switches_linear_path_policy_without_cross_stage_leak(tmp_path
              'mounting_contact_policy':{'scene_collision_ignore_links':['base_link','link_1']}}
     push={'lateral_m':.01,'backward_step_m':None,'cumulative_backward_m':None,'overshoot_m':.01}
     with optimization_scope('single_reuse'):
-        off=create_planner(**settings,**options,linear_path_limits=None)
+        off=create_planner(**settings,**options,linear_path_limits=None,independent_collision_checks=False)
         on=create_planner(**settings,**options,linear_path_limits=push)
         default=create_planner(**settings,**options)
         for planner,expected in [(off,None),(on,push),(off,None),
                                  (default,resolve_linear_path_limits()),(on,push),(off,None)]:
             assert np.isfinite(planner.fk(planner.joint_names,q)).all()
             assert planner.linear_path_limits==expected
+            assert planner.independent_collision_checks is (planner is not off)
         assert off._start_configuration_check(q)['valid']
 
 
@@ -238,3 +239,32 @@ def test_gpu_reuse_keeps_exact_geometry_and_buffers_across_attachment_and_world_
         assert owner.engine.attachment_spheres_tool is None
         assert owner.engine.buffers() == pointers
         assert owner.created == 1
+
+
+def test_gpu_realworld_solver_only_uses_curobo_without_independent_checks(tmp_path, monkeypatch):
+    torch=pytest.importorskip('torch');pytest.importorskip('curobo')
+    if not torch.cuda.is_available():pytest.skip('需要CUDA规划')
+    from gene_agent.motion.curobo.core import SynchronousPlanner
+    settings,q=_settings(tmp_path)
+    planner=SynchronousPlanner(**settings,
+        scene_model={'cuboid':{'far':{'dims':[.1]*3,'pose':[10.,10.,10.,1.,0.,0.,0.]}}},
+        scene_scope='realworld solver-only policy test',independent_collision_checks=False,
+        mounting_contact_policy={'scene_collision_ignore_links':['base_link','link_1']})
+    def extra_check(*args,**kwargs):pytest.fail('真机不应调用独立起点/轨迹碰撞检查')
+    monkeypatch.setattr(planner,'_start_configuration_check',extra_check)
+    monkeypatch.setattr(planner,'_configuration_validity',extra_check)
+    try:
+        target=planner.fk(planner.joint_names,q)
+        ik=planner.solve_ik(planner.joint_names,q,target)
+        assert ik['success'],ik
+        batch=planner.solve_ik_batch(planner.joint_names,q,[target],diagnose_failures=False)
+        assert batch[0]['success'],batch
+        goal=list(q);goal[0]+=.01
+        path=planner.plan_joint_target(planner.joint_names,q,goal,planner.fk(planner.joint_names,goal))
+        assert path['success'],path
+        for result in (ik,batch[0],path):
+            assert result['collision_verification']['checked'] is False
+            assert result['collision_verification']['valid'] is None
+            assert result['environment_collision_enabled'] and result['self_collision_check']
+        assert path['positions_rad']
+    finally:planner.close()

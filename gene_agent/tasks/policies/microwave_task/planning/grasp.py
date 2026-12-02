@@ -433,6 +433,7 @@ def plan_bowl_grasp_stages(
     enforce_table_angle: bool = True,
     proposals: Sequence[GraspProposal] | None = None,
     linear_path_limits: dict | None | str = "default",
+    independent_collision_checks: bool = True,
 ) -> BowlGraspStageSelection:
     """从当前 GT、实际开口快照按旧候选顺序筛 grasp 和 pregrasp。
 
@@ -474,12 +475,15 @@ def plan_bowl_grasp_stages(
             "right", robot, gripper_snapshot=stage_snapshot.get("gripper_snapshot"),
         )
         settings["linear_path_limits"] = linear_path_limits
+        settings["independent_collision_checks"] = independent_collision_checks
         planner = create_planner(
             _baseline_factory=SynchronousPlanner,
             **settings, **planner_scene_options(stage_snapshot),
             planner_mode=PlannerMode.CUDA_GRAPH_BENCHMARK, random_seed=seed,
         )
         planner.diagnostic_snapshot = stage_snapshot
+        if not independent_collision_checks:
+            return CuroboPlannerAdapter(planner, group="right", scene_revision=case.revision)
         return _BowlGeometryCheckedAdapter(
             planner, case=case, stage_snapshot=stage_snapshot,
             contact_stage=contact_stage,
@@ -515,6 +519,7 @@ def plan_bowl_grasp_stages(
             attachment_profile=attachment_profile, pool=lift_pool, seed=seed,
             output=case.output_dir / "predicted_lift" / f"{check_index:03d}_{proposal.candidate_id}",
             linear_path_limits=linear_path_limits,
+            independent_collision_checks=independent_collision_checks,
         )
 
     from gene_agent.skills.library.pick.pregrasp_search import PregraspRequestCache

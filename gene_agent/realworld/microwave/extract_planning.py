@@ -157,16 +157,13 @@ def plan_observed_bowl_extract_prefix(
     output = Path(output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
 
-    from .strategy_planning import plan_stage, without_bowl, extract_contact_postcheck, write_report
+    from .strategy_planning import plan_stage, without_bowl, write_report
     rows, stages, start = [], {}, None
     for name in ("pre_extract_1", "pre_extract_2", "grasp"):
         current_scene = without_bowl(collision_scene, output/"grasp_world") if name=="grasp" else collision_scene
         planned = plan_stage(current_scene, name, targets_report["keyposes_world_tcp"][name],
             planner_pool=planner_pool, output=output/name, seed=seed, start=start,
-            linear=name!="pre_extract_1",
-            geometry_check=(lambda raw: extract_contact_postcheck(collision_scene, raw))
-                if name=="grasp" else (lambda raw: {"success": True,
-                    "source": "curobo_full_world_validation"}))
+            linear=name!="pre_extract_1")
         stages[name] = planned["stage"]
         rows.append({**planned, "stage": planned["stage"].to_dict()})
         if not planned["success"]:
@@ -242,14 +239,11 @@ def plan_observed_bowl_extract_motion_stage(
     output.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
 
-    from .strategy_planning import plan_stage, without_bowl, extract_contact_postcheck
+    from .strategy_planning import plan_stage, without_bowl
     planned_scene = without_bowl(collision_scene, output/"grasp_world") if stage_name=="grasp" else collision_scene
     return plan_stage(planned_scene, stage_name, initial_targets["keyposes_world_tcp"][stage_name],
         planner_pool=planner_pool, output=output, seed=seed, linear=stage_name!="pre_extract_1",
-        preferred=(initial_targets.get("screened_prefix_trajectories") or {}).get(stage_name),
-        geometry_check=(lambda raw: extract_contact_postcheck(collision_scene, raw))
-            if stage_name=="grasp" else (lambda raw: {"success": True,
-                "source": "curobo_full_world_validation"}))
+        preferred=(initial_targets.get("screened_prefix_trajectories") or {}).get(stage_name))
 
 
 _RETREAT_NAMES = ("post_extract_1", "post_extract_2")

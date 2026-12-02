@@ -119,6 +119,7 @@ def _set_frozen_gripper_width(model, data, robot_metadata, group: str,
 def predict_released_insert_state(
     runtime, insert_trajectory: dict, T_world_bowl: np.ndarray,
     release_width_m: float, *, release_samples: int = 9,
+    independent_collision_checks: bool = True,
 ):
     """预测 insert 末端的完整松爪包络，并构造开爪、脱离后的规划状态。
 
@@ -156,7 +157,8 @@ def predict_released_insert_state(
     start_width = float(sum(
         predicted.qpos[model.joint(name).qposadr[0]]
         for name in gripper['joint_names']))
-    widths = np.linspace(start_width, float(release_width_m), release_samples)
+    widths = (np.linspace(start_width, float(release_width_m), release_samples)
+              if independent_collision_checks else [float(release_width_m)])
     samples = []
     final_data = None
     for index, width in enumerate(widths):
@@ -165,16 +167,17 @@ def predict_released_insert_state(
         _set_frozen_gripper_width(
             model, sample, runtime.robot_metadata, 'right', float(width))
         mujoco.mj_forward(model, sample)
-        contact = insertion_contact_check(
+        contact = (insertion_contact_check(
             model, sample, runtime.robot_metadata,
             allow_pad_bowl_contact=True,
-        )
+        ) if independent_collision_checks else
+            {"checked": False, "source": "curobo_solver_only"})
         samples.append({
             'index': index,
             'width_m': float(width),
             'contact_check': contact,
         })
-        if not contact['success']:
+        if independent_collision_checks and not contact['success']:
             return None, {
                 'success': False,
                 'reason_code': 'release_envelope_forbidden_contact',
@@ -192,10 +195,12 @@ def predict_released_insert_state(
         'success': True,
         'start_width_m': start_width,
         'release_width_m': float(release_width_m),
-        'sample_count': release_samples,
+        'sample_count': len(widths),
+        'collision_checked': bool(independent_collision_checks),
         'samples': samples,
         'attachment_active_after_prediction': False,
-        'source': 'predicted_insert_endpoint_mujoco_geometry',
+        'source': ('predicted_insert_endpoint_mujoco_geometry' if independent_collision_checks
+                   else 'predicted_insert_endpoint_without_contact_check'),
     }
 
 def raise_retreat_for_released_pad_clearance(

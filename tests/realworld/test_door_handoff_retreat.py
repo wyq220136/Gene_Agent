@@ -33,7 +33,7 @@ def _door_records():
 
 @pytest.mark.parametrize('mode,success_at,failure_kind,execution_success',[
     (None,0,'goal_ik_no_solution',True),('development',0,'goal_ik_no_solution',True),
-    (None,None,'start_collision',True),(None,1,'goal_ik_no_solution',True),
+    (None,None,'start_collision',True),(None,1,'start_collision',True),(None,1,'goal_ik_no_solution',True),
     (None,2,'goal_ik_no_solution',True),(None,None,'goal_ik_no_solution',True),
     (None,1,'goal_ik_no_solution',False)])
 def test_handoff_uses_real_motion_types_and_runtime_signature(
@@ -97,7 +97,7 @@ def test_handoff_uses_real_motion_types_and_runtime_signature(
     result=door._run_pre_lift_retreat(scene=scene,handle_result={'stages':[
         {'phase_id':'handle_pull/01_pregrasp','plan':{'requested_tcp_pose_world':reference.tolist()}}]},
         make_runtime=runtime,planner_pool=object(),output_dir=tmp_path,seed=123,planner_mode=mode)
-    expected_count=success_at+1 if success_at is not None else (1 if failure_kind=='start_collision' else 3)
+    expected_count=success_at+1 if success_at is not None else 3
     success=success_at is not None and execution_success
     assert result['success'] is success
     assert events==['export','context']+['plan']*expected_count+(['execute'] if success_at is not None else [])

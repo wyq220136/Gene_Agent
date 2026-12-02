@@ -63,6 +63,7 @@ def plan_with_approximate_ik(
     seeds = diagnostic.get("seeds") or []
     selected_index = diagnostic.get("selected_seed_index")
     collision_keys = ("joint_limit_violation", "self_collision", "scene_collision")
+    independent_checks = getattr(planner, "independent_collision_checks", True)
     candidates = []
     for index, seed in enumerate(seeds):
         try:
@@ -74,7 +75,7 @@ def plan_with_approximate_ik(
             continue
         # cuRobo 的原始 feasible=False 不说明单独是哪项约束失败。
         # 只允许有独立逐项约束检查能力的 planner 重新核验该种子。
-        if ((not seed.get("constraint_feasible") and
+        if ((independent_checks and not seed.get("constraint_feasible") and
              not hasattr(planner, "_collision_diagnostic"))
                 or not np.isfinite([position, rotation]).all()
                 or position > budget.max_position_error_m
@@ -92,7 +93,10 @@ def plan_with_approximate_ik(
             if q.shape != (len(joint_names),) or not np.isfinite(q).all():
                 screen.append({"seed_index": index, "reason": "invalid_joint_vector"})
                 continue
-            if not seed.get("constraint_feasible"):
+            if not independent_checks:
+                # Only a newly successful native cuRobo plan admits this target.
+                check = {"checked": False, "source": "curobo_solver_only"}
+            elif not seed.get("constraint_feasible"):
                 # 不得复用失败报告里只检查所选 seed 的缓存结论；逐种子
                 # 对当前完整场景和关节限位重新查询。
                 check = planner._collision_diagnostic(q)
@@ -102,7 +106,9 @@ def plan_with_approximate_ik(
                 check = planner._collision_diagnostic(q)
             else:
                 continue
-            if any(key not in check or bool(check[key]) for key in collision_keys):
+            if independent_checks and any(
+                    key not in check or bool(check[key])
+                    for key in collision_keys):
                 screen.append({"seed_index": index, "reason": "constraint_check_rejected",
                                "constraint_check": check})
                 continue
@@ -145,7 +151,7 @@ def plan_with_approximate_ik(
             "strict_ik_success": False,
             "constraint_feasible": True,
             "source_constraint_feasible": bool(seed.get("constraint_feasible")),
-            "independent_constraint_check": True,
+            "independent_constraint_check": independent_checks,
             "constraint_check": check,
             "requested_tcp_pose_world": target.tolist(),
             "planned_tcp_pose_world": substitute.tolist(),

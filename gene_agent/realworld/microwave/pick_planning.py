@@ -37,7 +37,6 @@ from gene_agent.motion.model import (
     motion_result_from_dict,
 )
 from gene_agent.realworld.planning import prepare_plan_only_context
-from gene_agent.simulation.planned_contact import validate_planned_target_contacts
 from gene_agent.skills import PickSkill, SkillContext, load_grasp_settings
 from gene_agent.skills.runtime.planning import SkillPlan, SkillStage
 
@@ -234,6 +233,7 @@ def plan_observed_bowl_grasp_stages(
             case, settings, seed=seed, enforce_table_angle=False,
             proposals=ordered_proposals,
             linear_path_limits=None,
+            independent_collision_checks=False,
         )
     except Exception as error:
         evidence["failure"] = {"type": type(error).__name__, "message": str(error)}
@@ -412,25 +412,6 @@ def _check_anchor(
     }
 
 
-def _approach_contact_postcheck(collision_scene: Mapping, result, snapshot: Mapping) -> dict:
-    """复用原物理抓碗的逐点接触复核；只允许指垫触碰目标碗。"""
-    model = mujoco.MjModel.from_xml_path(str(collision_scene["scene_xml_path"]))
-    qpos = np.asarray(collision_scene["snapshot"]["qpos_snapshot"], dtype=float)
-    if qpos.shape != (model.nq,) or not np.isfinite(qpos).all():
-        raise ValueError("现场 Bowl 接触复核的 qpos 与资产模型不一致")
-    data = mujoco.MjData(model)
-    data.qpos[:] = qpos
-    mujoco.mj_forward(model, data)
-    robot = collision_scene["robot_metadata"]
-    group = collision_scene["snapshot"]["active_group"]
-    return validate_planned_target_contacts(
-        model, data, robot, group=group, object_body="bowl",
-        trajectory=result.trajectory,
-        gripper_joint_positions_m=snapshot["gripper_snapshot"]["joint_positions_m"],
-        allowed_geom_names=robot["grippers"][group]["pad_geom_names"],
-    )
-
-
 def plan_observed_bowl_motion_stage(
     collision_scene: Mapping, selection_report: Mapping, *, stage_name: str,
     planner_pool, output_dir: str | Path,
@@ -514,18 +495,8 @@ def plan_observed_bowl_motion_stage(
     if result.success and (result.trajectory is None or result.goal_state is None):
         raise RuntimeError("抓碗阶段成功结果缺少连续轨迹或终点关节")
     postcheck = None
-    if result.success and stage_name == "approach" and resolve_collision_mode(stage_snapshot.get("collision_mode")) is CollisionMode.FULL:
-        try:
-            postcheck = _approach_contact_postcheck(
-                collision_scene, result, stage_snapshot,
-            )
-        except Exception as error:
-            # 接触复核本身失败也不能将轨迹交给真机。保留异常供调试，
-            # 不把未完成的检查误报为零非法接触。
-            postcheck = {"success": False, "source": "contact_postcheck_error",
-                         "error": f"{type(error).__name__}: {error}"}
-    accepted = bool(result.success and
-                    (postcheck is None or postcheck.get("success") is True))
+    # 真机只采用cuRobo规划避障结果，不再以MuJoCo预测接触二次拒绝。
+    accepted = bool(result.success)
     stage = SkillStage(
         stage_name, "planned" if accepted else "failed",
         request.target, request, result,

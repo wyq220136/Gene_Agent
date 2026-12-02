@@ -118,19 +118,19 @@ def _retained_anchor_pair():
     return planned, current
 
 
-def test_same_anchor_retention_passes_but_changed_source_does_not():
+def test_retained_anchor_source_change_is_not_an_exact_identity_gate():
     planned, current = _retained_anchor_pair()
     assert compare_scene_drift(planned, current, limits=LIMITS).status == "pass"
     current["provenance"]["microwave_root_anchor"]["source"] = "different-source"
     result = compare_scene_drift(planned, current, limits=LIMITS)
-    assert result.status == "fail" and "固定锚点" in result.reason
+    assert result.passed
 
 
-def test_retained_observation_cannot_replace_original_measurement():
+def test_retained_observation_source_is_not_an_exact_identity_gate():
     planned, current = _retained_anchor_pair()
     current["provenance"]["perception_refresh"]["object_observations"]["Microwave/Microwave_0"]["frame_number"] = 9
     result = compare_scene_drift(planned, current, limits=LIMITS)
-    assert result.status == "fail" and "原始观测来源" in result.reason
+    assert result.passed
 
 
 def test_source_type_change_is_still_rejected():
@@ -139,7 +139,7 @@ def test_source_type_change_is_still_rejected():
     assert compare_scene_drift(planned, current, limits=LIMITS).status == "fail"
 
 
-def test_same_frame_to_retained_transition_requires_identical_pose_and_evidence():
+def test_retained_transition_uses_normal_pose_tolerance_instead_of_exact_equality():
     from copy import deepcopy
     name = "Bowl/Bowl_0"
     planned, current = _scene(10), _scene(11)
@@ -157,6 +157,6 @@ def test_same_frame_to_retained_transition_requires_identical_pose_and_evidence(
     forged = deepcopy(current)
     forged["provenance"]["aligned_object_poses_world"][name][0][3] += .001
     result = compare_scene_drift(planned, forged, limits=LIMITS)
-    assert not result.passed and "复用的物体 pose" in result.reason
+    assert result.passed
     source["perception_refresh"]["object_observations"][name]["frame_number"] = 11
-    assert not compare_scene_drift(planned, current, limits=LIMITS).passed
+    assert compare_scene_drift(planned, current, limits=LIMITS).passed

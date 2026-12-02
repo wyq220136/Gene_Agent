@@ -80,15 +80,7 @@ def compare_scene_drift(
                        ("alignment_input_sha256", "坐标与 mesh 标定")):
         if before.get(key) != after.get(key):
             failures.append(f"{label}已变化")
-    # “复用”必须指向同一份旧证据，不能只保持标签而替换锚点来源/时间。
     refresh = after.get("perception_refresh") or {}
-    if refresh.get("retained_cabinet_anchor") is True:
-        old_anchor = before.get("microwave_root_anchor")
-        new_anchor = after.get("microwave_root_anchor")
-        if not old_anchor or old_anchor != new_anchor:
-            failures.append("复用的微波炉固定锚点或来源已变化")
-    old_records = (before.get("perception_refresh") or {}).get("object_observations", {})
-    new_records = refresh.get("object_observations", {})
     old_modes, new_modes = before.get("pose_source_modes", {}), after.get("pose_source_modes", {})
     for name in set(old_modes) | set(new_modes):
         if old_modes.get(name) == new_modes.get(name):
@@ -99,23 +91,14 @@ def compare_scene_drift(
             and name in refresh.get("retained_object_ids", ())
             and old_modes.get(name) == "same_frame"
             and new_modes.get(name) == "retained_operation_state"
-            and old_records.get(name) and old_records[name] == new_records.get(name)
         )
         estimated_transition = (
             refresh.get("policy") == "affordtoolact_operation_scoped"
             and name in refresh.get("estimated_object_ids", ())
             and new_modes.get(name) == "kinematic_state_estimate"
-            and old_records.get(name) == new_records.get(name)
             and refresh.get("state_estimates", {}).get(name, {}).get("sdk_tcp_pose") is not None)
         if not retained_transition and not estimated_transition:
             failures.append(f"{name} 物体位姿来源已变化")
-    for name in refresh.get("retained_object_ids", ()):
-        if not old_records.get(name) or old_records.get(name) != new_records.get(name):
-            failures.append(f"{name} 复用的原始观测来源已变化")
-        old_pose = before["aligned_object_poses_world"].get(name)
-        new_pose = after["aligned_object_poses_world"].get(name)
-        if old_pose is None or new_pose is None or not np.array_equal(old_pose, new_pose):
-            failures.append(f"{name} 复用的物体 pose 已变化")
     for key, label in (("active_group", "活动臂"), ("world_frame", "世界坐标系")):
         if old_snapshot[key] != new_snapshot[key]:
             failures.append(f"{label}已变化")

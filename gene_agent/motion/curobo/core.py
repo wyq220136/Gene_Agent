@@ -503,6 +503,7 @@ class SynchronousPlanner:
                  random_seed: int = 123,
                  optimizer_collision_activation_distance: float = .01,
                  linear_path_limits: dict | None | str = "default",
+                 independent_collision_checks: bool = True,
                  collision_mode: CollisionMode | str | None = None,
                  robot_protection_scene: dict | None = None,
                  diagnostic_output_dir: str | Path | None = None):
@@ -511,6 +512,7 @@ class SynchronousPlanner:
             raise ValueError('优化器软避障距离必须是非负有限米数')
         self.optimizer_collision_activation_distance = float(optimizer_collision_activation_distance)
         self.linear_path_limits = resolve_linear_path_limits(linear_path_limits)
+        self.independent_collision_checks = bool(independent_collision_checks)
         self.collision_mode = resolve_collision_mode(collision_mode)
         if self.collision_mode is CollisionMode.ROBOT_ONLY:
             scene_model = copy.deepcopy(robot_protection_scene or {})
@@ -1260,6 +1262,9 @@ class SynchronousPlanner:
         候选筛选阶段产生的轨迹只有在实际阶段起点和当前碰撞世界中重新
         通过该检查后才可复用；不能因为它曾经规划成功就直接下发。
         """
+        if not getattr(self, "independent_collision_checks", True):
+            return {"checked": False, "valid": None, "source": "curobo_solver_only",
+                    "requires_planning": True}
         names = tuple(joint_names)
         values = np.asarray(positions, dtype=float)
         if (len(names) != len(set(names)) or set(names) != set(self.joint_names)
@@ -1348,6 +1353,11 @@ class SynchronousPlanner:
         默认外物使用完整球；真机快照可显式声明 AffordToolAct 场景 link
         忽略。自身碰撞始终使用完整球，逐物体查询后恢复球与 enable 状态。
         """
+        if not getattr(self, "independent_collision_checks", True):
+            return {"checked": False, "source": "curobo_solver_only",
+                    "scene_collision": None, "self_collision": None,
+                    "joint_limit_violation": None, "colliding_obstacles": [],
+                    "limitation": "真机仅消费cuRobo求解结果，不额外查询碰撞"}
         from ..collision import optimizer_mounting_mask
 
         if self._collision_checker is None:
@@ -1544,11 +1554,12 @@ class SynchronousPlanner:
             else:
                 goal = (self._linear_goal(target, target_frame, start_tcp_world)
                         if linear else self._goal(target, target_frame))
-            start_check = self._start_configuration_check(
+            start_check = (self._start_configuration_check(
                 ordered_positions(joint_names, positions, self.joint_names)
-            )
+            ) if getattr(self, "independent_collision_checks", True) else
+                {"checked": False, "valid": None, "source": "curobo_solver_only"})
             phase_timing["input_and_start_check_s"] = time.perf_counter()-started
-            if not start_check["valid"]:
+            if getattr(self, "independent_collision_checks", True) and not start_check["valid"]:
                 status, category, message = describe_start_failure(start_check)
                 result = dict(
                     success=False, **self.gripper_metadata, status=status,
@@ -1793,7 +1804,12 @@ class SynchronousPlanner:
                             if getattr(getattr(self, "diagnostic_options", None), "mode", "off") == "on_failure":
                                 from .diagnostics import retain_failed_trajectories
                                 result["diagnostic_trajectories"] = retain_failed_trajectories(solution.detach().cpu().numpy(), len(self.joint_names))
-                            if budget is not None:
+                            if not self.independent_collision_checks:
+                                diagnostic['sampled_waypoints'] = 0
+                                diagnostic['collision_check'] = {
+                                    'checked': False, 'source': 'curobo_solver_only'}
+                                candidate = None
+                            elif budget is not None:
                                 from .diagnostics import check_failed_trajectories
                                 checked=check_failed_trajectories(self,result['diagnostic_trajectories'],budget)
                                 diagnostic['sampled_waypoints']=checked['sampled_waypoints']
@@ -1892,52 +1908,56 @@ class SynchronousPlanner:
                                 message="TCP轨迹未通过直线度/单向性/端点复核",
                                 failure_category="constraint_violation",
                             )
-                validity = self._configuration_validity(result["positions_rad"])
-                result["collision_verification"] = {
-                    "valid": all(validity),
-                    "checked_waypoints": len(validity),
-                    "first_invalid_index": None,
-                }
-                if not all(validity):
-                    first_invalid = validity.index(False)
-                    result["collision_verification"]["first_invalid_index"] = first_invalid
-                    postcheck_diagnostic = {"first_invalid_waypoint": first_invalid}
-                    try:
-                        postcheck_diagnostic["collision_check"] = self._collision_diagnostic(
-                            result["positions_rad"][first_invalid],
-                            context_label=f"postcheck_waypoint_{first_invalid}",
-                        )
-                        result["collision_verification"]["collision_diagnostic"] = (
-                            postcheck_diagnostic["collision_check"]
-                        )
-                    except Exception as diagnostic_error:
-                        result["collision_verification"]["collision_diagnostic_error"] = (
-                            f"{type(diagnostic_error).__name__}: {diagnostic_error}"
-                        )
-                    _record_postcheck_failure(
-                        result, category="collision_postcheck_rejected",
-                        status="collision_postcheck_rejected",
-                        message="cuRobo 返回结果未通过独立离散碰撞复核",
-                    )
-                    if result.get("failure_category") == "collision_postcheck_rejected":
-                        detail = classify_failure_detail(
-                            "trajectory_postcheck", postcheck_diagnostic,
-                        )
-                        result["failure_detail"] = detail
-                        result["message"] = detail["human_summary"]
-                if self._validator and all(validity):
-                    verification = self._validator.check(result["positions_rad"], self.planner_joint_names)
-                    result["collision_verification"] = verification
-                    if not verification["valid"]:
+                if getattr(self, "independent_collision_checks", True):
+                    validity = self._configuration_validity(result["positions_rad"])
+                    result["collision_verification"] = {
+                        "valid": all(validity),
+                        "checked_waypoints": len(validity),
+                        "first_invalid_index": None,
+                    }
+                    if not all(validity):
+                        first_invalid = validity.index(False)
+                        result["collision_verification"]["first_invalid_index"] = first_invalid
+                        postcheck_diagnostic = {"first_invalid_waypoint": first_invalid}
+                        try:
+                            postcheck_diagnostic["collision_check"] = self._collision_diagnostic(
+                                result["positions_rad"][first_invalid],
+                                context_label=f"postcheck_waypoint_{first_invalid}",
+                            )
+                            result["collision_verification"]["collision_diagnostic"] = (
+                                postcheck_diagnostic["collision_check"]
+                            )
+                        except Exception as diagnostic_error:
+                            result["collision_verification"]["collision_diagnostic_error"] = (
+                                f"{type(diagnostic_error).__name__}: {diagnostic_error}"
+                            )
                         _record_postcheck_failure(
                             result, category="collision_postcheck_rejected",
                             status="collision_postcheck_rejected",
-                            message="cuRobo 返回结果未通过连续碰撞复核",
+                            message="cuRobo 返回结果未通过独立离散碰撞复核",
                         )
                         if result.get("failure_category") == "collision_postcheck_rejected":
-                            detail = classify_failure_detail("trajectory_postcheck")
+                            detail = classify_failure_detail(
+                                "trajectory_postcheck", postcheck_diagnostic,
+                            )
                             result["failure_detail"] = detail
                             result["message"] = detail["human_summary"]
+                    if self._validator and all(validity):
+                        verification = self._validator.check(result["positions_rad"], self.planner_joint_names)
+                        result["collision_verification"] = verification
+                        if not verification["valid"]:
+                            _record_postcheck_failure(
+                                result, category="collision_postcheck_rejected",
+                                status="collision_postcheck_rejected",
+                                message="cuRobo 返回结果未通过连续碰撞复核",
+                            )
+                            if result.get("failure_category") == "collision_postcheck_rejected":
+                                detail = classify_failure_detail("trajectory_postcheck")
+                                result["failure_detail"] = detail
+                                result["message"] = detail["human_summary"]
+                else:
+                    result["collision_verification"] = {
+                        "checked": False, "valid": None, "source": "curobo_solver_only"}
             if not result.get("success") and operation != "ik" and result.get(
                     "failure_category") in {
                         "path_collision", "path_not_found", "solver_rejected",
@@ -2138,8 +2158,10 @@ class SynchronousPlanner:
             from ..collision import optimizer_mounting_mask
 
             ordered = ordered_positions(joint_names, positions, self.joint_names)
-            start_check = self._start_configuration_check(ordered)
-            if not start_check["valid"]:
+            start_check = (self._start_configuration_check(ordered)
+                if getattr(self, "independent_collision_checks", True) else
+                {"checked": False, "valid": None, "source": "curobo_solver_only"})
+            if getattr(self, "independent_collision_checks", True) and not start_check["valid"]:
                 status, category, message = describe_start_failure(start_check)
                 elapsed = time.perf_counter() - started
                 return tuple(dict(
@@ -2191,7 +2213,8 @@ class SynchronousPlanner:
             if not all(np.all(np.isfinite(values)) for values in (position_error, rotation_error, solutions)):
                 raise ValueError("cuRobo batch IK 返回非有限解或误差")
             # 后处理在同一调用内完成，避免逐候选 Python/GPU 往返。
-            valid = self._configuration_validity(solutions)
+            valid = (self._configuration_validity(solutions)
+                     if getattr(self, "independent_collision_checks", True) else np.ones(count, dtype=bool))
             diagnose_this_batch = (
                 diagnose_failures is True or
                 (diagnose_failures == "when_no_success" and not bool(np.any(success & valid)))
@@ -2206,10 +2229,13 @@ class SynchronousPlanner:
                     "valid": bool(valid[index]), "checked_waypoints": 1,
                     "first_invalid_index": None if valid[index] else 0,
                 }
+                if not getattr(self, "independent_collision_checks", True):
+                    item["collision_verification"] = {
+                        "checked": False, "valid": None, "source": "curobo_solver_only"}
                 if success[index] and valid[index]:
                     item.update(success=True, positions_rad=[solutions[index].tolist()],
                                 failure_category=None)
-                    if self._validator:
+                    if self._validator and getattr(self, "independent_collision_checks", True):
                         strict = self._validator.check([solutions[index]], self.planner_joint_names)
                         item["collision_verification"] = strict
                         if not strict["valid"]:

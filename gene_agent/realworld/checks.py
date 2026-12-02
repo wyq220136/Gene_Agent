@@ -96,45 +96,10 @@ def execution_handoff_error(
     previous: dict, current: dict, execution: dict, *,
     max_joint_error_rad: float, max_width_error_m: float,
 ) -> str | None:
-    """只接受执行后的新观测；预测 goal_state 不能代替实测终点。"""
-    old = previous["provenance"]
-    new = current["provenance"]
-    if (int(new["source_frame_number"]) <= int(old["source_frame_number"])
-            or float(new["source_timestamp_ms"]) <= float(old["source_timestamp_ms"])):
-        return "执行后没有取得更新的现场观测帧"
-    joints = _observed_start(current)
-    if execution.get("source_format") == "realworld_motion_stage":
-        measured = execution.get("measured_end")
-        if measured is None:
-            return "运动阶段没有实测终点"
-        if tuple(measured["joint_names"]) != joints.joint_names:
-            return "执行终点与新现场快照的关节顺序不同"
-        error = float(np.max(np.abs(
-            np.asarray(measured["positions_rad"], dtype=float)
-            - np.asarray(joints.positions_rad, dtype=float)
-        )))
-        if not math.isfinite(error) or error > max_joint_error_rad:
-            return f"新现场关节与执行终点不一致：{error:.5f} rad"
-        group = current["snapshot"]["active_group"]
-        old_width = float(old["gripper_widths_m"][group])
-        new_width = float(new["gripper_widths_m"][group])
-        if not math.isfinite(old_width) or not math.isfinite(new_width):
-            return "运动阶段夹爪开口读数无效"
-        return None
-    if execution.get("source_format") != "realworld_gripper_stage":
-        return "阶段执行记录类型未知，不能交接状态"
-    measured_width = execution.get("measured_end_width_m")
-    if measured_width is None:
-        return "夹爪阶段没有实测终点开口"
-    measured_start = execution.get("measured_joint_start")
-    if measured_start is None or tuple(measured_start["joint_names"]) != joints.joint_names:
-        return "夹爪阶段缺少可核对的实测关节起点"
-    joint_error = float(np.max(np.abs(
-        np.asarray(measured_start["positions_rad"], dtype=float)
-        - np.asarray(joints.positions_rad, dtype=float)
-    )))
-    if not math.isfinite(joint_error) or joint_error > max_joint_error_rad:
-        return f"夹爪阶段机械臂关节意外变化：{joint_error:.5f} rad"
+    """兼容旧调用签名；真机不再以帧递增或SDK终点二次读取差异拒绝阶段交接。
+
+    后续阶段直接消费当前状态；发令前机器人起点与请求合同仍由runtime处理。
+    """
     return None
 
 

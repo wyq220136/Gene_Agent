@@ -83,12 +83,12 @@ def test_pick_can_reuse_confirmed_width_without_comparing_a_second_read(monkeypa
     assert error is None
 
 
-def test_settle_does_not_hide_arm_drift(monkeypatch):
+def test_handoff_does_not_repeat_arm_drift_check_after_sdk_completion(monkeypatch):
     runtime,kw,_=_rig(monkeypatch)
     execution=runtime.run_gripper_stage("close",execute=True,**kw)
     error=execution_handoff_error(_scene(1,.041),_scene(2,.024,q=(.05,)*7),execution,
         max_joint_error_rad=.02,max_width_error_m=.005)
-    assert error and "关节" in error
+    assert error is None
 
 
 def test_preview_never_closes_or_waits(monkeypatch):
@@ -120,11 +120,11 @@ def test_invalid_settle_duration_never_sends_command(monkeypatch,duration):
     assert events==[]
 
 
-def test_motion_handoff_rejects_invalid_gripper_feedback():
+def test_handoff_does_not_repeat_gripper_feedback_validation():
     execution={"source_format":"realworld_motion_stage","measured_end":START.to_dict()}
     error=execution_handoff_error(_scene(1,.024),_scene(2,float("nan")),execution,
         max_joint_error_rad=.02,max_width_error_m=.005)
-    assert error and "夹爪" in error
+    assert error is None
 
 
 @pytest.mark.parametrize("width,allowed,expected",[(.024,True,None),(.024,False,None),

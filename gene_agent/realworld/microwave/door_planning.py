@@ -350,6 +350,9 @@ def plan_observed_door_stage(
     output = Path(output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
     stage_started = time.perf_counter()
+    if phase.skill_id == "push_open" and phase.name == "pre_contact":
+        # 拉门后的接续接近允许夹爪残留贴门，沿用AffordToolAct交接接触语义。
+        phase = replace(phase, contact_policy="door_contact")
     stage_scene = export_observed_door_stage_scene(
         collision_scene, phase, output_dir=output,
     )

@@ -822,3 +822,14 @@ data/task_1/realworld/door_strategy.json 与 operation_strategy.json；
 后续绕门换位继续使用门板与柜内地板的相对位置确定内外侧。进入内侧推门前，先到把手所在自由边外延8cm的外侧过渡点，再绕过自由边到内侧过渡点，最后接原有Knowledge选出的内侧pre_contact和推门动作；不穿过门板或绕铰链端。
 
 该换位仅用于已执行handle_pull后的push_open交接；关门与独立推门Skill不额外绕行。起始离门段沿用原有接触策略；后续绕门段把门板作为碰撞障碍。每段后读取原有SDK/FK终态，不增加视觉关键帧或精度门限。`pre_lift_retreat/transition_result.json`记录门板三维向外法向、各已尝试候选的目标/偏移/规划失败原因、选中候选及执行结果；`push_open/door_wrap/transition_result.json`记录两个绕门目标和各段真实规划/执行结果。路线需要本轮真机规划及实际执行验证，旧日志回放不会自动变成新轨迹。
+
+
+### 真机阶段交接与碰撞检查策略（2026-12-02）
+
+- 门的pull/swing/push中间指令完成后不再比较名义门角与执行推测值，也不以新旧帧递增或SDK终点二次读取差异拒绝门阶段交接。完整门Skill结束仍按已有关键帧策略稳定后重感知；后续Skill以该实测门角生成目标和碰撞场景，不增加逐指令视觉注册。
+- 声明沿用的物体不再要求旧观测来源或pose逐元素完全相同；沿用普通场景漂移容差。公共execution_handoff_error仅保留兼容签名，不再以帧号、时间递增和SDK终点差异终止Pick/Insert/Extract/Place交接。
+- 真机规划设置independent_collision_checks=False：不做独立起点碰撞预检、规划返回后的离散/连续碰撞拒绝、MuJoCo预测接触二次拒绝；cuRobo求解本身的场景避障、自碰撞和规划成败仍有效。仿真默认True，行为不变。日志中的独立collision_verification记checked=False、valid=null，不伪称独立复核通过。
+- 松爪撤离遇到start_collision返回时不再由候选循环直接截断；继续既有有限距离候选，执行失败后仍停止。push_open的pre_contact允许活动门板残留接触，柜体、桌面和其他障碍保留；此设置不扩展到push_close或其他任务。
+- 首选旧轨迹需要在新现场重新确认时，交给cuRobo重新规划，不做另一套独立碰撞复核。仅在实际状态/请求身份完全一致时复用已经成功的规划结果。
+
+上述改变不代表一次动作执行就证明完整任务成功；最终推开/关门及可见关键帧的任务后置条件按现有流程记录。真机效果须以新一轮实际运行验收。

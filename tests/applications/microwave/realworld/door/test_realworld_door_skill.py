@@ -450,3 +450,28 @@ def test_open_handoff_wraps_before_original_inner_precontact(tmp_path,monkeypatc
     else:
         assert events==['selection']+(['wrap'] if enabled else [])+['plan_inner','execute_inner']
         assert hooks==['pre_contact']
+
+
+def test_door_intermediate_assumptions_do_not_reject_measured_handoff_or_sdk_readback(tmp_path,monkeypatch):
+    target=np.deg2rad(25.);actual=np.deg2rad(32.)
+    phase=DoorPhase('handle_pull/06_pull_25','handle_pull','pull_25',np.eye(4),
+                    target,.08,'linear_tcp','handle_contact')
+    targets=_targets();targets.update(phases=(phase,))
+    initial=_scene('initial',width=.08,door=0.)
+    measured=_scene('initial',q=(.3,.4),width=.08,door=actual)
+    measured['provenance']['perception_refresh']={'refreshed_object_ids':['Microwave/Microwave_0']}
+    observations=[initial,measured]
+    monkeypatch.setattr(door_skill,'build_observed_door_skill_targets',lambda *a,**k:targets)
+    monkeypatch.setattr(door_skill,'plan_observed_door_stage',lambda *a,**k:{
+        'success':True,'stage_collision_snapshot_sha256':'planned','skill_stage_ref':'planned'})
+    monkeypatch.setattr(door_skill,'load_planned_door_skill_stage',lambda _:SimpleNamespace(name='pull'))
+    class Runtime:
+        def run_motion_stage(self,*a,**k):
+            return {'success':True,'status':'executed','source_format':'realworld_motion_stage',
+                'measured_end':{'joint_names':['joint_1','joint_2'],'positions_rad':[.1,.2]}}
+    result=door_skill.run_observed_door_skill(**_options(tmp_path,lambda:observations.pop(0),
+        lambda _:Runtime(),execute=True))
+    assert result['success'],result.get('first_failure')
+    assert result['postcondition']['evidence']['actual_rad']==actual
+    assert 'observation_freshness' not in result['stages'][0]
+    assert 'door_angle_error_rad' not in result['stages'][0]

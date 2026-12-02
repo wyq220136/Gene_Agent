@@ -13,7 +13,7 @@ from gene_agent.motion.model import (CollisionPolicy, JointState, MotionOperatio
 from gene_agent.realworld.planning import prepare_plan_only_context
 from gene_agent.skills.runtime.planning import SkillStage
 from gene_agent.tasks.policies.microwave_task.operations.transfer_scene import (
-    FrozenGeometry, validate_insertion_plan, predict_released_insert_state,
+    FrozenGeometry, predict_released_insert_state,
     raise_retreat_for_released_pad_clearance, released_ceiling_clearance_snapshot)
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -99,7 +99,8 @@ def plan_stage(scene, name, target, *, planner_pool, output, seed=123,
     if joint_target is not None:
         normalized = adapter.plan(request)
         raw = None
-    elif cached is not None and cached["success"]:
+    elif cached is not None and (cached["success"] or
+            cached.get("preferred_trajectory_validation", {}).get("source") == "replanned_by_curobo"):
         raw = cached
     else:
         method = (raw_planner.plan_linear_tcp if linear else
@@ -108,25 +109,16 @@ def plan_stage(scene, name, target, *, planner_pool, output, seed=123,
             target_frame="world_tcp", max_attempts=max_attempts)
         if cached is not None:
             raw["rejected_cached_trajectory_validation"] = cached["preferred_trajectory_validation"]
-    if raw is not None and raw.get("success"):
-        if geometry_check is not None:
-            check = geometry_check(raw)
-        else:
-            # 这里的接触只是重建场景的预测检查，永不返回实测夹持结论。
-            check = validate_insertion_plan(frozen_geometry(scene),
-                "insert" if tcp_bowl is not None else "retreat_1", raw,
-                np.eye(4) if tcp_bowl is None else np.asarray(tcp_bowl),
-                max_tilt_deg=max_tilt_deg if tcp_bowl is not None else None)
-        raw["reconstructed_geometry_postcheck"] = check
-        if not check["success"]:
-            raw.update(success=False,
-                failure_category=("constraint_violation" if check.get("failure_category")
-                    == "task_constraint_postcheck_rejected" else "collision_postcheck_rejected"),
-                status="reconstructed_geometry_rejected", message=check.get("reason_code"))
+    if raw is not None:
+        raw["reconstructed_geometry_postcheck"] = {
+            "checked": False, "source": "curobo_solver_only"}
     result = normalized if raw is None else adapter._record((request,), (adapter._convert(request, raw),))[0]
     stage = SkillStage(name, "planned" if result.success else "failed",
         request.target, request, result, {"strategy_source": "Gene_Agent_new_simulation",
-        "trajectory_reused": bool(cached and cached.get("success")),
+        "trajectory_reused": bool(cached and cached.get("success") and
+            cached.get("preferred_trajectory_validation", {}).get("source") != "replanned_by_curobo"),
+        "preferred_trajectory_replanned": bool(cached and
+            cached.get("preferred_trajectory_validation", {}).get("source") == "replanned_by_curobo"),
         "failure_domain": ("geometry_postcheck" if raw is not None and
             raw.get("status")=="reconstructed_geometry_rejected" else
             "curobo" if not result.success else None),
@@ -179,7 +171,7 @@ def screen_insert(scene, attachment, families, *, planner_pool, output, seed=123
             rows.append(row); continue
         trajectory = held["stages"]["insert"].result.trajectory.to_dict()
         released, envelope = predict_released_insert_state(frozen, trajectory,
-            np.asarray(family["object_goal"]), width)
+            np.asarray(family["object_goal"]), width, independent_collision_checks=False)
         row["release_envelope"] = envelope
         if released is None:
             rows.append(row); continue
@@ -235,16 +227,3 @@ def without_bowl(scene, output):
     return {**scene, "snapshot": {**base, **snapshot}, "provenance": {
         **scene["provenance"], "collision_snapshot_sha256": snapshot["snapshot_sha256"],
         "derived_from_collision_snapshot_sha256": base["snapshot_sha256"]}}
-
-def extract_contact_postcheck(scene, raw):
-    from gene_agent.motion.model import JointTrajectory
-    from gene_agent.simulation.planned_contact import validate_planned_target_contacts
-    frozen = frozen_geometry(scene)
-    dt = float(raw["interpolation_dt_s"])
-    trajectory = JointTrajectory(tuple(raw["joint_names"]),
-        tuple(i*dt for i in range(len(raw["positions_rad"]))),
-        tuple(tuple(q) for q in raw["positions_rad"]))
-    return validate_planned_target_contacts(frozen.model, frozen.data,
-        frozen.robot_metadata, group="right", object_body="bowl", trajectory=trajectory,
-        gripper_joint_positions_m=scene["snapshot"]["gripper_snapshot"]["joint_positions_m"],
-        allowed_geom_names=frozen.robot_metadata["grippers"]["right"]["pad_geom_names"])

@@ -23,7 +23,7 @@ from gene_agent.realworld.microwave.door_planning import (
 from gene_agent.realworld.checks import has_realworld_success_evidence
 from gene_agent.skills.contracts import CheckResult
 from gene_agent.skills.library.door.sequence import (
-    door_angle_check, door_observation_freshness, door_skill_sequence,
+    door_angle_check, door_skill_sequence,
 )
 
 
@@ -283,7 +283,6 @@ def run_observed_door_skill(
                     "message": "首段仅完成预检；继续规划需要先执行并重新观测",
                 })
                 return save()
-            previous_source = scene["provenance"]
             from .operation_perception import after_door_observation_phase
             set_final = getattr(observe_collision_scene, "set_door_final_phase", None)
             if set_final is not None:
@@ -302,63 +301,12 @@ def run_observed_door_skill(
                     raise ValueError("接触后重定位改变了门Skill阶段合同")
                 targets = rebuilt
                 row["contact_reanchor"] = reanchor
-            freshness = door_observation_freshness(
-                previous_frame=previous_source.get("source_frame_number"),
-                previous_time=previous_source.get("source_timestamp_ms"),
-                current_frame=current_source.get("source_frame_number"),
-                current_time=current_source.get("source_timestamp_ms"),
-                source="observed_door_frame",
-            )
-            row["observation_freshness"] = freshness.to_dict()
-            if not freshness.passed:
-                row["status"] = "unknown"
-                report.update(status="unknown", first_failure={
-                    "phase_id": phase.phase_id, "code": "door_observation_stale",
-                    "message": freshness.reason,
-                })
-                return save()
-            angle_check = door_angle_check(
-                current_source.get("door_angle_rad"), target_rad=phase.door_angle_rad,
-                tolerance_rad=max_door_angle_error_rad, source=(
-                    "executed_phase_assumption" if "Microwave/Microwave_0" in
-                    (current_source.get("perception_refresh") or {}).get("estimated_object_ids", ())
-                    else "observed_door_angle"),
-            )
-            if angle_check.status == "unknown":
-                row["status"] = "unknown"
-                report.update(status="unknown", postcondition=angle_check.to_dict(),
-                              first_failure={"phase_id": phase.phase_id,
-                                             "code": "door_angle_unknown",
-                                             "message": angle_check.reason})
-                return save()
             row["observed_after"] = _scene_state_summary(scene)
             row["door_angle_evidence_mode"] = (
                 "executed_phase_assumption" if "Microwave/Microwave_0" in
                 (current_source.get("perception_refresh") or {}).get("estimated_object_ids", ())
                 else "vision_or_retained_measurement")
-            discontinuity = _measured_end_matches_scene(
-                execution, scene, max_joint_error_rad=max_start_error_rad,
-                max_width_error_m=max_gripper_width_error_m,
-            )
-            if discontinuity is not None:
-                row["status"] = "failed"
-                report.update(status="failed", first_failure={
-                    "phase_id": phase.phase_id, "code": "observed_state_discontinuity",
-                    "message": discontinuity,
-                })
-                return save()
-            if phase.name.startswith(("pull_", "swing_", "push_")):
-                observed = float(scene["provenance"]["door_angle_rad"])
-                error = abs(observed - phase.door_angle_rad)
-                row["door_angle_error_rad"] = error
-                if error > max_door_angle_error_rad:
-                    row["status"] = "failed"
-                    report.update(status="failed", first_failure={
-                        "phase_id": phase.phase_id, "code": "door_angle_not_reached",
-                        "message": (f"实测门角误差 {error:.4f} rad 超过"
-                                    f" {max_door_angle_error_rad:.4f} rad"),
-                    })
-                    return save()
+            # 中间指令不以门角/新帧/二次SDK读数拒绝交接；完整Skill末帧重新测角。
             save()
         # 每段开始前都会检查柜体锚点，但最后一段执行后的新现场没有
         # 下一段来触发该检查。终点也必须复核，防止门角达标时柜体本身
@@ -473,10 +421,8 @@ def _run_clearance_motion(*, scene, target, phase_id, contact_policy, make_runti
             "planning_success": bool(planned.success),
             "failure_kind": None if planned.failure is None else planned.failure.kind.value,
             "failure_summary": None if planned.failure is None else planned.failure.summary})
-        # 起点失败与目标无关；执行一旦开始也不会换目标再试。
-        if (planned.success or (planned.failure is not None and
-                planned.failure.kind.value == "start_collision") or
-                not planned.metrics.get("start_state_check", {}).get("valid", True)):
+        # 只以规划成功提前停止；实际执行失败后不再更换目标发令。
+        if planned.success:
             break
     if target_candidates is not None:
         details = {**details, "candidate_index": len(attempts) - 1,

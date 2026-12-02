@@ -120,6 +120,14 @@ class CuroboRuntimeBridge:
     def _preferred_plan(self, stage: str, planner, robot: dict,
                         target: np.ndarray) -> dict:
         """复核并采用候选筛选阶段选定的同一条关节分支。"""
+        if not getattr(planner, "independent_collision_checks", True):
+            # 真机不独立复核旧轨迹；交给cuRobo在当前场景重新求解并避障。
+            method = planner.plan_linear_tcp if stage in self.linear_tcp_stages else planner.plan
+            result = method(tuple(robot["joint_names"]), tuple(robot["joint_positions_rad"]),
+                            np.asarray(target), target_frame="world_tcp")
+            result["preferred_trajectory_validation"] = {
+                "source": "replanned_by_curobo", "collision_postcheck_performed": False}
+            return result
         raw = self.preferred_trajectory_by_stage[stage]
         trajectory = raw.to_dict() if isinstance(raw, JointTrajectory) else dict(raw)
         names = tuple(trajectory.get("joint_names") or ())
