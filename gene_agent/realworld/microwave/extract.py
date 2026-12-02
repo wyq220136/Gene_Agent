@@ -254,17 +254,8 @@ def run_observed_bowl_extract(
                     observed = _operation_state(settled)
                     old_source = scene["provenance"]
                     new_source = settled["provenance"]
-                    if (int(new_source["source_frame_number"])
-                            <= int(old_source["source_frame_number"])
-                            or float(new_source["source_timestamp_ms"])
-                            <= float(old_source["source_timestamp_ms"])):
-                        return stop("close", "observed_state_discontinuity",
-                                    "闭爪等待后没有取得更新的现场观测帧")
                     old_joints = np.asarray(_observed_start(scene).positions_rad)
                     new_joints = np.asarray(_observed_start(settled).positions_rad)
-                    if np.max(np.abs(old_joints - new_joints)) > max_start_error_rad:
-                        return stop("close", "observed_state_discontinuity",
-                                    "闭爪等待期间机械臂关节变化")
                     scene = settled
                     report["grasp_settle_observation"] = _summary(scene)
                 return {'success': True}

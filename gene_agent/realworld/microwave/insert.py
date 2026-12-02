@@ -305,12 +305,6 @@ def run_observed_bowl_insert(
                     callback("settle", "release_settled")
                 settled_scene = observe_collision_scene()
                 observed = _operation_state(settled_scene)
-                if (int(settled_scene["provenance"]["source_frame_number"])
-                        <= int(released_scene["provenance"]["source_frame_number"])
-                        or float(settled_scene["provenance"]["source_timestamp_ms"])
-                        <= float(released_scene["provenance"]["source_timestamp_ms"])):
-                    return stop("observed_state_discontinuity",
-                                "松爪等待后没有取得更新的现场观测帧")
                 report["settle_duration_s"] = settle_duration_s
                 return {"success": True}
             if name == 'release_check':

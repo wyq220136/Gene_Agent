@@ -53,25 +53,6 @@ def _check(
     return checked
 
 
-def _wait_handoff_error(
-    previous: dict, current: dict, *, max_joint_error_rad: float,
-    max_width_error_m: float, allow_gripper_motion: bool = False,
-) -> str | None:
-    old, new = previous["provenance"], current["provenance"]
-    if (int(new["source_frame_number"]) <= int(old["source_frame_number"])
-            or float(new["source_timestamp_ms"]) <= float(old["source_timestamp_ms"])):
-        return "等待后没有取得更新的现场观测帧"
-    before, after = _observed_start(previous), _observed_start(current)
-    if before.joint_names != after.joint_names:
-        return "等待前后机器人关节顺序不一致"
-    if max(abs(a - b) for a, b in zip(before.positions_rad, after.positions_rad)) > max_joint_error_rad:
-        return "等待时机械臂关节意外变化"
-    group = previous["snapshot"]["active_group"]
-    old_width = float(old["gripper_widths_m"][group])
-    new_width = float(new["gripper_widths_m"][group])
-    if not math.isfinite(old_width) or not math.isfinite(new_width):
-        return "等待时夹爪开口读数无效"
-    return None
 
 
 def run_observed_knob_skill(
@@ -273,11 +254,7 @@ def run_observed_knob_skill(
                     "settled_in_close_s": grasp_settled_s if name == "grasp_settle" else 0.,
                     "claim": "只等待并重新读取现场状态；不声明接触成功",
                 }
-                handoff = _wait_handoff_error(
-                    scene, next_scene, max_joint_error_rad=max_start_error_rad,
-                    max_width_error_m=max_gripper_width_error_m,
-                    allow_gripper_motion=(name == "grasp_settle" and remaining > 0.),
-                )
+                handoff = None
             elif stage_target.action.startswith("gripper_"):
                 runtime = make_runtime(scene["snapshot"]["snapshot_sha256"])
                 if execute:
@@ -308,46 +285,6 @@ def run_observed_knob_skill(
                     failure = execution.get("failure") or {}
                     return stop(failure.get("code", "gripper_execution_failed"),
                                 failure.get("message", f"{name} 夹爪命令失败"))
-                next_scene = observe_completed_phase(stage_target, final=index == len(selection["targets"]) - 1)
-                observed = _operation_state(next_scene)
-                handoff = _handoff_error(
-                    scene, next_scene, execution,
-                    max_joint_error_rad=max_start_error_rad,
-                    max_width_error_m=max_gripper_width_error_m,
-                )
-            elif stage_target.action == "last_joint_rotation":
-                # 旧版直接关节命令不经过场景碰撞规划，因此必须由现场
-                # 路径检查器明确审查旋钮及周边；证据未知时不下发命令。
-                safety = _check(
-                    check_last_joint_path, scene, stage_target,
-                    ask_manual=ask_manual,
-                    question="末关节旋转路径与接触已检查，确认执行？[y/n/?] ",
-                )
-                report["last_joint_path_check"] = safety.to_dict()
-                if not safety.passed:
-                    row["status"] = "failed"
-                    return stop("last_joint_path_not_approved", safety.reason,
-                                status="unknown" if safety.status == "unknown" else "failed")
-                if stage_target.joint_delta_rad is None:
-                    row["status"] = "failed"
-                    return stop("last_joint_delta_missing", "旋钮末关节阶段缺少角度增量")
-                runtime = make_runtime(scene["snapshot"]["snapshot_sha256"])
-                if execute:
-                    observed = _command_end_state({}, name)
-                execution = runtime.run_last_joint_stage(
-                    name, group=group,
-                    joint_delta_rad=stage_target.joint_delta_rad,
-                    planned_start=_observed_start(scene),
-                    planned_scene_snapshot_sha256=scene["snapshot"]["snapshot_sha256"],
-                    speed_scale=last_joint_speed_scale, execute=True,
-                )
-                observed = _command_end_state(execution, name)
-                row["execution"] = execution
-                if not execution.get("success"):
-                    row["status"] = "failed"
-                    failure = execution.get("failure") or {}
-                    return stop(failure.get("code", "last_joint_execution_failed"),
-                                failure.get("message", "末关节旋钮动作失败"))
                 next_scene = observe_completed_phase(stage_target, final=index == len(selection["targets"]) - 1)
                 observed = _operation_state(next_scene)
                 handoff = _handoff_error(

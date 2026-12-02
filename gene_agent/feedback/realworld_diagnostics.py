@@ -158,6 +158,9 @@ class RealworldRunDiagnostics:
                 project = Path(__file__).resolve().parents[2]
                 files = ('gene_agent/realworld/microwave/door.py',
                          'gene_agent/realworld/microwave/door_handoff.py',
+                         'gene_agent/realworld/microwave/door_reposition.py',
+                         'gene_agent/realworld/microwave/task_transitions.py',
+                         'gene_agent/tasks/policies/microwave_task/operations/before_knob.py',
                          'gene_agent/realworld/microwave/door_plane.py',
                          'gene_agent/realworld/microwave/door_planning.py',
                          'gene_agent/realworld/microwave/operation_perception.py',

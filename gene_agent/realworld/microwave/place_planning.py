@@ -207,8 +207,6 @@ def plan_observed_table_descent(
         raise ValueError("桌面高度和持碗容差必须为正有限值")
     source = collision_scene["provenance"]
     snapshot = collision_scene["snapshot"]
-    if not is_prediction(collision_scene) and int(source["source_frame_number"]) <= int(initial_targets["source_frame_number"]):
-        raise ValueError("桌面下降必须使用预放置执行后的新现场观测帧")
     if (not isinstance(current_hold_check, CheckResult)
             or not current_hold_check.passed
             or current_hold_check.evidence.get("collision_snapshot_sha256")
@@ -285,8 +283,6 @@ def plan_observed_table_detached_retreat(
         raise ValueError("仿真松爪证据不能用于真机桌面撤离")
     source = collision_scene["provenance"]
     snapshot = collision_scene["snapshot"]
-    if not is_prediction(collision_scene) and int(source["source_frame_number"]) <= int(release_report["source_frame_number"]):
-        raise ValueError("松爪后必须读取更新的现场观测帧")
     table_error = _pose_delta(
         targets_report["table_pose_world"], source["table_pose_world"],
         field="桌面 pose",

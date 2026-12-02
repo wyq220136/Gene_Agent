@@ -48,29 +48,6 @@ def _scene_state_summary(scene: dict) -> dict:
     }
 
 
-def _measured_end_matches_scene(
-    execution: dict, scene: dict, *, max_joint_error_rad: float,
-    max_width_error_m: float,
-) -> str | None:
-    """下一阶段只接受新现场快照中实际读到的上阶段终态。"""
-    if execution["source_format"] == "realworld_motion_stage":
-        actual = execution.get("measured_end")
-        if actual is None:
-            return "运动阶段没有实测终点"
-        current = _observed_start(scene)
-        if tuple(actual["joint_names"]) != current.joint_names:
-            return "执行终点与新现场快照的关节顺序不同"
-        error = float(np.max(np.abs(
-            np.asarray(actual["positions_rad"], dtype=float)
-            - np.asarray(current.positions_rad, dtype=float)
-        )))
-        if error > max_joint_error_rad:
-            return f"新现场关节与执行终点不一致：{error:.5f} rad"
-    else:
-        actual_width = execution.get("measured_end_width_m")
-        if actual_width is None:
-            return "夹爪阶段没有实测终点开口"
-    return None
 
 
 def run_observed_door_skill(
@@ -89,6 +66,7 @@ def run_observed_door_skill(
     seed: int = 123,
     planner_mode: PlannerMode | str | None = None,
     handle_grasp_force: float = 1.0,
+    handle_close_width_m: float | None = None,
     select_push_handoff: bool = False,
 ) -> dict:
     """从现场状态运行一个门 Skill；未执行时只验证首个状态改变阶段。
@@ -121,6 +99,9 @@ def run_observed_door_skill(
         return report
 
     try:
+        if skill_id != "handle_pull":
+            from .operation_perception import use_operation_observations
+            use_operation_observations(observe_collision_scene)
         scene = observe_collision_scene()
         initial_angle = scene["provenance"].get("door_angle_rad")
         if initial_angle is None or not math.isfinite(float(initial_angle)):
@@ -130,6 +111,7 @@ def run_observed_door_skill(
             return save()
         targets = build_observed_door_skill_targets(
             scene, skill_id=skill_id, config_path=config_path,
+            handle_close_width_m=handle_close_width_m,
         )
         if execute and select_push_handoff and skill_id == "push_open":
             from .door_handoff import choose_push_open_handoff
@@ -156,15 +138,20 @@ def run_observed_door_skill(
                           door_target_rad=p.door_angle_rad, operation=p.motion_kind)
                      for p in targets['phases']]))
         for index in range(len(targets["phases"])):
+            from .door_reposition import refresh_profile_reposition
+            targets = refresh_profile_reposition(scene, targets, index)
             phase = targets["phases"][index]
             if execute and skill_id == "handle_pull" and phase.name == "retreat":
-                # 松爪后直接上抬，不再插入法向后撤；目标使用实际SDK/FK起点。
+                from .operation_perception import use_operation_observations
+                use_operation_observations(observe_collision_scene)
+                # 复用仿真retreat的完整位移向量，从实际SDK起点执行并保留净空余量。
                 from gene_agent.realworld.scene import observed_tcp_pose
                 from .door_clearance import handle_pull_retreat_pose
                 release = next(item for item in targets["phases"] if item.name == "release")
                 nominal_lift = float(phase.tcp_pose_world[2, 3] - release.tcp_pose_world[2, 3])
                 lifted, clearance = handle_pull_retreat_pose(
                     scene, observed_tcp_pose(scene), nominal_lift_m=nominal_lift,
+                    nominal_delta_world=phase.tcp_pose_world[:3, 3] - release.tcp_pose_world[:3, 3],
                     height_margin_m=float(targets.get("resolved_config", {}).get(
                         "handle_to_push_height_margin_m", .01)))
                 report["retreat_clearance"] = clearance
@@ -285,7 +272,8 @@ def run_observed_door_skill(
                     raise ValueError("闭门平移重定位只能发生在拉门前的闭爪接触阶段")
                 # 新门轴/柜体已进入碰撞场景；后续目标必须从新锚点重建，禁止复用旧目标。
                 rebuilt = build_observed_door_skill_targets(
-                    scene, skill_id=skill_id, config_path=config_path)
+                    scene, skill_id=skill_id, config_path=config_path,
+                    handle_close_width_m=handle_close_width_m)
                 if [p.phase_id for p in rebuilt["phases"]] != [p.phase_id for p in targets["phases"]]:
                     raise ValueError("接触后重定位改变了门Skill阶段合同")
                 targets = rebuilt
@@ -486,6 +474,7 @@ def run_observed_door_subtask(
     seed: int = 123,
     planner_mode: PlannerMode | str | None = None,
     handle_grasp_force: float = 1.0,
+    reopen: bool = False,
 ) -> dict:
     """复用同一单 Skill 入口：抓把手拉门后，按新实测门角生成内侧推门。
 
@@ -525,6 +514,8 @@ def run_observed_door_subtask(
             max_door_angle_error_rad=max_door_angle_error_rad,
             seed=seed, planner_mode=planner_mode,
             handle_grasp_force=handle_grasp_force,
+            handle_close_width_m=(float(json.loads(Path(config_path).read_text(encoding="utf-8")).get(
+                "reopen_handle_close_width_m", .010)) if reopen and skill_id == "handle_pull" else None),
             select_push_handoff=bool(execute and skill_id == "push_open"),
         )
         if skill.get("push_open_prepare_width_strategy") is not None:

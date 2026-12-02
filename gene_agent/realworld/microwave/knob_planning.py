@@ -281,6 +281,10 @@ def plan_observed_knob_motion_stage(
     if len(matches) != 1:
         raise ValueError(f"旋钮阶段名称不存在或重复：{stage_name}")
     stage_target = matches[0]
+    if stage_target.action == "last_joint_rotation":
+        return plan_observed_knob_joint_rotation(
+            collision_scene, stage_target, planner_pool=planner_pool,
+            output_dir=output_dir, seed=seed)
     if stage_target.operation is None or stage_target.tcp_pose_world is None:
         raise ValueError("夹爪、等待或末关节命令不是 TCP 轨迹规划阶段")
     current = build_observed_knob_targets(
@@ -393,3 +397,31 @@ def plan_observed_knob_motion_stage(
 
 
 __all__ = ['build_observed_knob_targets', 'select_observed_knob_grasp', 'plan_observed_knob_motion_stage']
+
+
+def plan_observed_knob_joint_rotation(scene, target, *, planner_pool, output_dir, seed=123):
+    """保留只改变末关节的目标，路径碰撞统一由cuRobo规划处理。"""
+    from gene_agent.motion.model import JointState
+    from gene_agent.realworld.scene import observed_joint_state
+    from .strategy_planning import frozen_geometry, plan_stage
+    start = observed_joint_state(scene)
+    goal = np.asarray(start.positions_rad, dtype=float).copy()
+    goal[-1] += float(target.joint_delta_rad)
+    frozen = frozen_geometry(scene)
+    for name, value in zip(start.joint_names, goal):
+        frozen.data.qpos[frozen.model.joint(name).qposadr[0]] = float(value)
+    mujoco.mj_forward(frozen.model, frozen.data)
+    site = frozen.data.site(frozen.robot_metadata["tcp_sites"][scene["snapshot"]["active_group"]])
+    tcp = np.eye(4)
+    tcp[:3, :3] = site.xmat.reshape(3, 3)
+    tcp[:3, 3] = site.xpos
+    # 与已有绕轴旋转段使用同一个接触碰撞层，不能把已抓住的旋钮
+    # 当作新增外部障碍；自身碰撞仍在cuRobo内处理。
+    derived = export_self_collision_only_snapshot(scene["snapshot"],
+        Path(output_dir)/"collision/self_only")
+    planning_scene = _derived_scene(scene, {**scene["snapshot"], **derived})
+    planned = plan_stage(planning_scene, target.name, tcp, planner_pool=planner_pool,
+        output=output_dir, seed=seed,
+        joint_target=JointState(start.joint_names, tuple(float(v) for v in goal)))
+    return {**planned, "collision_scope": "self_only",
+            "ignored_world_obstacles": derived.get("ignored_world_obstacles", [])}

@@ -14,8 +14,17 @@ from .perception_setup import BOWL, MICROWAVE, KNOB
 POLICY = "affordtoolact_operation_scoped"
 
 
+def use_operation_observations(observer):
+    """阶段级刷新，不在每条发令前再取相机帧；普通回调无需额外接口。"""
+    callback = getattr(observer, "use_operation_state", None)
+    if callback is not None:
+        callback()
+
+
 def begin_observation_operation(observer, operation):
     """普通离线观察回调保持原接口；现场观察器显式切换操作范围。"""
+    if operation not in {"open_door", "close_door", "door", "plan_only"}:
+        use_operation_observations(observer)
     callback = getattr(observer, "begin_operation", None)
     if callback is not None:
         callback(operation)
@@ -28,7 +37,7 @@ def after_door_observation_phase(observer, phase):
 
 
 def forward_observation_hooks(source, target):
-    for name in ("begin_operation", "after_door_phase", "before_interaction", "after_interaction", "set_door_final_phase", "after_knob_phase", "accept_current_hold"):
+    for name in ("begin_operation", "after_door_phase", "before_interaction", "after_interaction", "set_door_final_phase", "after_knob_phase", "accept_current_hold", "use_operation_state"):
         callback = getattr(source, name, None)
         if callback is not None:
             setattr(target, name, callback)

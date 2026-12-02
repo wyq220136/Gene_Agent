@@ -47,18 +47,29 @@ def opened_door_geometry(scene: dict) -> dict:
 
 def handle_pull_retreat_pose(scene: dict, tcp: np.ndarray, *, nominal_lift_m: float,
                              max_lift_m: float = .02,
-                             height_margin_m: float = 0.) -> tuple[np.ndarray, dict]:
+                             height_margin_m: float = 0.,
+                             nominal_delta_world=None) -> tuple[np.ndarray, dict]:
     """松爪后只做原有短上抬；不要求固定XY/姿态时TCP必须高过门顶。"""
     target = np.asarray(tcp, dtype=float).copy()
     base_lift_m = float(np.clip(nominal_lift_m, 0., max_lift_m))
     lift_m = base_lift_m + float(height_margin_m)
-    target[2, 3] += lift_m
+    if nominal_delta_world is None:
+        target[2, 3] += lift_m
+    else:
+        # 仿真由局部-Z后撤及world-Z抬离共同生成目标，不能丢掉XY分量。
+        target[:3, 3] += np.asarray(nominal_delta_world, dtype=float)
+        target[2, 3] += float(height_margin_m)
+        lift_m = float(target[2, 3] - tcp[2, 3])
     return target, {
-        "source": "measured_tcp_short_lift",
+        "source": ("measured_tcp_short_lift" if nominal_delta_world is None else
+                   "simulation_retreat_delta_from_measured_tcp"),
         "nominal_lift_m": float(nominal_lift_m),
-        "base_lift_m": base_lift_m, "height_margin_m": float(height_margin_m),
-        "max_lift_m": float(max_lift_m + height_margin_m),
+        "base_lift_m": (base_lift_m if nominal_delta_world is None else float(nominal_delta_world[2])),
+        "height_margin_m": float(height_margin_m),
+        "max_lift_m": (float(max_lift_m + height_margin_m) if nominal_delta_world is None else None),
         "actual_lift_m": lift_m, "target_tcp_world": target.tolist(),
+        "nominal_delta_world_m": (None if nominal_delta_world is None else
+                                   np.asarray(nominal_delta_world).tolist()),
     }
 
 

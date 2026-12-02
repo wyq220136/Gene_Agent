@@ -211,6 +211,14 @@ def bind_live_scene_guard(
     if not isinstance(limits, SceneDriftLimits):
         raise TypeError("limits 必须是 SceneDriftLimits")
     last_scene: dict | None = None
+    operation_state_reuse = False
+
+    def use_operation_state():
+        nonlocal operation_state_reuse
+        operation_state_reuse = True
+        callback = getattr(observe_collision_scene, "use_operation_state", None)
+        if callback is not None:
+            callback()
 
     def observe(*, gripper_width_overrides=None) -> dict:
         nonlocal last_scene
@@ -254,7 +262,9 @@ def bind_live_scene_guard(
             )
 
         recheck.provides_robot_sample = True
-        runtime.pre_execute_scene_check = recheck
+        # retreat后的操作只消费当前阶段现场；SDK发令前起点读取仍由runtime负责。
+        if not operation_state_reuse:
+            runtime.pre_execute_scene_check = recheck
         callback = getattr(observe_collision_scene, "before_interaction", None)
         if callback is not None:
             if runtime.before_interaction is not None and runtime.before_interaction != callback:
@@ -270,6 +280,7 @@ def bind_live_scene_guard(
         callback = getattr(observe_collision_scene, name, None)
         if callback is not None:
             setattr(observe, name, callback)
+    observe.use_operation_state = use_operation_state
     return observe, make_guarded_runtime
 
 

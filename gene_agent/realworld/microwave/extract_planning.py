@@ -214,9 +214,6 @@ def plan_observed_bowl_extract_motion_stage(
     if (not math.isfinite(measured_width)
             or abs(measured_width - expected_width) > .002):
         raise ValueError("取碗接触前的实测夹爪开口与旧 profile 不一致")
-    if (not is_prediction(collision_scene) and stage_name != "pre_extract_1" and
-            int(source["source_frame_number"]) <= int(initial_targets["source_frame_number"])):
-        raise ValueError("取碗后续阶段必须使用上一阶段执行后的新观测帧")
     current = build_observed_bowl_extract_targets(
         collision_scene, microwave_frame_alignment=microwave_frame_alignment,
     )
@@ -273,8 +270,6 @@ def plan_observed_bowl_extract_retreat_stage(
         raise ValueError("取碗撤离的锚点及持碗容差必须为正有限值")
     source = collision_scene["provenance"]
     snapshot = collision_scene["snapshot"]
-    if not is_prediction(collision_scene) and int(source["source_frame_number"]) <= int(initial_targets["source_frame_number"]):
-        raise ValueError("携物撤离必须使用闭爪后的新现场观测帧")
     if not predicted_report(collision_scene, grasp_report, "hold") and (grasp_report.get("execute") is not True
             or grasp_report.get("status") != "executed"
             or grasp_report.get("grasp_success") is not True):

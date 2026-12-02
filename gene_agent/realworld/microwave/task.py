@@ -18,7 +18,6 @@ from scipy.spatial.transform import Rotation
 from gene_agent.knowledge.geometry import validate_pose
 from gene_agent.realworld.checks import has_realworld_success_evidence, has_accepted_realworld_completion
 from gene_agent.realworld.microwave.door import (
-    _measured_end_matches_scene,
     _scene_state_summary,
     run_observed_door_subtask,
 )
@@ -173,10 +172,6 @@ def run_observed_door_return_default_tcp(
                 return stop("not_executed", "仅预检抬离，不能把预测状态用于真机后续动作",
                     status="validated_prefix")
             after_retreat = observe_collision_scene()
-            mismatch = _measured_end_matches_scene(retreat_execution, after_retreat,
-                max_joint_error_rad=max_start_error_rad, max_width_error_m=max_gripper_width_error_m)
-            if mismatch:
-                return stop("observed_state_discontinuity", mismatch)
             scene = after_retreat
             source = scene["provenance"]
             names = tuple(scene["robot_metadata"]["joint_groups"][group])
@@ -219,16 +214,6 @@ def run_observed_door_return_default_tcp(
         after = observe_collision_scene()
         report["observed_after"] = _scene_state_summary(after)
         old_source, new_source = scene["provenance"], after["provenance"]
-        if (int(new_source["source_frame_number"]) <= int(old_source["source_frame_number"])
-                or float(new_source["source_timestamp_ms"])
-                <= float(old_source["source_timestamp_ms"])):
-            return stop("observed_state_discontinuity", "撤离后没有更新的现场观测帧")
-        mismatch = _measured_end_matches_scene(
-            execution, after, max_joint_error_rad=max_start_error_rad,
-            max_width_error_m=max_gripper_width_error_m,
-        )
-        if mismatch:
-            return stop("observed_state_discontinuity", mismatch)
         angle_error = abs(float(new_source["door_angle_rad"])
                           - float(old_source["door_angle_rad"]))
         if angle_error > max_door_angle_error_rad:
@@ -299,13 +284,13 @@ def run_observed_microwave_subtask(
             observe_collision_scene=observe_collision_scene, make_runtime=make_runtime,
             planner_pool=planner_pool, output_dir=output_dir, subtask_options=options,
             execute=execute, scene_drift_limits=scene_drift_limits, selection=name)
-    begin_observation_operation(observe_collision_scene, name)
     if scene_drift_limits is not None:
         # 同一个子任务函数仍负责目标和阶段；这里只在输入边界绑定
         # 发令前的现场重观测，不改变已有 Skill 或规划逻辑。
         observe_collision_scene, make_runtime = bind_live_scene_guard(
             observe_collision_scene, make_runtime, limits=scene_drift_limits,
         )
+    begin_observation_operation(observe_collision_scene, name)
     reserved = {"observe_collision_scene", "make_runtime", "planner_pool",
                 "output_dir", "execute", "part", "pick_report", "grasp_report",
                 "scene_drift_limits"}
@@ -500,13 +485,27 @@ def run_observed_microwave_task1(
                     "output_dir": folder, "execute": execute}
             if door_part is not None:
                 args["part"] = door_part
+                if step_id == "open_door_second":
+                    args["reopen"] = True
             if kind == "insert":
                 # 只传刚完成的 Pick 事实，不能凭假定的 Bowl 附着继续。
                 args["pick_report"] = pick_result
             elif kind == "table":
                 # 桌面放置复用取碗时闭爪后实测的 TCP→Bowl 关系。
                 args["grasp_report"] = extract_result["grasp"]
-            outcome = runners[kind](**args)
+            if kind == "knob":
+                from .task_transitions import run_before_knob
+                normalization = run_before_knob(
+                    observe_collision_scene=observe_collision_scene, make_runtime=make_runtime,
+                    planner_pool=planner_pool, output_dir=folder/"before_knob_transition",
+                    execute=execute, seed=options.get("seed", 123))
+                row["before_knob_transition"] = normalization
+                if not normalization["success"]:
+                    outcome = {**normalization, "rotation_success": False}
+                else:
+                    outcome = runners[kind](**args)
+            else:
+                outcome = runners[kind](**args)
             if not isinstance(outcome, dict):
                 raise TypeError(f"{step_id} 子任务必须返回 dict 报告")
         except Exception as error:

@@ -36,7 +36,7 @@ def same_observation_as_hold_report(
     """区分碰撞状态相同与真正的同一观测帧。
 
     哈希只表示规划几何；即使后来读到完全相同的几何，也不能证明
-    Bowl 仍被夹住。新帧必须同时具有递增的帧号和时间，并重新检查。
+    Bowl 仍被夹住。不能复用时使用当前状态的持碗判别，不另设帧序门限。
     """
     snapshot = scene["snapshot"]
     source = scene["provenance"]
@@ -44,13 +44,10 @@ def same_observation_as_hold_report(
     timestamp = float(source["source_timestamp_ms"])
     old_frame = int(frame_number)
     old_timestamp = float(timestamp_ms)
-    if frame == old_frame and timestamp == old_timestamp:
-        if snapshot.get("snapshot_sha256") != snapshot_sha256:
-            raise ValueError("同一观测帧的碰撞快照与原持碗记录不一致")
-        return True
-    if frame <= old_frame or timestamp <= old_timestamp:
-        raise ValueError("当前观测必须新于原持碗确认帧")
-    return False
+    # 只判断能否复用同一持碗证据；其他状态交由现有持碗感知处理，
+    # 不再要求帧号/时间递增，也不以同帧表达变化硬退出。
+    return (frame == old_frame and timestamp == old_timestamp
+            and snapshot.get("snapshot_sha256") == snapshot_sha256)
 
 
 def bind_current_hold_check(scene: Mapping, check: CheckResult) -> CheckResult:

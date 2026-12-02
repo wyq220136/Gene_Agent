@@ -114,7 +114,7 @@ def test_small_pose_noise_allows_command_and_records_new_frame():
     assert gripper.commands == [.04]
 
 
-def test_single_subtask_entry_binds_recheck_without_changing_runner(
+def test_single_bowl_subtask_reuses_operation_state_without_command_capture(
     tmp_path, monkeypatch,
 ):
     from gene_agent.realworld.microwave import task as realworld_subtasks
@@ -141,8 +141,9 @@ def test_single_subtask_entry_binds_recheck_without_changing_runner(
         output_dir=tmp_path, options={}, execute=True,
         scene_drift_limits=LIMITS,
     )
-    assert result["execution"]["failure"]["code"] == "scene_recheck_failed"
-    assert gripper.commands == []
+    assert result["execution"]["success"] is True
+    assert gripper.commands == [.04]
+    assert next(scenes)["provenance"]["source_frame_number"] == 11
 
 
 def test_full_task_entry_binds_same_recheck_and_stops_at_first_failure(

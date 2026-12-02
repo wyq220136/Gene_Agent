@@ -109,6 +109,11 @@ def test_full_task_uses_same_subtask_functions_and_passes_actual_reports(
                      ("run_observed_bowl_extract", extracted),
                      ("run_observed_table_place", table)):
         monkeypatch.setattr(module, name, fn)
+    from gene_agent.realworld.microwave import task_transitions
+    def normalize(**kwargs):
+        called.append(("before_knob", kwargs["execute"]))
+        return {"success": True, "status": "executed"}
+    monkeypatch.setattr(task_transitions, "run_before_knob", normalize)
     result = module.run_observed_microwave_task1(**_options(tmp_path), include_knob=True)
     assert result["success"] is True
     assert result["status"] == "executed"
@@ -116,7 +121,7 @@ def test_full_task_uses_same_subtask_functions_and_passes_actual_reports(
     assert called == [
         ("door", "open"), ("transition", True), ("pick", True),
         ("insert", True), ("transition", True), ("door", "close"),
-        ("knob", True), ("transition", True), ("door", "open"),
+        ("before_knob", True), ("knob", True), ("transition", True), ("door", "open"),
         ("transition", True), ("extract", True), ("table", True), ("transition", True),
         ("door", "close"),
     ]

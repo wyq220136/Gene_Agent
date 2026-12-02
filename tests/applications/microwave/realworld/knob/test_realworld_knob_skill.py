@@ -248,64 +248,72 @@ def test_knob_skill_stops_before_rotation_if_grasp_unknown(tmp_path, monkeypatch
     assert "plan_rotate_06" not in calls
 
 
-def test_knob_skill_rejects_stale_observation_after_grasp_settle(tmp_path, monkeypatch):
+def test_knob_skill_reuses_same_frame_after_settle_without_new_frame_veto(tmp_path, monkeypatch):
     calls = []
     _setup(monkeypatch, calls)
     scenes = [
         _scene(1, width=.02), _scene(2),
         _scene(3, q=(.1, .1)), _scene(4, q=(.2, .2)),
-        _scene(5, q=(.2, .2), width=0.),
-        _scene(5, q=(.2, .2), width=0.),
-    ]
-    result = module.run_observed_knob_skill(
-        **_settings(tmp_path, scenes, execute=True, calls=calls),
-    )
-    assert result["status"] == "failed"
-    assert result["first_failure"]["code"] == "observed_state_discontinuity"
-    assert "plan_rotate_06" not in calls
-
-
-def test_explicit_last_joint_profile_executes_old_command_after_path_check(
-    tmp_path, monkeypatch,
-):
-    calls = []
-    _setup(monkeypatch, calls, last_joint=True)
-    scenes = [
-        _scene(1, width=.02), _scene(2),
-        _scene(3, q=(.1, .1)), _scene(4, q=(.2, .2)),
-        _scene(5, q=(.2, .2), width=0.), _scene(6, q=(.2, .2), width=0.),
-        _scene(7, q=(.2, .3), width=0., angle=.1),
-        _scene(8, q=(.2, .3), angle=.1),
-        _scene(9, q=(.2, .3), angle=.1),
+        _scene(5, q=(.2, .2), width=0.), _scene(5, q=(.2, .2), width=0.),
+        _scene(7, q=(.3, .3), width=0., angle=.1),
+        _scene(8, q=(.3, .3), angle=.1),
+        _scene(9, q=(.3, .3), angle=.1),
         _scene(10, q=(.4, .4), angle=.1),
     ]
-    result = module.run_observed_knob_skill(
-        **_settings(tmp_path, scenes, execute=True, calls=calls),
-    )
-    assert result["rotation_success"] is True
-    assert "execute_rotate_06" in calls
-    assert result["last_joint_path_check"]["status"] == "pass"
-    rotate = next(row for row in result["stages"] if row["stage"] == "rotate_06")
-    assert rotate["execution"]["collision_scope"] == "none_legacy_last_joint"
+    result = module.run_observed_knob_skill(**_settings(tmp_path, scenes, execute=True, calls=calls))
+    assert result["rotation_success"] is True, result.get("first_failure")
+    assert "plan_rotate_06" in calls and "execute_retreat" in calls
+    assert not scenes
 
 
-def test_explicit_last_joint_profile_stops_when_path_not_approved(
-    tmp_path, monkeypatch,
-):
+
+def test_explicit_last_joint_profile_executes_planned_motion_without_extra_approval(tmp_path, monkeypatch):
     calls = []
     _setup(monkeypatch, calls, last_joint=True)
     scenes = [
         _scene(1, width=.02), _scene(2),
         _scene(3, q=(.1, .1)), _scene(4, q=(.2, .2)),
-        _scene(5, q=(.2, .2), width=0.), _scene(6, q=(.2, .2), width=0.),
+        _scene(5, q=(.2, .2), width=0.), _scene(5, q=(.2, .2), width=0.),
+        _scene(7, q=(.3, .3), width=0., angle=.1),
+        _scene(8, q=(.3, .3), angle=.1),
+        _scene(9, q=(.3, .3), angle=.1),
+        _scene(10, q=(.4, .4), angle=.1),
     ]
     settings = _settings(tmp_path, scenes, execute=True, calls=calls)
-    settings["check_last_joint_path"] = lambda scene, target: CheckResult(
-        "unknown", "not_configured", {}, "旋钮周边接触尚未检查")
+    def forbidden(*args):
+        raise AssertionError("额外路径批准不应再调用")
+    settings["check_last_joint_path"] = forbidden
     result = module.run_observed_knob_skill(**settings)
-    assert result["status"] == "unknown"
-    assert result["first_failure"]["code"] == "last_joint_path_not_approved"
+    assert result["rotation_success"] is True, result.get("first_failure")
+    assert "plan_rotate_06" in calls and "execute_rotate_06" in calls
+    assert "last_joint_path_check" not in result
+
+
+
+def test_explicit_last_joint_profile_stops_on_curobo_planning_failure(tmp_path, monkeypatch):
+    calls = []
+    _setup(monkeypatch, calls, last_joint=True)
+    scenes = [
+        _scene(1, width=.02), _scene(2),
+        _scene(3, q=(.1, .1)), _scene(4, q=(.2, .2)),
+        _scene(5, q=(.2, .2), width=0.), _scene(5, q=(.2, .2), width=0.),
+        _scene(7, q=(.3, .3), width=0., angle=.1),
+        _scene(8, q=(.3, .3), angle=.1),
+        _scene(9, q=(.3, .3), angle=.1),
+        _scene(10, q=(.4, .4), angle=.1),
+    ]
+    original = module.plan_observed_knob_motion_stage
+    def fail_rotation(scene, selection, **kwargs):
+        result = original(scene, selection, **kwargs)
+        if kwargs["stage_name"].startswith("rotate_"):
+            result["success"] = False
+        return result
+    monkeypatch.setattr(module, "plan_observed_knob_motion_stage", fail_rotation)
+    result = module.run_observed_knob_skill(**_settings(tmp_path, scenes, execute=True, calls=calls))
+    assert result["status"] == "failed"
+    assert result["first_failure"]["code"] == "motion_planning_failed"
     assert "execute_rotate_06" not in calls
+
 
 
 def test_knob_failed_command_retains_sdk_endpoint_without_selection(tmp_path, monkeypatch):

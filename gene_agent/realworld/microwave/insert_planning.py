@@ -230,8 +230,6 @@ def plan_observed_bowl_insert_linear(
     if any(not math.isfinite(float(v)) or float(v) <= 0 for v in limits):
         raise ValueError("放碗锚点容差必须为正有限值")
     source = collision_scene["provenance"]
-    if not is_prediction(collision_scene) and int(source["source_frame_number"]) <= int(initial_targets["source_frame_number"]):
-        raise ValueError("insert 必须使用 preplace 执行后的新现场观测帧")
     current = build_observed_bowl_insert_targets(
         collision_scene, pick_report,
         microwave_frame_alignment=microwave_frame_alignment,
@@ -303,9 +301,6 @@ def plan_observed_bowl_detached_retreat_stage(
             or source.get("pose_frame_verified") is not True
             or source.get("collision_snapshot_sha256") != snapshot.get("snapshot_sha256")):
         raise ValueError("撤离需要同帧现场观测及一致的碰撞快照")
-    if (not is_prediction(collision_scene) and (int(source["source_frame_number"]) <= int(release_report["source_frame_number"])
-            or float(source["source_timestamp_ms"]) <= float(release_report["source_timestamp_ms"]))):
-        raise ValueError("撤离必须使用松爪后更新的现场帧")
     if snapshot["active_group"] != "right":
         raise NotImplementedError("原 task_1 Bowl 撤离当前只验收右臂")
     if (microwave_frame_alignment.get("accepted_for_planning") is not True

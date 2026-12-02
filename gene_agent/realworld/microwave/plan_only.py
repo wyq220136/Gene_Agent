@@ -72,10 +72,40 @@ class TaskPreview:
     def plan_door(self, spec, folder):
         w, options = self.world, self.options["door"]
         for skill in door_skill_sequence(spec.door_part):
+            config = json.loads(Path(options["config_path"]).read_text(encoding="utf-8"))
             targets = door.build_observed_door_skill_targets(w.scene(), skill_id=skill,
-                                                            config_path=options["config_path"])
+                config_path=options["config_path"],
+                handle_close_width_m=(float(config.get("reopen_handle_close_width_m", .010))
+                    if spec.name == "open_door_second" and skill == "handle_pull" else None))
+            if skill == "push_open":
+                from .door_handoff import choose_push_open_handoff
+                from .strategy_planning import plan_stage
+                strategy = choose_push_open_handoff(w.scene(), targets, planner_pool=self.pool,
+                    output_dir=folder/skill/"handoff", seed=options.get("seed", 123))
+                if strategy["selected"] == "safe_return_default_then_prepare":
+                    target = _home_tcp_pose(w.scene())
+                    target[2, 3] += float(config.get("handle_to_push_height_margin_m", .01))
+                    planned = plan_stage(w.scene(), "task/handle_to_push/return_default_tcp", target,
+                        planner_pool=self.pool, output=folder/skill/"handle_to_push",
+                        seed=options.get("seed", 123))
+                    self.motion(spec.name+"/handle_to_push", planned)
             for index in range(len(targets["phases"])):
+                from .door_reposition import refresh_profile_reposition
+                targets = refresh_profile_reposition(w.scene(), targets, index)
                 phase = targets["phases"][index]
+                if skill == "handle_pull" and phase.name == "retreat":
+                    from dataclasses import replace
+                    from gene_agent.realworld.scene import observed_tcp_pose
+                    from .door_clearance import handle_pull_retreat_pose
+                    release = next(p for p in targets["phases"] if p.name == "release")
+                    delta = phase.tcp_pose_world[:3, 3] - release.tcp_pose_world[:3, 3]
+                    target, _ = handle_pull_retreat_pose(w.scene(), observed_tcp_pose(w.scene()),
+                        nominal_lift_m=float(delta[2]), nominal_delta_world=delta,
+                        height_margin_m=float(config.get("handle_to_push_height_margin_m", .01)))
+                    phases = list(targets["phases"])
+                    phases[index] = replace(phase, tcp_pose_world=target)
+                    targets = {**targets, "phases": tuple(phases)}
+                    phase = phases[index]
                 targets = door.rebase_observed_door_skill_targets(targets, w.scene(),
                     max_microwave_translation_m=options["max_microwave_translation_m"],
                     max_microwave_rotation_rad=options["max_microwave_rotation_rad"])
@@ -262,6 +292,14 @@ class TaskPreview:
 
     def plan_knob(self, spec, folder):
         w, options = self.world, self.options["knob"]
+        from .task_transitions import before_knob_targets
+        from .strategy_planning import plan_stage
+        targets, geometry = before_knob_targets(w.scene())
+        for index, (phase_id, target, joint_target, speed) in enumerate(targets):
+            planned = plan_stage(w.scene(), phase_id, target, planner_pool=self.pool,
+                output=folder/"before_knob_transition"/str(index),
+                seed=options.get("seed", 123), joint_target=joint_target)
+            self.motion(phase_id, planned)
         args = {} if options.get("task_path") is None else {"task_path": options["task_path"]}
         initial = knob.build_observed_knob_targets(w.scene(), **args)
         w.event(spec.name+"/open", width=initial["settings"].open_width_m)
@@ -270,19 +308,12 @@ class TaskPreview:
         if not selection["success"]:
             raise PlanningFailed("knob_selection_failed", "旋钮抓取候选规划失败", {
                 k:v for k,v in selection.items() if k not in {"source", "targets"}})
-        for target in selection["targets"]:
+        for target in selection["targets"][1:]:  # open已在选候选前提交，不能重复发令。
             name = spec.name+"/"+target.name
             if target.action == "wait":
                 w.event(name, duration_s=target.settle_time_s)
             elif target.action.startswith("gripper_"):
                 w.event(name, width=target.gripper_width_m)
-            elif target.action == "last_joint_rotation":
-                # 真机此分支本来是直接 SDK 指令，没有 cuRobo 路径。
-                # 预览中明确保留未验证状态，不编造规划轨迹或安全成功。
-                raise PlanningFailed("unplanned_direct_joint_command",
-                    "旋钮含未经轨迹规划的末关节命令；不能声称完整碰撞规划通过",
-                    {"joint_delta_rad": target.joint_delta_rad,
-                     "stage": target.name})
             else:
                 planned = self.call(knob.plan_observed_knob_motion_stage,
                     w.scene(), selection, folder=folder/target.name, kind="knob",

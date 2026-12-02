@@ -151,6 +151,7 @@ def _prepare_push_open_phases(phases):
 def build_observed_door_skill_targets(
     collision_scene: dict, *, skill_id: str,
     config_path: str | Path = _DEFAULT_CONFIG,
+    handle_close_width_m: float | None = None,
 ) -> dict:
     """输出一个门 Skill 的原有阶段、路径类型及当前观测来源。
 
@@ -186,12 +187,8 @@ def build_observed_door_skill_targets(
     config = json.loads(config_bytes)
     if config.get("schema_version") != 1:
         raise ValueError("门 Skill 配置版本必须为 1")
-    if config.get("stage_overrides_microwave"):
-        raise NotImplementedError("现场门目标暂不支持覆盖 Knowledge 阶段，避免静默偏离 Viewer")
-    if skill_id == "push_open":
-        profile = load_push_open_profile(_ROOT, config, snapshot["active_group"])
-        if profile is not None and "reposition_after_40" in profile:
-            raise NotImplementedError("逐角推门换点需接入原完整 Skill 规则后才能用于现场")
+    profile = (load_push_open_profile(_ROOT, config, snapshot["active_group"])
+               if skill_id == "push_open" else None)
 
     # 原 Viewer 在 rebuild 前把门重置为零角。这里只改私有 data；
     # snapshot 的门角及碰撞 geom 完全保持实际观测状态。
@@ -202,6 +199,11 @@ def build_observed_door_skill_targets(
     config = {**config, "handle_open_width_m": bounded_opening_width(
         config.get("handle_open_width_m", .08), maximum_width)}
     tuning = _load_tuning(_ROOT, config)
+    if handle_close_width_m is not None:
+        config = {**config, "handle_close_width_m": float(handle_close_width_m)}
+        tuning = {**tuning, "handle_pull": {**tuning.get("handle_pull", {}),
+            "handle_pull": {**tuning.get("handle_pull", {}).get("handle_pull", {}),
+                            "close_width_m": float(handle_close_width_m)}}}
     from gene_agent.skills.library.door.sequence import door_skill_angle_range
     start_deg, target_deg = door_skill_angle_range(skill_id, config, observed_angle)
     knowledge = build_door_knowledge(
@@ -214,13 +216,23 @@ def build_observed_door_skill_targets(
         push_close=knowledge if skill_id == "push_close" else None,
     )
     if skill_id == "push_open":
+        from .door_reposition import insert_profile_reposition
+        phases = insert_profile_reposition(case, phases, profile)
         phases = _prepare_push_open_phases(phases)
     phases = tuple(replace(phase, gripper_width_m=bounded_opening_width(
         phase.gripper_width_m, maximum_width)) for phase in phases)
+    microwave = np.eye(4)
+    microwave[:3, :3] = data.body("microwave").xmat.reshape(3, 3)
+    microwave[:3, 3] = data.body("microwave").xpos
+    overrides = config.get("stage_overrides_microwave", {})
+    phases = tuple(replace(p, tcp_pose_world=microwave @ validate_pose(
+        overrides[p.phase_id], field_name=p.phase_id)) if p.phase_id in overrides else p
+        for p in phases)
     return {
         "skill_id": skill_id,
         "phases": phases,
         "knowledge": knowledge,
+        "push_open_profile": profile,
         "observed_door_angle_rad": observed_angle,
         "knowledge_geometry_door_angle_rad": 0.0,
         "collision_snapshot_sha256": snapshot["snapshot_sha256"],

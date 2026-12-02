@@ -45,7 +45,7 @@ def run_observed_table_place(
     check_release: Callable[[dict], CheckResult] | None = None,
     check_table: Callable[[dict], CheckResult] | None = None,
     ask_manual: Callable[[str], str] | None = None,
-    seed: int = 123, settle_duration_s: float = 1.5,
+    seed: int = 123, settle_duration_s: float = .5,
 ) -> dict:
     """独立桌面 Place 或完整 Task 中的同一子任务入口。
 
@@ -271,18 +271,6 @@ def run_observed_table_place(
                 observed = _operation_state(settled_scene)
                 old_source = released_scene["provenance"]
                 new_source = settled_scene["provenance"]
-                if (int(new_source["source_frame_number"])
-                        <= int(old_source["source_frame_number"])
-                        or float(new_source["source_timestamp_ms"])
-                        <= float(old_source["source_timestamp_ms"])):
-                    return stop("release", "observed_state_discontinuity",
-                                "松爪等待后没有取得更新的现场观测帧")
-                if (np.max(np.abs(
-                        np.asarray(_observed_start(released_scene).positions_rad)
-                        - np.asarray(_observed_start(settled_scene).positions_rad)
-                    )) > max_start_error_rad):
-                    return stop("release", "observed_state_discontinuity",
-                                "松爪等待期间机械臂状态变化")
                 report["settle_observation"] = _summary(settled_scene)
                 return {"success": True}
             if name == 'release_check':

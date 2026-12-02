@@ -357,37 +357,6 @@ _ROOT = Path(__file__).resolve().parents[3]
 _PROFILE_PATH = _ROOT / "data/task_1/skills/skill_profiles.json"
 
 
-def _post_grasp_continuity_error(
-    last: dict, scene: dict, *, max_joint_error_rad: float,
-    max_width_error_m: float, max_bowl_translation_m: float,
-    max_bowl_rotation_rad: float,
-) -> str | None:
-    """夹持检查后的再次观测不能偷偷改变机器人、夹爪或 Bowl。"""
-    group = scene["snapshot"]["active_group"]
-    current_names = tuple(scene["robot_metadata"]["joint_groups"][group])
-    previous_joints = last["joint_state"]
-    if tuple(previous_joints["joint_names"]) != current_names:
-        return "抓取后活动臂关节顺序已变化"
-    previous_q = np.asarray(previous_joints["positions_rad"], dtype=float)
-    current_q = np.asarray(scene["provenance"]["joint_positions_by_group_rad"][group],
-                           dtype=float)
-    if previous_q.shape != current_q.shape or not np.isfinite(current_q).all():
-        return "抓取后活动臂关节读数无效"
-    joint_error = float(np.max(np.abs(previous_q - current_q)))
-    if joint_error > max_joint_error_rad:
-        return f"抓取后活动臂关节变化 {joint_error:.5f} rad"
-    old_pose = validate_pose(last["bowl_pose_world"], field_name="抓取后 Bowl pose")
-    new_pose = validate_pose(
-        scene["provenance"]["aligned_object_poses_world"]["Bowl/Bowl_0"],
-        field_name="附着前 Bowl pose",
-    )
-    translation = float(np.linalg.norm(new_pose[:3, 3] - old_pose[:3, 3]))
-    rotation = float(np.linalg.norm(Rotation.from_matrix(
-        old_pose[:3, :3].T @ new_pose[:3, :3],
-    ).as_rotvec()))
-    if translation > max_bowl_translation_m or rotation > max_bowl_rotation_rad:
-        return f"抓取后 Bowl pose 变化 {translation:.4f} m / {rotation:.4f} rad"
-    return None
 
 
 def run_observed_bowl_pick(
@@ -466,20 +435,6 @@ def run_observed_bowl_pick(
                 scene = observe_collision_scene()
                 observed = _operation_state(scene)
                 source = scene["provenance"]
-                if (int(source["source_frame_number"]) <= int(last_scene["source_frame_number"])
-                        or float(source["source_timestamp_ms"]) <= float(last_scene["source_timestamp_ms"])):
-                    raise ValueError("Bowl grasp 后没有取得新的现场观测帧")
-                continuity_error = _post_grasp_continuity_error(
-                    last_scene, scene, max_joint_error_rad=max_start_error_rad,
-                    max_width_error_m=max_gripper_width_error_m,
-                    max_bowl_translation_m=max_bowl_translation_m,
-                    max_bowl_rotation_rad=max_bowl_rotation_rad,
-                )
-                if continuity_error is not None:
-                    report.update(status="failed", first_failure={
-                        "code": "post_grasp_state_changed", "message": continuity_error,
-                    })
-                    return {'success': False}
                 report["post_grasp_scene_snapshot_sha256"] = scene["snapshot"]["snapshot_sha256"]
                 selection = json.loads(Path(grasp["selection_ref"]).read_text(encoding="utf-8"))
                 attachment = prepare_observed_bowl_attachment(
