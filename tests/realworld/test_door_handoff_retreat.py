@@ -1,4 +1,4 @@
-"""仅验证松爪后、上抬前退让的类型合同，禁止阶段结束后重复后退。"""
+"""验证松爪后直接上抬、门顶净空和绕自由边的真机交接合同。"""
 from copy import deepcopy
 from types import SimpleNamespace
 import json
@@ -11,7 +11,7 @@ from gene_agent.skills.runtime.planning import SkillStage
 from gene_agent.skills.library.door.sequence import DoorPhase
 from gene_agent.realworld.microwave import door
 from gene_agent.realworld.microwave.door_clearance import (
-    opened_door_geometry, outward_retreat_pose, outward_retreat_candidates, door_wrap_poses)
+    opened_door_geometry, handle_pull_retreat_pose, door_wrap_poses)
 
 
 def _base_pose():
@@ -31,125 +31,98 @@ def _door_records():
     return records
 
 
-@pytest.mark.parametrize('mode,success_at,failure_kind,execution_success',[
-    (None,0,'goal_ik_no_solution',True),('development',0,'goal_ik_no_solution',True),
-    (None,None,'start_collision',True),(None,1,'start_collision',True),(None,1,'goal_ik_no_solution',True),
-    (None,2,'goal_ik_no_solution',True),(None,None,'goal_ik_no_solution',True),
-    (None,1,'goal_ik_no_solution',False)])
-def test_handoff_uses_real_motion_types_and_runtime_signature(
-        tmp_path,monkeypatch,mode,success_at,failure_kind,execution_success):
+@pytest.mark.parametrize('mode,planning_success,execution_success',[
+    (None,True,True),('development',True,True),(None,False,True),(None,True,False)])
+def test_wrap_motion_uses_real_motion_types_and_runtime_signature(
+        tmp_path,monkeypatch,mode,planning_success,execution_success):
     import gene_agent.realworld.planning as planning
     import gene_agent.tasks.policies.microwave_task.planning.door_scene as scenes
-    tcp=np.eye(4);tcp[:3,:3]=np.diag([1.,-1.,-1.]);tcp[:3,3]=[.25,.3,.18]
-    reference=tcp.copy();reference[:3,3]=[.4,.2,.19]
-    scene={'snapshot':{'active_group':'right','snapshot_sha256':'source','records':_door_records(),
-                       'base_from_world':np.linalg.inv(_base_pose()).tolist()},
-           'provenance':{'tcp_poses_world':{'right':tcp.tolist()},
-                         'gripper_widths_m':{'right':.0792},'door_angle_rad':.5}}
-    before=deepcopy(scene)
+    tcp=np.eye(4);tcp[:3,3]=[.25,.3,.4]
+    scene={'snapshot':{'active_group':'right','snapshot_sha256':'source'},
+           'provenance':{'gripper_widths_m':{'right':.0792},'door_angle_rad':.5}}
     events=[];received=[]
     start=JointState(tuple(f'right_joint_{i}' for i in range(1,8)),(0.,)*7)
-    ref=PlanningSceneRef(0,'handoff','door-contact transition')
+    ref=PlanningSceneRef(0,'handoff','door wrap')
     resolved=PlannerMode(mode or PlannerMode.CUDA_GRAPH_BENCHMARK)
     def export(actual,phase,*,output_dir):
         assert actual is scene and isinstance(phase,DoorPhase)
-        assert phase.contact_policy=='door_contact'
-        assert phase.motion_kind=='linear_tcp'
+        assert phase.contact_policy=='avoid_door' and phase.motion_kind=='linear_tcp'
         assert phase.gripper_width_m==.0792
         events.append('export')
         return {**scene,'snapshot':{**scene['snapshot'],'snapshot_sha256':'handoff'}}
     def plan(request):
         assert isinstance(request,MotionRequest)
-        assert isinstance(request.start,JointState)
-        assert isinstance(request.scene,PlanningSceneRef)
-        assert request.scene is ref and request.operation is MotionOperation.LINEAR_TCP
+        assert request.start is start and request.scene is ref
+        assert request.operation is MotionOperation.LINEAR_TCP
         assert request.planner_mode is resolved and request.seed==123
-        target=request.target.matrix
-        assert target[2,3]==tcp[2,3]
-        distance=(.05,.03,.02)[len(received)]
-        np.testing.assert_allclose(target[:3,3]-tcp[:3,3],[0.,-distance,0.])
-        np.testing.assert_array_equal(target[:3,:3],tcp[:3,:3])
-        assert request.start is start and request.approximate_ik_budget is None
-        success=len(received)==success_at
+        np.testing.assert_array_equal(request.target.matrix,tcp)
         received.append(request);events.append('plan')
-        return MotionResult(request.request_id,request.operation,success,'curobo',resolved,.1,
-            goal_state=start if success else None,
-            trajectory=JointTrajectory(start.joint_names,(0.,1.),(start.positions_rad,start.positions_rad)) if success else None,
-            failure=None if success else MotionFailure(MotionFailureKind(failure_kind),'blocked'))
+        return MotionResult(request.request_id,request.operation,planning_success,'curobo',resolved,.1,
+            goal_state=start if planning_success else None,
+            trajectory=JointTrajectory(start.joint_names,(0.,1.),(start.positions_rad,start.positions_rad)) if planning_success else None,
+            failure=None if planning_success else MotionFailure(MotionFailureKind.PATH_NOT_FOUND,'blocked'))
     def context(actual,*,group,planner_pool,seed,planner_mode):
         assert group=='right' and planner_mode is resolved
-        assert actual['snapshot']['snapshot_sha256']==ref.snapshot_sha256
         events.append('context')
         return {'start':start,'scene':ref,'planner':SimpleNamespace(plan=plan)}
     class Runtime:
         def run_motion_stage(self,stage:SkillStage,*,execute=False):
             assert isinstance(stage,SkillStage) and isinstance(stage.result,MotionResult)
-            assert stage.request is received[-1] and stage.result.request_id==stage.request.request_id
-            assert execute is True and stage.status=='planned'
+            assert stage.request is received[-1] and execute and stage.status=='planned'
             events.append('execute')
-            return {'success':execution_success,'status':'executed' if execution_success else 'failed',
-                    **({} if execution_success else {'failure':{'code':'execution_failed'}})}
+            return {'success':execution_success,'status':'executed' if execution_success else 'failed'}
     def runtime(snapshot):
-        assert snapshot=='handoff'
-        return Runtime()
+        assert snapshot=='handoff';return Runtime()
     monkeypatch.setattr(scenes,'export_observed_door_stage_scene',export)
     monkeypatch.setattr(planning,'prepare_plan_only_context',context)
-    result=door._run_pre_lift_retreat(scene=scene,handle_result={'stages':[
-        {'phase_id':'handle_pull/01_pregrasp','plan':{'requested_tcp_pose_world':reference.tolist()}}]},
-        make_runtime=runtime,planner_pool=object(),output_dir=tmp_path,seed=123,planner_mode=mode)
-    expected_count=success_at+1 if success_at is not None else 3
-    success=success_at is not None and execution_success
-    assert result['success'] is success
-    assert events==['export','context']+['plan']*expected_count+(['execute'] if success_at is not None else [])
-    assert len(result['candidate_attempts'])==expected_count
-    assert len({request.request_id for request in received})==expected_count
-    assert result['selected_candidate_index']==success_at
-    assert json.loads((tmp_path/'transition_result.json').read_text())['success'] is success
-    assert scene==before
+    result=door._run_clearance_motion(scene=scene,target=tcp,
+        phase_id='push_open/reposition_outside_edge',contact_policy='avoid_door',
+        make_runtime=runtime,planner_pool=object(),output_dir=tmp_path,seed=123,
+        planner_mode=mode,details={'source':'handle_to_push_free_edge_wrap'})
+    assert result['success'] is (planning_success and execution_success)
+    assert events==['export','context','plan']+(['execute'] if planning_success else [])
+    assert json.loads((tmp_path/'transition_result.json').read_text())['success']==result['success']
 
 
-@pytest.mark.parametrize('angle',[0., .5, -1.2, np.pi])
-def test_retreat_follows_outward_normal_and_wrap_follows_edge_under_world_transform(angle):
-    records = _door_records()
-    c, s = np.cos(angle), np.sin(angle)
-    transform = np.eye(4); transform[:2,:2] = [[c,-s],[s,c]]
-    transform[:3,3] = [.3,-.2,.1]
-    for row in records:
-        row['T_world_geom'] = (transform @ row['T_world_geom']).tolist()
-    scene = {'snapshot':{'records':records,
-                         'base_from_world':np.linalg.inv(transform@_base_pose()).tolist()}}
-    before = deepcopy(scene)
-    tcp = np.eye(4); tcp[:3,3] = [.4,.29,.2]; tcp = transform @ tcp
-    inner = np.eye(4); inner[:3,3] = [.38,.35,.21]; inner = transform @ inner
-    outward, retreat_geometry = outward_retreat_pose(scene,tcp)
-    candidates,_=outward_retreat_candidates(scene,tcp)
-    assert len({tuple(row['target'].ravel()) for row in candidates})==3
-    geometry=opened_door_geometry(scene)
-    direction=geometry['outward_world']
-    np.testing.assert_allclose(retreat_geometry['outward_world'],direction)
-    for row in candidates:
-        step=row['target'][:3,3]-tcp[:3,3]
-        np.testing.assert_allclose(step,row['outward_m']*direction,atol=1e-12)
-        np.testing.assert_allclose(np.cross(step,direction),0.,atol=1e-12)
-        assert np.dot(step,direction)>0.
-        np.testing.assert_array_equal(row['target'][:3,:3],tcp[:3,:3])
-    # 基座位置改变不影响门板法向撤离。
-    shifted=deepcopy(scene);shifted['snapshot']['base_from_world']=np.eye(4).tolist()
-    np.testing.assert_array_equal(outward_retreat_pose(shifted,tcp)[0],outward)
-    n, tangent = geometry['outward_xy'], geometry['toward_free_edge_xy']
-    assert np.dot(n,np.asarray(records[1]['T_world_geom'])[:2,3]-geometry['center_xy']) < 0.
-    waypoints, _ = door_wrap_poses(scene,outward,inner)
-    outer, inside = waypoints
-    assert np.dot(outer[:2,3]-geometry['center_xy'],n) >= .08-1e-12
-    assert np.dot(inside[:2,3]-geometry['center_xy'],n) <= -.08+1e-12
-    # 跨越门板平面的整段均在自由边之外8cm，不穿过门板。
+@pytest.mark.parametrize('angle',[0.,.5,-1.2,np.pi])
+@pytest.mark.parametrize('tilt',[0.,np.deg2rad(15.)])
+@pytest.mark.parametrize('start_z',[.20,.65])
+def test_direct_lift_clears_tilted_door_and_wrap_preserves_height(angle,tilt,start_z):
+    from itertools import product
+    c,s=np.cos(angle),np.sin(angle);ct,st=np.cos(tilt),np.sin(tilt)
+    transform=np.eye(4)
+    transform[:3,:3]=np.array([[c,-s,0.],[s,c,0.],[0.,0.,1.]])@np.array([[1.,0.,0.],[0.,ct,-st],[0.,st,ct]])
+    transform[:3,3]=[.3,-.2,.1]
+    records=_door_records()
+    for row in records:row['T_world_geom']=(transform@row['T_world_geom']).tolist()
+    scene={'snapshot':{'records':records}}
+    before=deepcopy(scene)
+    tcp=transform@np.eye(4);tcp[:3,3]=[.4,.29,start_z]
+    inner=tcp.copy();inner[:3,3]=[.38,.35,.21]
+    panel=np.asarray(records[0]['T_world_geom']);size=np.asarray(records[0]['geom_size'])
+    corners=np.array([panel[:3,3]+panel[:3,:3]@(size*sign) for sign in product((-1.,1.),repeat=3)])
+    actual_top=corners[:,2].max()
+    lifted,details=handle_pull_retreat_pose(scene,tcp,nominal_lift_m=.015)
+    np.testing.assert_array_equal(lifted[:2,3],tcp[:2,3])
+    np.testing.assert_array_equal(lifted[:3,:3],tcp[:3,:3])
+    assert lifted[2,3]==pytest.approx(max(start_z+.065,actual_top+.05))
+    assert details['door_top_world_z_m']==pytest.approx(actual_top)
+    assert details['actual_lift_m']==pytest.approx(lifted[2,3]-start_z)
+    waypoints,geometry=door_wrap_poses(scene,lifted,inner)
+    n,tangent=geometry['outward_xy'],geometry['toward_free_edge_xy']
+    outer,inside=waypoints
+    assert np.dot(outer[:2,3]-geometry['center_xy'],n)>=.08-1e-12
+    assert np.dot(inside[:2,3]-geometry['center_xy'],n)<=-.08+1e-12
     for alpha in np.linspace(0.,1.,11):
-        point = (1-alpha)*outer[:2,3]+alpha*inside[:2,3]
-        assert np.dot(point-geometry['free_edge_xy'],tangent) >= .08-1e-12
-    for target in (outward,*waypoints):
+        point=(1-alpha)*outer[:2,3]+alpha*inside[:2,3]
+        assert np.dot(point-geometry['free_edge_xy'],tangent)>=.08-1e-12
+    for target in waypoints:
         np.testing.assert_array_equal(target[:3,:3],tcp[:3,:3])
-        assert target[2,3] == tcp[2,3]
-    assert scene == before
+        assert target[2,3]==lifted[2,3]
+    # Even a lower measured lift endpoint must not lower the wrap targets below the door top.
+    for target in door_wrap_poses(scene,tcp,inner)[0]:
+        assert target[2,3]>=actual_top+.05-1e-12
+    assert scene==before
 
 
 @pytest.mark.parametrize('failed_step',[None,0,1])
@@ -184,21 +157,6 @@ def test_wrap_uses_measured_start_after_each_segment_without_visual_hooks(tmp_pa
     if failed_step is not None: assert report['first_failure']['code']=='blocked'
 
 
-def test_retreat_uses_full_outward_normal_of_tilted_panel():
-    tilt=np.deg2rad(15.);c,s=np.cos(tilt),np.sin(tilt)
-    transform=np.eye(4);transform[:3,:3]=[[1.,0.,0.],[0.,c,-s],[0.,s,c]]
-    records=_door_records()
-    for row in records:row['T_world_geom']=(transform@row['T_world_geom']).tolist()
-    scene={'snapshot':{'records':records}}
-    tcp=np.eye(4);tcp[:3,3]=[.4,.29,.2]
-    candidates,geometry=outward_retreat_candidates(scene,tcp)
-    expected=transform[:3,:3]@np.array([0.,-1.,0.])
-    np.testing.assert_allclose(geometry['outward_world'],expected)
-    for row in candidates:
-        np.testing.assert_allclose(row['target'][:3,3]-tcp[:3,3],row['outward_m']*expected)
-        np.testing.assert_array_equal(row['target'][:3,:3],tcp[:3,:3])
-
-
 def test_finished_subtask_does_not_repeat_retreat(tmp_path,monkeypatch):
     events=[];observations=[]
     def observe():
@@ -211,7 +169,6 @@ def test_finished_subtask_does_not_repeat_retreat(tmp_path,monkeypatch):
         return {'success':True,'status':'executed','postcondition':{
             'status':'pass','source':'observed_door_angle'}}
     monkeypatch.setattr(door,'run_observed_door_skill',skill)
-    monkeypatch.setattr(door,'_run_pre_lift_retreat',lambda **_:pytest.fail('post-skill duplicate retreat'))
     result=door.run_observed_door_subtask(part='open',observe_collision_scene=observe,
         make_runtime=lambda _:None,planner_pool=object(),output_dir=tmp_path,config_path='unused',
         execute=True,max_microwave_translation_m=.005,max_microwave_rotation_rad=.1,
@@ -228,7 +185,6 @@ def test_other_paths_keep_original_observer_and_never_retreat(tmp_path,monkeypat
         assert kwargs['observe_collision_scene'] is observe
         return {'success':False,'status':'validated_prefix','first_failure':{'code':'not_executed'}}
     monkeypatch.setattr(door,'run_observed_door_skill',skill)
-    monkeypatch.setattr(door,'_run_pre_lift_retreat',lambda **_:pytest.fail('unexpected retreat'))
     door.run_observed_door_subtask(part=part,observe_collision_scene=observe,
         make_runtime=lambda _:None,planner_pool=object(),output_dir=tmp_path,config_path='unused',
         execute=execute,max_microwave_translation_m=.005,max_microwave_rotation_rad=.1,

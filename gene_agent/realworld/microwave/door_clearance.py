@@ -1,4 +1,4 @@
-"""拉门松爪后的离门、绕自由边几何；仅使用当前已观测场景。"""
+"""拉门松爪后的上抬净空与绕自由边几何；仅使用当前已观测场景。"""
 from __future__ import annotations
 
 import numpy as np
@@ -39,32 +39,33 @@ def opened_door_geometry(scene: dict) -> dict:
         edge_offset *= -1.
     tangent = edge_offset - np.dot(edge_offset, normal) * normal
     tangent /= np.linalg.norm(tangent)
-    return {"center_xy": center, "outward_xy": normal, "outward_world": normal_world,
+    top_world_z = pose[2, 3] + np.abs(pose[2, :3]) @ size
+    return {"top_world_z_m": top_world_z, "center_xy": center, "outward_xy": normal, "outward_world": normal_world,
             "free_edge_xy": center + edge_offset, "toward_free_edge_xy": tangent}
 
 
-def outward_retreat_pose(scene: dict, tcp: np.ndarray) -> tuple[np.ndarray, dict]:
-    """沿门板三维向外法向平移，不混入基座、门边或额外上抬分量。"""
+def handle_pull_retreat_pose(scene: dict, tcp: np.ndarray, *, nominal_lift_m: float,
+                             extra_lift_m: float = .05,
+                             door_top_clearance_m: float = .05) -> tuple[np.ndarray, dict]:
+    """直接上抬；保留实际XY/姿态，TCP至少高于门板最高点5cm。"""
     geometry = opened_door_geometry(scene)
     target = np.asarray(tcp, dtype=float).copy()
-    target[:3, 3] += .05 * geometry["outward_world"]
-    return target, geometry
-
-
-def outward_retreat_candidates(scene: dict, tcp: np.ndarray) -> tuple[tuple[dict, ...], dict]:
-    """只调整沿向外法向的距离；所有候选保持相同撤离方向和TCP姿态。"""
-    geometry = opened_door_geometry(scene)
-    candidates = []
-    for distance_m in (.05, .03, .02):
-        target = np.asarray(tcp, dtype=float).copy()
-        target[:3, 3] += distance_m * geometry["outward_world"]
-        candidates.append({"target": target, "outward_m": distance_m})
-    return tuple(candidates), geometry
+    target[2, 3] = max(
+        target[2, 3] + max(0., nominal_lift_m) + extra_lift_m,
+        geometry["top_world_z_m"] + door_top_clearance_m)
+    return target, {
+        "source": "measured_tcp_and_door_top",
+        "nominal_lift_m": float(nominal_lift_m), "extra_lift_m": float(extra_lift_m),
+        "door_top_world_z_m": float(geometry["top_world_z_m"]),
+        "door_top_clearance_m": float(door_top_clearance_m),
+        "actual_lift_m": float(target[2, 3] - tcp[2, 3]),
+        "target_tcp_world": target.tolist(),
+    }
 
 
 def door_wrap_poses(scene: dict, tcp: np.ndarray, inner_target: np.ndarray,
                     *, edge_clearance_m: float = .08) -> tuple[tuple[np.ndarray, ...], dict]:
-    """先到自由边外侧，再在自由边之外跨到内侧；保持当前高度与姿态。"""
+    """先到自由边外侧再绕入内侧；保持姿态和已上抬高度，至少高于门顶5cm。"""
     geometry = opened_door_geometry(scene)
     center, normal = geometry["center_xy"], geometry["outward_xy"]
     beyond_edge = (geometry["free_edge_xy"]
@@ -72,6 +73,7 @@ def door_wrap_poses(scene: dict, tcp: np.ndarray, inner_target: np.ndarray,
     outer_distance = max(edge_clearance_m, float(np.dot(tcp[:2, 3] - center, normal)))
     inner_distance = max(edge_clearance_m, -float(np.dot(inner_target[:2, 3] - center, normal)))
     outside = np.asarray(tcp, dtype=float).copy()
+    outside[2, 3] = max(outside[2, 3], geometry["top_world_z_m"] + .05)
     inside = outside.copy()
     outside[:2, 3] = beyond_edge + outer_distance * normal
     inside[:2, 3] = beyond_edge - inner_distance * normal
