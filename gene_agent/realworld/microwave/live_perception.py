@@ -78,7 +78,7 @@ class LiveArticulationReader:
         if not config or MICROWAVE not in observed.object_poses_sdk:
             return observed, {}
         from .geometry_alignment import canonical_handle_pose
-        pose, diagnostics = canonical_handle_pose(observed.object_poses_sdk[MICROWAVE], config)
+        pose, diagnostics = canonical_handle_pose(observed.object_poses_sdk[MICROWAVE], config, require_upright=False)
         return replace(observed, object_poses_sdk={**observed.object_poses_sdk, MICROWAVE: pose}), diagnostics
 
     def _joint(self, name):

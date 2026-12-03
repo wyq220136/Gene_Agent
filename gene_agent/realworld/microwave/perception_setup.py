@@ -283,7 +283,7 @@ def prepare_perception(*, camera_params: str | Path, output: str | Path,
             "T_mesh_asset": assets["alignment"], "observed_up_sdk": table["normal_world"],
             "mesh_sha256": sha256(meshes[MICROWAVE]), "symmetry_max_vertex_error_m": symmetry_residual}
         raw_reference = deepcopy(poses)
-        normalized, pose_diagnostics = canonical_handle_pose(poses[MICROWAVE], disambiguation)
+        normalized, pose_diagnostics = canonical_handle_pose(poses[MICROWAVE], disambiguation, require_upright=True)
         poses[MICROWAVE] = normalized.tolist()
         save_json(folder / "microwave_pose_disambiguation.json", pose_diagnostics)
         # 同一冻结帧中重建机身，不新增拍照/分割/注册或现场确认。

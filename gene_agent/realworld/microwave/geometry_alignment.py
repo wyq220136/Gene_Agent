@@ -67,7 +67,7 @@ def handle_halfturn(mesh_vertices, mesh_center):
     return turn, residual
 
 
-def canonical_handle_pose(raw_pose, config):
+def canonical_handle_pose(raw_pose, config, *, require_upright=True):
     """只在等价把手分支中选择与观测桌面上方一致的固定柜体姿态。"""
     raw = np.asarray(raw_pose, float)
     turn = np.asarray(config["T_mesh_equivalent_halfturn"], float)
@@ -77,9 +77,10 @@ def canonical_handle_pose(raw_pose, config):
     candidates = (raw, raw@turn)
     dots = [float((candidate@alignment)[:3, 2]@up) for candidate in candidates]
     choice = int(np.argmax(dots))
-    if dots[choice] < .85 or abs(dots[0]-dots[1]) < .5:
+    if require_upright and (dots[choice] < .85 or abs(dots[0]-dots[1]) < .5):
         raise ValueError("把手等价姿态不能确定直立柜体；需核对完整柜体/桌面观测")
     return candidates[choice], dict(selected_equivalent_branch=choice, cabinet_up_dot=dots,
+        upright_check_performed=bool(require_upright),
         raw_pose_sdk=raw.tolist(), canonical_pose_sdk=candidates[choice].tolist(),
         basis="observed_table_up; upright stationary cabinet; equivalent handle geometry",
         pose_estimator_output_modified=False)

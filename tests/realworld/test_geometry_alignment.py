@@ -54,3 +54,25 @@ def test_equivalent_halfturn_resolves_cabinet_without_moving_handle_center():
 def test_non_symmetric_handle_is_not_rotated():
     with pytest.raises(ValueError, match="不满足"):
         handle_halfturn([[0,0,0],[.1,0,0],[0,.3,.2]], [0,0,0])
+
+
+@pytest.mark.parametrize('tilt_deg',[0.,45.])
+def test_upright_rejection_is_initialization_only(tilt_deg):
+    alignment=np.eye(4)
+    alignment[:3,:3]=Rotation.from_euler('x',-90,degrees=True).as_matrix()
+    turn=np.diag([-1.,-1.,1.,1.])
+    config={'T_mesh_equivalent_halfturn':turn.tolist(),'T_mesh_asset':alignment.tolist(),'observed_up_sdk':[0,0,1]}
+    raw=np.eye(4);raw[:3,:3]=Rotation.from_euler('x',tilt_deg,degrees=True).as_matrix()
+    with pytest.raises(ValueError):
+        canonical_handle_pose(raw,config,require_upright=True)
+    normalized,report=canonical_handle_pose(raw,config,require_upright=False)
+    assert np.isfinite(normalized).all() and report['upright_check_performed'] is False
+    from gene_agent.realworld.microwave import live_perception as live
+    from gene_agent.realworld.perception import ObservedScene
+    reader=object.__new__(live.LiveArticulationReader)
+    reader.setup={'microwave_pose_disambiguation':config}
+    observation=ObservedScene('right','0',1,1.,np.eye(4),{live.MICROWAVE:raw},{},True)
+    for _ in range(2):
+        updated,diagnostics=reader.canonical_observation(observation)
+        assert diagnostics['upright_check_performed'] is False
+        np.testing.assert_allclose(updated.object_poses_sdk[live.MICROWAVE],normalized)
