@@ -113,24 +113,8 @@ def run_observed_door_skill(
             scene, skill_id=skill_id, config_path=config_path,
             handle_close_width_m=handle_close_width_m,
         )
-        if execute and select_push_handoff and skill_id == "push_open":
-            from .door_handoff import choose_push_open_handoff
-            strategy = choose_push_open_handoff(
-                scene, targets, planner_pool=planner_pool,
-                output_dir=destination / "handoff", seed=seed, planner_mode=planner_mode)
-            report["push_open_prepare_width_strategy"] = strategy
-            # 两条路线共用原真机接近阶段及其既定接触策略。
-            if strategy["selected"] == "safe_return_default_then_prepare":
-                transition = _run_handle_to_push_transition(
-                    observe_collision_scene=observe_collision_scene, make_runtime=make_runtime,
-                    planner_pool=planner_pool, output_dir=destination / "handle_to_push",
-                    seed=seed, planner_mode=planner_mode, config_path=config_path,
-                    observed_scene=scene)
-                report["handle_to_push_transition"] = transition
-                if not transition["success"]:
-                    report.update(status=transition["status"], first_failure=transition["first_failure"])
-                    return save()
-                scene = observe_collision_scene()  # 更新SDK起点；不请求视觉关键帧。
+        # 跨门换边必须在prepare_width后的实际状态上选择正式候选，再验证完整绕行。
+        # 不再用名义pre_contact的单段成功决定是否直接穿过门板。
         from gene_agent.feedback.realworld_progress import emit, emit_lazy
         emit_lazy('skill_targets', lambda:dict(skill=skill_id, config_path=targets.get('config_path'),
              config_sha256=targets.get('config_sha256'),
@@ -191,6 +175,28 @@ def run_observed_door_skill(
                         "candidate_selection": selection,
                     })
                     return save()
+            if execute and skill_id == "push_open" and phase.name == "pre_contact":
+                from .door_wrap import execute_push_open_wrap
+                scene, wrap = execute_push_open_wrap(
+                    scene, current_targets, observe=observe_collision_scene,
+                    make_runtime=make_runtime, planner_pool=planner_pool,
+                    output_dir=destination / "handoff_wrap", seed=seed, planner_mode=planner_mode)
+                row["handoff_wrap"] = wrap
+                report["push_open_prepare_width_strategy"] = {
+                    "selected": wrap.get("selected"), "source": "measured_compact_gripper_full_wrap"}
+                if not wrap["success"]:
+                    row["status"] = "failed"
+                    report.update(status="failed", first_failure={
+                        "phase_id": wrap.get("failure_stage", phase.phase_id),
+                        "code": "door_wrap_failed", "message": "门板换边路径规划或执行未完成",
+                        "evidence_ref": str(destination / "handoff_wrap")})
+                    return save()
+                # 保留已选定的pre_contact/contact这一对目标，只更新实测起点。
+                current_targets = rebase_observed_door_skill_targets(
+                    current_targets, scene,
+                    max_microwave_translation_m=max_microwave_translation_m,
+                    max_microwave_rotation_rad=max_microwave_rotation_rad)
+                targets = current_targets
             if phase.motion_kind == "gripper":
                 group = scene["snapshot"]["active_group"]
                 runtime = make_runtime(scene["snapshot"]["snapshot_sha256"])

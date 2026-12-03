@@ -77,18 +77,6 @@ class TaskPreview:
                 config_path=options["config_path"],
                 handle_close_width_m=(float(config.get("reopen_handle_close_width_m", .010))
                     if spec.name == "open_door_second" and skill == "handle_pull" else None))
-            if skill == "push_open":
-                from .door_handoff import choose_push_open_handoff
-                from .strategy_planning import plan_stage
-                strategy = choose_push_open_handoff(w.scene(), targets, planner_pool=self.pool,
-                    output_dir=folder/skill/"handoff", seed=options.get("seed", 123))
-                if strategy["selected"] == "safe_return_default_then_prepare":
-                    target = _home_tcp_pose(w.scene())
-                    target[2, 3] += float(config.get("handle_to_push_height_margin_m", .01))
-                    planned = plan_stage(w.scene(), "task/handle_to_push/return_default_tcp", target,
-                        planner_pool=self.pool, output=folder/skill/"handle_to_push",
-                        seed=options.get("seed", 123))
-                    self.motion(spec.name+"/handle_to_push", planned)
             for index in range(len(targets["phases"])):
                 from .door_reposition import refresh_profile_reposition
                 targets = refresh_profile_reposition(w.scene(), targets, index)
@@ -115,6 +103,20 @@ class TaskPreview:
                     kind="door", scene_revision=w.revision)
                 if selected is not None and not selected["success"]:
                     raise PlanningFailed("goal_ik_no_solution", phase.phase_id, selected)
+                if skill == "push_open" and phase.name == "pre_contact":
+                    from .door_wrap import plan_push_open_wrap
+                    wrap = plan_push_open_wrap(w.scene(), targets, planner_pool=self.pool,
+                        output_dir=folder/skill/"handoff_wrap", seed=options.get("seed", 123),
+                        planner_mode=options.get("planner_mode"))
+                    if not wrap["success"]:
+                        raise PlanningFailed("door_wrap_failed", "门板换边完整路径未通过cuRobo",
+                            {k:v for k,v in wrap.items() if k!='steps'})
+                    for step in wrap["steps"]:
+                        w.motion(spec.name+"/"+step["phase"].phase_id, step["stage"],
+                            collision_ref=step["plan"]["stage_collision_snapshot_ref"])
+                    targets = door.rebase_observed_door_skill_targets(targets, w.scene(),
+                        max_microwave_translation_m=options["max_microwave_translation_m"],
+                        max_microwave_rotation_rad=options["max_microwave_rotation_rad"])
                 self.door_stage(folder / skill / f"phase_{index:02d}", targets,
                                 targets["phases"][index], spec.name)
 

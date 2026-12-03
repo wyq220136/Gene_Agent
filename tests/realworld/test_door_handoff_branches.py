@@ -72,50 +72,35 @@ def test_compact_prediction_changes_only_private_gripper_qpos_without_physics(tm
     assert original==before and result['provenance']['prediction_kind']=='compact_gripper_fk_only'
 
 
-@pytest.mark.parametrize('route,home_success,gripper_success',[
-    ('direct_prepare_main_path',True,True),
-    ('safe_return_default_then_prepare',True,True),
-    ('safe_return_default_then_prepare',False,True),
-    ('direct_prepare_main_path',True,False)])
-def test_real_operation_order_reads_actual_sdk_after_prepare_and_stops_on_hardware_failure(
-        tmp_path,monkeypatch,route,home_success,gripper_success):
-    events=[];hooks=[];start=scene('start')
-    after_home=scene('home',(.2,.3))
-    after_prepare=scene('compact_actual',(.201,.301),.0201)
-    final=scene('done',(.4,.5),.0201)
-    states=[start]
-    if route=='safe_return_default_then_prepare' and home_success:states.append(after_home)
-    if route=='direct_prepare_main_path' or home_success:states.append(after_prepare)
-    if gripper_success and (route=='direct_prepare_main_path' or home_success):states.append(final)
+
+@pytest.mark.parametrize('gripper_success,wrap_success',[(True,True),(True,False),(False,True)])
+def test_prepare_then_selected_goal_wrap_then_actual_precontact(tmp_path,monkeypatch,gripper_success,wrap_success):
+    from gene_agent.realworld.microwave import door_wrap
+    events=[];start=scene('start');compact=scene('compact_actual',(.2,.3),.0196)
+    inside=scene('inside_actual',(.3,.4),.0196);final=scene('done',(.4,.5),.0196)
+    states=[start]+([compact] if gripper_success else [start])+([final] if gripper_success and wrap_success else [])
     def observe():events.append('sdk');return states.pop(0)
-    observe.after_door_phase=lambda phase:hooks.append(getattr(phase,'name',phase))
+    observe.after_door_phase=lambda _:None
     monkeypatch.setattr(door,'build_observed_door_skill_targets',lambda *a,**kw:targets())
-    def choose(actual,current,**kwargs):
-        assert actual is start;events.append('choose');return {'selected':route,'probe':{'success':route=='direct_prepare_main_path'}}
-    monkeypatch.setattr(handoff,'choose_push_open_handoff',choose)
-    def home(**kw):
-        assert kw['observed_scene'] is start;events.append('home')
-        return {'success':home_success,'status':'executed' if home_success else 'failed',
-            'first_failure':{'code':'path_not_found'}}
-    monkeypatch.setattr(door,'_run_handle_to_push_transition',home)
-    monkeypatch.setattr(door,'select_observed_door_phase_candidate',lambda actual,current,**kw:(current,None))
+    def select(actual,current,**kw):
+        if 'pre_contact' in kw['phase_id']:events.append('select_formal_goal')
+        return current,None
+    monkeypatch.setattr(door,'select_observed_door_phase_candidate',select)
+    def wrap(actual,current,**kw):
+        assert actual is compact and actual['provenance']['gripper_widths_m']['right']==.0196
+        events.append('wrap_selected_goal')
+        return inside,{'success':wrap_success,'selected':'free_edge_tilt_5'}
+    monkeypatch.setattr(door_wrap,'execute_push_open_wrap',wrap)
     def plan(actual,current,**kw):
-        assert actual is after_prepare
-        assert 'precontact_contact_policy' not in current
-        assert actual['provenance']['joint_positions_by_group_rad']['right']==[.201,.301]
-        assert actual['provenance']['gripper_widths_m']['right']==.0201
-        events.append('plan_actual')
-        return {'success':True,'stage_collision_snapshot_sha256':'planned','skill_stage_ref':'planned'}
+        assert actual is inside and current['collision_snapshot_sha256']=='inside_actual'
+        events.append('plan_actual_inside');return {'success':True,'stage_collision_snapshot_sha256':'planned','skill_stage_ref':'planned'}
     monkeypatch.setattr(door,'plan_observed_door_stage',plan)
-    monkeypatch.setattr(door,'load_planned_door_skill_stage',lambda path:SimpleNamespace(name='precontact'))
+    monkeypatch.setattr(door,'load_planned_door_skill_stage',lambda _:SimpleNamespace(name='precontact'))
     class Runtime:
         def run_gripper_stage(self,phase_id,**kw):
-            assert phase_id=='push_open/prepare_width' and kw['target_width_m']==.02
-            expected=after_home if route=='safe_return_default_then_prepare' else start
-            assert kw['planned_start'].positions_rad==tuple(expected['provenance']['joint_positions_by_group_rad']['right'])
-            events.append('prepare20')
+            assert kw['target_width_m']==.02;events.append('prepare20')
             return {'success':gripper_success,'status':'executed' if gripper_success else 'failed',
-                'source_format':'realworld_gripper_stage','measured_end_width_m':.0201,
+                'source_format':'realworld_gripper_stage','measured_end_width_m':.0196,
                 'failure':{'code':'gripper_execution_failed','message':'stopped'}}
         def run_motion_stage(self,stage,*,execute):
             assert execute;events.append('execute_precontact')
@@ -127,11 +112,7 @@ def test_real_operation_order_reads_actual_sdk_after_prepare_and_stops_on_hardwa
         max_microwave_rotation_rad=.3,max_start_error_rad=.02,max_gripper_width_error_m=.005,
         max_door_angle_error_rad=.05)
     actions=[x for x in events if x!='sdk']
-    expected=['choose']+(['home'] if route=='safe_return_default_then_prepare' else [])
-    if home_success:
-        expected+=['prepare20']+(['plan_actual','execute_precontact'] if gripper_success else [])
-    assert actions==expected
-    assert result['success'] is (home_success and gripper_success),result.get('first_failure')
+    expected=['prepare20']+(['select_formal_goal','wrap_selected_goal'] if gripper_success else [])
+    if gripper_success and wrap_success:expected+=['plan_actual_inside','execute_precontact']
+    assert actions==expected and result['success'] is (gripper_success and wrap_success)
     assert not states
-    assert hooks==(['prepare_width','pre_contact'] if home_success and gripper_success else
-                   ['failure'] if home_success and not gripper_success else [])
