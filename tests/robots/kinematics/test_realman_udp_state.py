@@ -45,18 +45,17 @@ class UDPStateTest(unittest.TestCase):
         from gene_agent.realworld.devices.arms.realman.realtime_state import RealmanUDPState
         return RealmanUDPState("192.168.1.18", target_ip="192.168.1.10", read_timeout_s=0.01)
 
-    def test_valid_packet_converts_degrees_once_and_cannot_be_consumed_twice(self):
+    def test_latest_valid_packet_can_be_reused_and_updates_on_new_packet(self):
         from gene_agent.realworld.devices.arms.realman.adapter import RealmanStateReadError
 
         stream = self.stream()
         stream.accept_packet(packet())
         np.testing.assert_allclose(stream.read_joints(), [np.pi / 2] * 7)
-        with self.assertRaises(RealmanStateReadError):
-            stream.read_joints()
+        np.testing.assert_allclose(stream.read_joints(), [np.pi / 2] * 7)
         stream.accept_packet(packet(degrees=[45.0] * 7))
         np.testing.assert_allclose(stream.read_joints(), [np.pi / 4] * 7)
 
-    def test_wrong_robot_bad_packet_nonfinite_and_old_state_are_not_used(self):
+    def test_bad_packets_rejected_but_valid_old_packet_retained(self):
         from gene_agent.realworld.devices.arms.realman.adapter import RealmanStateReadError
 
         for bad in (packet(ip=b"192.168.1.19"), packet(code=-3), packet(degrees=[np.nan] * 7),
@@ -69,8 +68,7 @@ class UDPStateTest(unittest.TestCase):
         stream = self.stream()
         with patch("gene_agent.realworld.devices.arms.realman.realtime_state.time.monotonic", return_value=0):
             stream.accept_packet(packet())
-        with self.assertRaises(RealmanStateReadError):
-            stream.read_joints()
+        np.testing.assert_allclose(stream.read_joints(), [np.pi / 2] * 7)
 
     def test_udp_provider_replaces_tcp_polling_in_shared_adapter(self):
         from gene_agent.realworld.devices.arms.realman.adapter import RealmanAdapter

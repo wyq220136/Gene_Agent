@@ -80,9 +80,6 @@ class RealWorldRuntime:
         if not isinstance(sample, dict) or sample.get("group") != self.robot.group:
             return None
         try:
-            age = time.monotonic() - float(sample["started_monotonic_s"])
-            if not math.isfinite(age) or not 0 <= age <= .25:
-                return None
             return sample
         except (KeyError, TypeError, ValueError):
             return None

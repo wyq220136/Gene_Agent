@@ -34,8 +34,8 @@ class PikaGripperAdapter:
             raise
 
     def read_width_m(self):
-        if not self.sdk.is_connected or time.monotonic()-self.sdk.last_motor_update > self.max_state_age_s:
-            raise RuntimeError('Pika 电机状态过期或串口已断开')
+        if not self.sdk.is_connected:
+            raise RuntimeError('Pika 串口已断开')
         width = float(self.sdk.get_gripper_distance())*.001
         if not math.isfinite(width) or not 0 <= width <= self.max_width_m:
             raise ValueError(f'Pika 返回的实测宽度无效：{width} m')

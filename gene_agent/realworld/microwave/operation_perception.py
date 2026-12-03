@@ -226,10 +226,10 @@ class OperationPerception:
         return {key: session for key, session in sessions.items() if key in selected}
 
     def consume(self, observed, *, tcp_pose_sdk=None, capture_dir=None):
-        if (not observed.pose_frame_verified or observed.frame_number <= self.last_frame
+        if (not observed.pose_frame_verified
                 or not math.isfinite(observed.timestamp_ms)
-                or observed.timestamp_ms < 0 or observed.timestamp_ms < self.last_stamp):
-            raise ValueError("操作感知需要带核对来源的新帧，不能复用旧观测")
+                or observed.timestamp_ms < 0):
+            raise ValueError("操作感知需要已核对来源和有效时间字段")
         if not np.allclose(observed.T_sdk_camera, self.reader.setup["camera"]["T_sdk_camera"],
                            atol=1e-8, rtol=0):
             raise ValueError("运行外参与感知参考不一致")

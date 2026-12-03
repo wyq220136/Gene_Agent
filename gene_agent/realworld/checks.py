@@ -48,16 +48,17 @@ def has_accepted_realworld_completion(result: Mapping | None) -> bool:
 
 
 def bind_check_to_scene(scene: dict, check: CheckResult) -> CheckResult:
-    """将现场检查关联到当前观测帧，拒绝检查器返回的过期帧证据。"""
+    """绑定场景身份并保留原观测帧；不以帧号或帧龄否决。"""
     evidence = dict(check.evidence)
     expected = {
         "collision_snapshot_sha256": scene["snapshot"]["snapshot_sha256"],
-        "source_frame_number": scene["provenance"]["source_frame_number"],
+
     }
     # 检查器可以省略来源字段；如果明确给出来源，就必须与本次观测相同。
     if any(key in evidence and evidence[key] != value
            for key, value in expected.items()):
         raise ValueError("现场检查证据与当前观测帧不一致")
+    evidence.setdefault("source_frame_number", scene["provenance"]["source_frame_number"])
     evidence.update(expected)
     return CheckResult(check.status, check.source, evidence, check.reason)
 

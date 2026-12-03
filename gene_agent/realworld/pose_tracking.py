@@ -145,11 +145,9 @@ def track_observed_scene_from_capture(
     if "captured_at_unix_ms" not in camera:
         raise ValueError("采集文件缺少主机采集时间，不能把 RealSense 设备时间当作 Unix 时间")
     timestamp = float(camera["captured_at_unix_ms"])
-    age_limit = float(max_age_s)
     current = time.time() * 1000. if now_ms is None else float(now_ms)
     if (frame < 0 or not math.isfinite(timestamp) or timestamp < 0
             or not math.isfinite(sensor_timestamp) or sensor_timestamp < 0
-            or not math.isfinite(age_limit) or age_limit < 0
             or not math.isfinite(current)):
         raise ValueError("相机帧号、时间或有效期无效")
     # 先核对 ID，再请求远端模型；非法路径不能进入输出目录。

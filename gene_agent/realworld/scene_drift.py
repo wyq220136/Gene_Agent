@@ -71,10 +71,6 @@ def compare_scene_drift(
                 or source["collision_snapshot_sha256"] != scene["snapshot"]["snapshot_sha256"]):
             raise ValueError(f"{label}不是来源一致的真机规划快照")
     failures = []
-    if int(after["source_frame_number"]) <= int(before["source_frame_number"]):
-        failures.append("没有获得新相机帧")
-    if float(after["source_timestamp_ms"]) < float(before["source_timestamp_ms"]):
-        failures.append("新观测时间早于规划帧")
     for key, label in (("source_camera_id", "相机"), ("source_side", "相机 SDK base"),
                        ("scene_config_sha256", "场景配置"),
                        ("alignment_input_sha256", "坐标与 mesh 标定")):

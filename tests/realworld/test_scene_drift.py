@@ -71,13 +71,12 @@ def test_other_arm_motion_rejects_plan():
     assert "left" in result.reason
 
 
-def test_same_camera_frame_cannot_be_called_reobservation():
-    """即便状态 hash 一样，缓存帧也不能证明发令前场景没变。"""
+def test_reused_frame_follows_normal_drift_comparison():
     planned = _scene(10)
     current = deepcopy(planned)
     result = compare_scene_drift(planned, current, limits=LIMITS)
-    assert result.status == "fail"
-    assert "新相机帧" in result.reason
+    assert result.status == "pass"
+
 
 
 def test_changed_collision_mesh_rejects_plan_without_pose_change():

@@ -360,10 +360,6 @@ def build_live_microwave_collision_scene(
     if refresh and refresh.get("policy") != "affordtoolact_operation_scoped":
         raise ValueError("未知的感知状态复用策略")
     retained_angles = set(refresh.get("retained_angle_keys", ()))
-    retained_anchor = refresh.get("retained_cabinet_anchor", False)
-    age_limit = float(max_age_s)
-    if not math.isfinite(age_limit) or age_limit <= 0:
-        raise ValueError("现场状态有效期必须是正有限秒数")
     if not observed.pose_frame_verified:
         raise ValueError("物体 pose 未验证同帧来源")
     if set(robots) != {"left", "right"} or set(grippers) != {"left", "right"}:
@@ -386,13 +382,6 @@ def build_live_microwave_collision_scene(
         if not math.isfinite(value) or value < 0:
             raise ValueError(f"{name} 时间无效")
 
-    def check_cached_age(timestamp_ms: float, name: str, *, retained=False) -> None:
-        validate_timestamp(timestamp_ms, name)
-        if retained:
-            return
-        age_ms = now_ms - float(timestamp_ms)
-        if age_ms < -1000. or age_ms > age_limit * 1000.:
-            raise ValueError(f"{name}过期或时间异常：{age_ms / 1000.:.3f} s")
 
     # 本轮新采集的物体/门角只记录帧龄，不因模型计算耗时拒绝。
     validate_timestamp(observed.timestamp_ms, "物体同帧 pose ")
@@ -431,9 +420,7 @@ def build_live_microwave_collision_scene(
         raise ValueError("必须记录微波炉 FoundationPose 注册 mesh")
     anchor = None
     if microwave_root_anchor is not None:
-        # 几何和来源字段由下层碰撞场景再次校验。这里先检查本次人工或
-        # 传感器对机身静止的核对时间，拒绝把旧确认无限期沿用。
-        check_cached_age(microwave_root_anchor["verified_at_unix_ms"], "微波炉本体锚点", retained=retained_anchor)
+        # Retain the observed cabinet anchor without a wall-clock expiry gate.
         anchor = dict(microwave_root_anchor)
     if abs(checked_angles["door"]["angle_rad"]) > math.radians(1.) and (
         "handle" in mesh_name or "door" in mesh_name

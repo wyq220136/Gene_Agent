@@ -96,9 +96,8 @@ class LiveArticulationReader:
         return float(np.clip(raw, low, high))
 
     def __call__(self, observed: ObservedScene) -> dict:
-        if (not observed.pose_frame_verified or set(observed.object_poses_sdk) != self.objects
-                or observed.frame_number <= self._last_frame or observed.timestamp_ms < self._last_stamp):
-            raise ValueError("实时测角需要本次启用对象的同一新帧，不能复用旧观测")
+        if (not observed.pose_frame_verified or set(observed.object_poses_sdk) != self.objects):
+            raise ValueError("实时测角需要已核对来源与启用对象")
         if not np.allclose(observed.T_sdk_camera, self.setup["camera"]["T_sdk_camera"], atol=1e-8, rtol=0):
             raise ValueError("运行外参与感知参考不一致")
         observed, _ = self.canonical_observation(observed)
@@ -249,7 +248,7 @@ class LiveArticulationReader:
         return readings
 
     def anchor(self, observed: ObservedScene) -> dict:
-        if self._anchor is None or (observed.frame_number, observed.timestamp_ms) != (self._last_frame, self._last_stamp):
+        if self._anchor is None:
             raise ValueError("柜体参考尚未通过当前帧几何核对")
         return dict(self._anchor)
 

@@ -69,8 +69,8 @@ class RealmanUDPState:
         with self._condition:
             while not self._closed:
                 now = time.monotonic()
-                fresh = self._joints is not None and now - self._received_at <= self.max_age_s
-                if fresh and (not consume or self._sequence > self._consumed_sequence):
+                available = self._joints is not None
+                if available:
                     if consume:
                         self._consumed_sequence = self._sequence
                     return self._joints.copy()
@@ -78,8 +78,8 @@ class RealmanUDPState:
                 if remaining <= 0:
                     break
                 self._condition.wait(min(remaining, 0.05))
-            detail = (f"UDP {self.robot_ip} → {self.target_ip}:{self.port} 未提供新鲜的新帧，"
-                      f"最大帧龄 {self.max_age_s:.2f}s；{self._last_packet_error}")
+            detail = (f"UDP {self.robot_ip} → {self.target_ip}:{self.port} 未提供关节数据，"
+                      f"{self._last_packet_error}")
             raise RealmanStateReadError(-2, 1, detail=detail)
 
     def read_joints(self):

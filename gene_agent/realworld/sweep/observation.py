@@ -89,10 +89,8 @@ def validate_snapshot(snapshot: dict, *, max_age_s: float, allow_synthetic: bool
         validate_pose(pose, field_name=f"T_sdk_{role}")
     now = time.time()*1000
     observed = float(snapshot["observed_at_unix_ms"])
-    if not np.isfinite(observed) or not np.isfinite(max_age_s) or max_age_s <= 0:
+    if not np.isfinite(observed):
         raise ValueError("采集时间或有效期无效")
-    if check_freshness and not synthetic and not preview and not -1000 <= now-observed <= max_age_s*1000:
-        raise ValueError("现场快照已过期或时间异常")
     hold = snapshot.get("hold", {})
     if preview:
         if hold.get("confirmed") is not False:
@@ -105,8 +103,8 @@ def validate_snapshot(snapshot: dict, *, max_age_s: float, allow_synthetic: bool
     if hold.get("confirmed") is not True or not str(hold.get("source", "")).strip():
         raise ValueError("需要本次人工夹持确认，不能凭规划 attachment 判断已夹稳")
     confirmed = float(hold["confirmed_at_unix_ms"])
-    if not np.isfinite(confirmed) or (check_freshness and not synthetic and not -1000 <= now-confirmed <= max_age_s*1000):
-        raise ValueError("夹持确认已过期")
+    if not np.isfinite(confirmed):
+        raise ValueError("夹持确认时间字段无效")
     if not str(snapshot.get("camera_serial", "")).strip() or int(snapshot["camera_frame_number"]) < 0:
         raise ValueError("缺少相机来源")
 

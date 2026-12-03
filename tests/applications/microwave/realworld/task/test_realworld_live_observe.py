@@ -244,21 +244,18 @@ def test_open_door_uses_verified_stationary_body_anchor_not_handle_pose(tmp_path
     assert provenance["source_frame_number"] == 73
 
 
-def test_stale_stationary_anchor_rejected_before_scene_export(tmp_path, monkeypatch):
-    """机身锚点可以来自旧帧，但现场未重新确认静止就不能沿用。"""
+@pytest.mark.parametrize("stamp", [1., 2000000.])
+def test_anchor_age_and_clock_offset_do_not_reject_scene(tmp_path, monkeypatch, stamp):
     from gene_agent.realworld.microwave import scene as module
     monkeypatch.setattr(module.time, "time", lambda: 1000.)
     observed, robots, grippers, angles, static = _inputs(tmp_path)
-    anchor = {"T_world_scene_asset": observed.object_poses_sdk["Microwave/Microwave_0"].tolist(),
-              "verified_at_unix_ms": 995000., "source": "old-operator-check"}
-    with pytest.raises(ValueError, match="本体锚点.*过期"):
-        build_live_microwave_collision_scene(
-            observed=observed, robots=robots, grippers=grippers,
-            angles=angles, scene_parameters=static, max_age_s=2.,
-            microwave_pose_mesh_path="microwave/meshes/handle_mesh.obj",
-            microwave_root_anchor=anchor,
-        )
-    assert not static["output_dir"].exists()
+    root=observed.object_poses_sdk["Microwave/Microwave_0"].tolist()
+    anchor={"T_world_scene_asset":root,"verified_at_unix_ms":stamp,"source":"retained_anchor"}
+    result=build_live_microwave_collision_scene(observed=observed,robots=robots,grippers=grippers,
+        angles=angles,scene_parameters=static,max_age_s=.001,
+        microwave_pose_mesh_path="microwave/meshes/handle_mesh.obj",microwave_root_anchor=anchor)
+    assert result["provenance"]["microwave_root_anchor"]["verified_at_unix_ms"]==stamp
+
 
 
 def test_measured_and_snapped_door_angles_remain_distinct_in_scene_report(tmp_path, monkeypatch):

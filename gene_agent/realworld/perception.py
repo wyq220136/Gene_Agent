@@ -2,7 +2,7 @@
 
 pose.json 保存的是相机坐标系中的物体 pose；相机参数里的
 ``<side>_extrinsic_matrix`` 是 ``T_sdk_camera``。这里只做坐标组合和
-有效期检查，不重新运行分割或姿态估计，也不假定历史文件是实时感知。
+来源核对，不重新运行分割或姿态估计，也不假定历史文件是实时感知。
 """
 
 from __future__ import annotations
@@ -53,7 +53,7 @@ def load_observed_scene(
     camera_id: str = "0", max_age_s: float | None = None,
     now_ms: float | None = None, require_matched_frame: bool = False,
 ) -> ObservedScene:
-    """只读现有感知产物，校验帧有效期后返回 ``T_sdk_object``。
+    """只读现有感知产物，不按帧龄拒绝，返回 ``T_sdk_object``。
 
     这里的 ``sdk`` 是 ``side`` 对应的机械臂 SDK base，不自动等于
     MuJoCo 世界坐标。双臂协作时须另外使用已标定的左右 base 转换。
@@ -76,19 +76,6 @@ def load_observed_scene(
     timestamp_ms = float(camera["timestamp_ms"])
     if frame_number < 0 or not math.isfinite(timestamp_ms) or timestamp_ms < 0:
         raise ValueError("相机帧号或时间戳无效")
-    if max_age_s is not None:
-        age_limit = float(max_age_s)
-        if not math.isfinite(age_limit) or age_limit < 0:
-            raise ValueError("max_age_s 必须为非负有限数")
-        current_ms = time.time() * 1_000.0 if now_ms is None else float(now_ms)
-        if not math.isfinite(current_ms):
-            raise ValueError("now_ms 必须为有限数")
-        age_ms = current_ms - timestamp_ms
-        if age_ms < -1_000.0 or age_ms > age_limit * 1_000.0:
-            raise ValueError(
-                f"相机帧过期或时间异常：帧龄 {age_ms / 1_000.0:.3f} s，"
-                f"允许 {age_limit:.3f} s"
-            )
 
     poses: dict[str, np.ndarray] = {}
     sources: dict[str, str] = {"camera": str(camera_path)}

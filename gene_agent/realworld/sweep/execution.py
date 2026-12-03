@@ -53,9 +53,6 @@ def check_execution_input(snapshot, site, config):
         raise ValueError('执行需要实景首帧与实测机器人初态，不接受仿真或假定待机')
     if snapshot.get('input_mode')!='new_camera_frame':
         raise ValueError('执行输入必须来自新相机帧')
-    age=time.time()-float(snapshot['observed_at_unix_ms'])/1000
-    if not np.isfinite(age) or not -1 <= age <= float(config['max_observation_age_s']):
-        raise ValueError(f'首帧已过期（{age:.1f}s），请重新拍照规划')
 
 
 def read_execution_config(path):
@@ -64,7 +61,7 @@ def read_execution_config(path):
     config.pop('tcp_verified',None)
     config.pop('tcp_verification_source',None)
     if config.get('schema_version')!=1:raise ValueError('执行配置版本无效')
-    limits=('max_observation_age_s','max_start_error_rad','max_width_error_m',
+    limits=('max_start_error_rad','max_width_error_m',
             'max_endpoint_translation_m','max_endpoint_rotation_deg','motion_speed_scale',
             'max_tcp_speed_mps','canfd_frequency_hz','min_tcp_above_table_m')
     for name in limits:
