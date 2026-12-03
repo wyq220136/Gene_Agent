@@ -1,6 +1,7 @@
 """现场状态适配；操作几何与规划算法复用现有 Knowledge、Skill 和 motion。"""
 
 from __future__ import annotations
+from .macro_planning import approved_plan
 
 import hashlib
 import json
@@ -154,6 +155,7 @@ def _derived_scene(scene: dict, snapshot: dict) -> dict:
     }
 
 
+@approved_plan
 def select_observed_knob_grasp(
     collision_scene: dict, *, planner_pool, output_dir: str | Path,
     task_path: str | Path | None = None, seed: int = 123,
@@ -258,6 +260,7 @@ def select_observed_knob_grasp(
     return {**record, "source": source, "targets": targets}
 
 
+@approved_plan
 def plan_observed_knob_motion_stage(
     collision_scene: dict, selection: dict, *, stage_name: str,
     planner_pool, output_dir: str | Path,
@@ -399,6 +402,7 @@ def plan_observed_knob_motion_stage(
 __all__ = ['build_observed_knob_targets', 'select_observed_knob_grasp', 'plan_observed_knob_motion_stage']
 
 
+@approved_plan
 def plan_observed_knob_joint_rotation(scene, target, *, planner_pool, output_dir, seed=123):
     """保留只改变末关节的目标，路径碰撞统一由cuRobo规划处理。"""
     from gene_agent.motion.model import JointState

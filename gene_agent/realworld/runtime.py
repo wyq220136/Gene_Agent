@@ -35,6 +35,7 @@ class RealWorldRuntime:
         canfd_frequency_hz: float = 100.0,
         tcp_speed_mps: float | None = None,
         execution_guard: Callable[[], None] | None = None,
+        stage_approval=None,
         before_interaction: Callable[[str, str], None] | None = None,
         after_interaction: Callable[[str, str], None] | None = None,
     ) -> None:
@@ -52,6 +53,7 @@ class RealWorldRuntime:
         self.min_tcp_z_m = float(min_tcp_z_m)
         self.pre_execute_scene_check = pre_execute_scene_check
         self.execution_guard = execution_guard
+        self.stage_approval = stage_approval
         self.before_interaction = before_interaction
         self.after_interaction = after_interaction
         scale = float(motion_speed_scale)
@@ -106,6 +108,12 @@ class RealWorldRuntime:
             return failure, evidence, True
         return None, None, False
 
+    def _approve_command(self,stage,payload):
+        if self.stage_approval is None:return None
+        if not self.stage_approval(self,stage,payload):
+            return self._failed(stage,"operator_rejected","Open3D stage was not approved")
+        return None
+
     @staticmethod
     def _failed(stage: str, code: str, message: str, *, details=None) -> dict:
         return {
@@ -141,6 +149,13 @@ class RealWorldRuntime:
                         result_duration_key="stage_wall_duration_s")
     def run_motion_stage(self, stage: SkillStage, *, execute: bool = False) -> dict:
         """核对一个已规划运动阶段；`execute=True` 才允许发 SDK 命令。"""
+        from gene_agent.realworld.microwave.macro_planning import selected_macro_stage
+        approved = selected_macro_stage(stage)
+        if approved is not None:
+            stage = approved
+            # This identity belongs to the selected frozen macro plan, not a claim
+            # that the current observed scene was re-planned or collision-checked.
+            self.scene_snapshot_sha256 = stage.request.scene.snapshot_sha256
         if stage.details.get("execution_forbidden"):
             return self._failed(stage.name, "prediction_execution_forbidden",
                                 "plan_only 预测轨迹不能作为真机执行证据；须从新现场逐段重规划")
@@ -210,6 +225,8 @@ class RealWorldRuntime:
         }
         if not execute:
             return record
+        denied = self._approve_command(stage.name,{**record,"trajectory":trajectory})
+        if denied is not None:return denied
         if not checked_early:
             failure, recheck = self._check_live_scene(stage.name)
         if failure is not None:
@@ -310,6 +327,8 @@ class RealWorldRuntime:
         }
         if not execute:
             return record
+        denied = self._approve_command(stage,record)
+        if denied is not None:return denied
         if not checked_early:
             failure, recheck = self._check_live_scene(stage)
         if failure is not None:
@@ -453,6 +472,8 @@ class RealWorldRuntime:
             )
         if not execute:
             return record
+        denied = self._approve_command(stage,record)
+        if denied is not None:return denied
         if not checked_early:
             failure, recheck = self._check_live_scene(stage)
         if failure is not None:

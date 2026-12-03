@@ -1,0 +1,160 @@
+"""Complete non-door skill planning, one approval, then reuse selected plans.
+
+Future object attachment/release in the preview is an explicit prediction.
+Real execution and physical completion checks remain in the existing skill.
+"""
+from contextvars import ContextVar
+from dataclasses import dataclass,field,replace
+from functools import wraps
+from inspect import signature
+from pathlib import Path
+from types import SimpleNamespace
+import json
+import traceback
+import numpy as np
+
+_ACTIVE=ContextVar('approved_macro_planning',default=None)
+
+def _reused_stage(stage):
+    if stage.result is None:return stage
+    result=stage.result
+    return replace(stage,result=replace(result,duration_s=0.,metrics={**result.metrics,
+        'macro_plan_reused':True,'original_planning_duration_s':result.duration_s}))
+
+def _reused_report(report):
+    if not isinstance(report,dict):return report
+    result={**report,'macro_plan_reused':True}
+    for key in ('planning_wall_s','planning_duration_s'):
+        if key in result:
+            result['original_'+key]=result[key];result[key]=0.
+    for key in ('stage','lift_stage','preplace_stage','held_turn_stage','pre_extract_1_stage'):
+        if key in result and hasattr(result[key],'request'):result[key]=_reused_stage(result[key])
+    return result
+
+@dataclass
+class MacroPlans:
+    mode:str='capture'
+    reports:dict=field(default_factory=dict)
+    stages:dict=field(default_factory=dict)
+    hits:list=field(default_factory=list)
+
+def approved_plan(fn):
+    """Capture the formal planner result; execution never re-solves it."""
+    sig=signature(fn)
+    @wraps(fn)
+    def call(*args,**kwargs):
+        active=_ACTIVE.get()
+        if active is None:return fn(*args,**kwargs)
+        bound=sig.bind_partial(*args,**kwargs).arguments
+        slot=bound.get('stage_name',bound.get('phase_id',bound.get('name',
+            getattr(bound.get('stage_target'),'name',''))))
+        key=(fn.__module__,fn.__name__,str(slot))
+        if active.mode=='consume':
+            if key not in active.reports:
+                raise RuntimeError(f'Motion is outside the approved macro: {fn.__name__}/{slot}')
+            active.hits.append(key)
+            return _reused_report(active.reports[key])
+        result=fn(*args,**kwargs)
+        active.reports[key]=result
+        return result
+    return call
+
+def selected_macro_stage(stage):
+    active=_ACTIVE.get()
+    if active is None or active.mode!='consume':return None
+    approved=active.stages.get(stage.name)
+    if approved is None:raise RuntimeError(f'Motion not shown in the approved macro: {stage.name}')
+    return _reused_stage(approved)
+
+def macro_execution_active():
+    active=_ACTIVE.get()
+    return active is not None and active.mode=='consume'
+
+def approved_skill(kind):
+    def decorate(fn):
+        sig=signature(fn)
+        @wraps(fn)
+        def call(*args,**kwargs):
+            bound=sig.bind_partial(*args,**kwargs)
+            bound.apply_defaults()
+            options=dict(bound.arguments)
+            observe=options.get('observe_collision_scene')
+            approval=getattr(observe,'approve_macro',None)
+            if not options.get('execute',False) or approval is None or _ACTIVE.get() is not None:
+                return fn(*args,**kwargs)
+            from .operation_perception import begin_observation_operation
+            operation={'pick':'pick_bowl','insert':'insert_bowl','extract':'extract_bowl',
+                'table':'place_bowl_on_table','knob':'rotate_knob','before_knob':'transition'}[kind]
+            begin_observation_operation(observe,operation)
+            scene=observe()
+            active=MacroPlans();token=_ACTIVE.set(active)
+            try:
+                samples=_plan_skill(kind,scene,options,active)
+            except Exception as error:
+                failure=getattr(error,'failure',None) or {'code':'macro_planning_failed',
+                    'message':f'{type(error).__name__}: {error}'}
+                failure={**failure,'traceback':traceback.format_exc()}
+                folder=Path(options['output_dir'])/'approved_macro';folder.mkdir(parents=True,exist_ok=True)
+                (folder/'macro_failure.json').write_text(json.dumps(failure,indent=2,default=str),encoding='utf-8')
+                return {'success':False,'status':'failed','first_failure':failure,
+                    'macro_approval':{'macro':kind,'approved':False,'hardware_commands':0}}
+            finally:_ACTIVE.reset(token)
+            if not approval(scene,kind,samples):
+                return {'success':False,'status':'cancelled','first_failure':{
+                    'code':'operator_rejected','message':'Open3D macro was not approved'}}
+            active.mode='consume'
+            # The planning input was already observed. Do not collect it a second time.
+            first=[scene]
+            @wraps(observe)
+            def initial_then_live(*a,**kw):
+                return first.pop() if first else observe(*a,**kw)
+            for attr in getattr(observe,'__dict__',{}):setattr(initial_then_live,attr,getattr(observe,attr))
+            options['observe_collision_scene']=initial_then_live
+            token=_ACTIVE.set(active)
+            try:
+                result=fn(**options)
+                result['macro_approval']={'macro':kind,'approved':True,'complete_preview':True,
+                    'reused_planner_results':len(active.hits),'prediction_is_not_physical_success':True}
+                folder=Path(options['output_dir'])/'approved_macro';folder.mkdir(parents=True,exist_ok=True)
+                (folder/'execution_cache.json').write_text(json.dumps(result['macro_approval'],indent=2),encoding='utf-8')
+                return result
+            finally:_ACTIVE.reset(token)
+        return call
+    return decorate
+
+def _plan_skill(kind,scene,options,active):
+    from .plan_only_world import PlanOnlyWorld
+    from .plan_only import TaskPreview
+    class ExecutionMacroWorld(PlanOnlyWorld):
+        def motion(self,name,stage,**kwargs):
+            # Keep the formal contract, not the execution-forbidden replay row.
+            active.stages[stage.name]=stage
+            return super().motion(name,stage,**kwargs)
+    output=Path(options['output_dir'])/'approved_macro'
+    world=ExecutionMacroWorld(scene,output,max_start_error_rad=options.get('max_start_error_rad',.02))
+    scope={name:dict(options) for name in ('pick','insert','extract','table','knob','door')}
+    planner=TaskPreview(world,options['planner_pool'],scope)
+    planner.include_before_knob_transition=False
+    if kind in {'insert','table'}:
+        world.attachment=np.linalg.inv(world.tcp())@world.pose('bowl')
+        world._scene=None
+        held=world.hold_report('observed_macro_start')
+        # Only the initial geometry is measured. Future preview states use an
+        # explicit hold assumption, never a physical report bound to an older scene.
+        # The original runner still receives and checks the original real report.
+        planner.pick_report={**held,'grasp':held}
+        planner.grasp_report=held
+    try:
+        if kind=='before_knob':
+            from .task_transitions import before_knob_targets
+            from .strategy_planning import plan_stage
+            for i,(pid,target,joint_target,speed) in enumerate(before_knob_targets(world.scene())[0]):
+                result=plan_stage(world.scene(),pid,target,planner_pool=options['planner_pool'],
+                    output=output/str(i),joint_target=joint_target,seed=options.get('seed',123))
+                if not result['success']:raise RuntimeError(f'Macro planning failed: {pid}')
+                world.motion(pid,result['stage'])
+        else:getattr(planner,'plan_'+kind)(SimpleNamespace(name=kind),output/kind)
+    finally:
+        world.save_replay()
+    return [{'qpos':row['qpos'],'group':row['robot_group'],'phase_id':stage['name']} for stage in world.stages
+        for row in stage.get('planned_replay_samples',())]

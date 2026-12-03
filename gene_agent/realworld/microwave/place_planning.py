@@ -1,6 +1,7 @@
 """现场状态适配；操作几何与规划算法复用现有 Knowledge、Skill 和 motion。"""
 
 from __future__ import annotations
+from .macro_planning import approved_plan
 
 from .prediction import is_prediction, predicted_report, reject_assumption_on_live_scene
 
@@ -148,6 +149,7 @@ def build_observed_table_place_targets(
     }
 
 
+@approved_plan
 def plan_observed_table_place_prefix(
     collision_scene: dict, grasp_report: dict, *,
     current_hold_check: CheckResult, table_height_alignment: dict,
@@ -190,6 +192,7 @@ def plan_observed_table_place_prefix(
     return {**report, "preplace_stage": row["stage"]}
 
 
+@approved_plan
 def plan_observed_table_descent(
     collision_scene: dict, initial_targets: dict, grasp_report: dict, *,
     current_hold_check: CheckResult, table_height_alignment: dict,
@@ -253,6 +256,7 @@ def plan_observed_table_descent(
             "table_object_goal"]["place_optimizer_clearance_m"])
 
 
+@approved_plan
 def plan_observed_table_detached_retreat(
     collision_scene: dict, targets_report: dict, release_report: dict, *,
     planner_pool, output_dir: str | Path,

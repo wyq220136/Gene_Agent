@@ -1,5 +1,6 @@
 """仿真策略的现场规划适配；预测只用于筛选，不作为已执行或夹持证据。"""
 from __future__ import annotations
+from .macro_planning import approved_plan
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -72,6 +73,7 @@ def held_orientation(tcp_bowl):
             "up_world": [0., 0., 1.], "non_terminal_weight": 1.}
 
 @timed_runtime_call("planning", "aligned_strategy", name_parameter="name")
+@approved_plan
 def plan_stage(scene, name, target, *, planner_pool, output, seed=123,
         start=None, spheres=None, tcp_bowl=None, linear=False, orientation=None,
         max_tilt_deg=15., preferred=None, max_attempts=1, optimizer_clearance=None,

@@ -1,6 +1,7 @@
 """现场状态适配；操作几何与规划算法复用现有 Knowledge、Skill 和 motion。"""
 
 from __future__ import annotations
+from .macro_planning import approved_skill
 
 import json
 import math
@@ -55,6 +56,7 @@ def _check(
 
 
 
+@approved_skill('knob')
 def run_observed_knob_skill(
     *, observe_collision_scene: Callable[[], dict],
     make_runtime: Callable[[str], object], planner_pool,

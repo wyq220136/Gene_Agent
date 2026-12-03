@@ -1,5 +1,6 @@
 """完整任务在旋钮操作前的撤离及归位；与仿真实际执行链同序。"""
 from __future__ import annotations
+from .macro_planning import approved_skill
 from pathlib import Path
 import numpy as np
 
@@ -24,6 +25,7 @@ def before_knob_targets(scene):
              JointState(names, tuple(float(home[n]) for n in names)), .35)), geometry
 
 
+@approved_skill('before_knob')
 def run_before_knob(*, observe_collision_scene, make_runtime, planner_pool,
                     output_dir, execute=False, seed=123):
     output = Path(output_dir)

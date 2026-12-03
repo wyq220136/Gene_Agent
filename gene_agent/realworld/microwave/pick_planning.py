@@ -1,6 +1,7 @@
 """现场状态适配；操作几何与规划算法复用现有 Knowledge、Skill 和 motion。"""
 
 from __future__ import annotations
+from .macro_planning import approved_plan
 
 from .prediction import is_prediction, predicted_report, reject_assumption_on_live_scene
 from gene_agent.motion.configuration import CollisionMode, resolve_collision_mode
@@ -152,6 +153,7 @@ def _planning_reuse_identity(scene, snapshot):
 
 
 @timed_runtime_call("stage", "grasp_candidate_selection")
+@approved_plan
 def plan_observed_bowl_grasp_stages(
     collision_scene: Mapping, *, output_dir: str | Path,
     profile_name: str = "pick_bowl_legacy_visual", seed: int = 123,
@@ -412,6 +414,7 @@ def _check_anchor(
     }
 
 
+@approved_plan
 def plan_observed_bowl_motion_stage(
     collision_scene: Mapping, selection_report: Mapping, *, stage_name: str,
     planner_pool, output_dir: str | Path,
@@ -545,6 +548,7 @@ def _pose_stage(name: str, row: dict) -> SkillStage:
     return SkillStage(name, "planned", PoseTarget(target["frame"], target["matrix"]))
 
 
+@approved_plan
 def plan_observed_bowl_lift(
     collision_scene: dict, selection_report: dict, grasp_report: dict,
     attachment: dict, *, planner_pool, output_dir: str | Path,

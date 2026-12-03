@@ -1,6 +1,7 @@
 """现场状态适配；操作几何与规划算法复用现有 Knowledge、Skill 和 motion。"""
 
 from __future__ import annotations
+from .macro_planning import approved_skill
 
 from gene_agent.realworld.devices.grippers.realman.adapter import bounded_opening_width
 
@@ -31,6 +32,7 @@ from gene_agent.skills.library.transfer import insert as run_insert
 from gene_agent.realworld.microwave.pick import _operation_state, _command_end_state
 
 
+@approved_skill('insert')
 def run_observed_bowl_insert(
     *, pick_report: dict,
     observe_collision_scene: Callable[[], dict],

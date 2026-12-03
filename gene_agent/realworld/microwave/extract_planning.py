@@ -1,6 +1,7 @@
 """现场状态适配；操作几何与规划算法复用现有 Knowledge、Skill 和 motion。"""
 
 from __future__ import annotations
+from .macro_planning import approved_plan
 
 from .prediction import is_prediction, predicted_report, reject_assumption_on_live_scene
 
@@ -128,6 +129,7 @@ def build_observed_bowl_extract_targets(
     }
 
 
+@approved_plan
 def plan_observed_bowl_extract_prefix(
     collision_scene: dict, *, microwave_frame_alignment: dict,
     planner_pool, output_dir: str | Path, seed: int = 123,
@@ -186,6 +188,7 @@ _OPERATIONS = {
 }
 
 
+@approved_plan
 def plan_observed_bowl_extract_motion_stage(
     collision_scene: dict, initial_targets: dict, *, stage_name: str,
     microwave_frame_alignment: dict, planner_pool, output_dir: str | Path,
@@ -250,6 +253,7 @@ _SIMULATION_HOLD_SOURCES = frozenset({
 })
 
 
+@approved_plan
 def plan_observed_bowl_extract_retreat_stage(
     collision_scene: dict, initial_targets: dict, grasp_report: dict, *,
     stage_name: str, current_hold_check: CheckResult,

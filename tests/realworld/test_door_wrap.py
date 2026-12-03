@@ -44,7 +44,7 @@ def test_normal_escape_and_whole_tool_free_edge_clearance(monkeypatch,yaw):
     assert evidence['tool_geoms']==['pads','wrist']
 
 
-def test_runtime_uses_measured_sdk_after_each_segment_and_no_camera_hooks(tmp_path,monkeypatch):
+def test_execution_reuses_all_selected_segments_without_replanning(tmp_path,monkeypatch):
     scene={'snapshot':{'snapshot_sha256':'actual0'}}
     after=[{'snapshot':{'snapshot_sha256':'actual1'}},{'snapshot':{'snapshot_sha256':'actual2'}}]
     base=DoorPhase('x','push_open','wrap','avoid',.5,.02,'plan','avoid_door')
@@ -54,9 +54,8 @@ def test_runtime_uses_measured_sdk_after_each_segment_and_no_camera_hooks(tmp_pa
         'steps':[{'phase':p,'plan':r} for p,r in zip(phases,plans)]})
     monkeypatch.setattr(wrap,'load_planned_door_skill_stage',lambda path:SimpleNamespace(name=path))
     calls=[]
-    def plan(actual,targets,**kw):
-        assert actual is after[0] and targets['collision_snapshot_sha256']=='actual1'
-        assert kw['phase_id']=='wrap1';calls.append('actual_replan');return plans[1]
+    def plan(*args,**kwargs):
+        pytest.fail('execution must not replan a selected segment')
     monkeypatch.setattr(wrap,'plan_observed_door_stage',plan)
     def observe():calls.append('sdk');return after[len([c for c in calls if c=='sdk'])-1]
     observe.after_door_phase=lambda _:pytest.fail('no per-command camera refresh')
@@ -67,7 +66,7 @@ def test_runtime_uses_measured_sdk_after_each_segment_and_no_camera_hooks(tmp_pa
     final,report=wrap.execute_push_open_wrap(scene,{},observe=observe,make_runtime=lambda _:Runtime(),
         planner_pool=object(),output_dir=tmp_path)
     assert report['success'] and final is after[-1]
-    assert calls==['execute','sdk','actual_replan','execute','sdk']
+    assert calls==['execute','sdk','execute','sdk']
 
 
 def test_no_execution_when_whole_wrap_probe_fails(tmp_path,monkeypatch):

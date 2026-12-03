@@ -1,6 +1,7 @@
 """现场状态适配；操作几何与规划算法复用现有 Knowledge、Skill 和 motion。"""
 
 from __future__ import annotations
+from .macro_planning import approved_skill
 
 import json
 import math
@@ -34,6 +35,7 @@ from gene_agent.realworld.microwave.pick import _operation_state, _command_end_s
 _ROOT = Path(__file__).resolve().parents[3]
 
 
+@approved_skill('extract')
 def run_observed_bowl_extract(
     *, observe_collision_scene: Callable[[], dict],
     make_runtime: Callable[[str], object], planner_pool,

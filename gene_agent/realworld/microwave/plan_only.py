@@ -117,6 +117,11 @@ class TaskPreview:
                     targets = door.rebase_observed_door_skill_targets(targets, w.scene(),
                         max_microwave_translation_m=options["max_microwave_translation_m"],
                         max_microwave_rotation_rad=options["max_microwave_rotation_rad"])
+                    pre = wrap["precontact_plan"]
+                    w.motion(spec.name+"/"+phase.phase_id,
+                        door.load_planned_door_skill_stage(pre["skill_stage_ref"]),
+                        collision_ref=pre["stage_collision_snapshot_ref"])
+                    continue
                 self.door_stage(folder / skill / f"phase_{index:02d}", targets,
                                 targets["phases"][index], spec.name)
 
@@ -161,7 +166,8 @@ class TaskPreview:
     def plan_pick(self, spec, folder):
         w = self.world
         selection = pick.plan_observed_bowl_grasp_stages(w.scene(),
-            output_dir=folder / "selection", seed=self.options["pick"].get("seed", 123))
+            **_options(pick.plan_observed_bowl_grasp_stages,self.options["pick"]),
+            output_dir=folder/"selection")
         if not selection["grasp_prefix_planned"]:
             raise PlanningFailed("grasp_selection_failed", "抓碗候选未通过", selection)
         plan_rows = {r["name"]: r for r in selection["plan"]["stages"]}
@@ -296,7 +302,8 @@ class TaskPreview:
         w, options = self.world, self.options["knob"]
         from .task_transitions import before_knob_targets
         from .strategy_planning import plan_stage
-        targets, geometry = before_knob_targets(w.scene())
+        targets, geometry = (before_knob_targets(w.scene())
+            if getattr(self,"include_before_knob_transition",True) else ((),None))
         for index, (phase_id, target, joint_target, speed) in enumerate(targets):
             planned = plan_stage(w.scene(), phase_id, target, planner_pool=self.pool,
                 output=folder/"before_knob_transition"/str(index),

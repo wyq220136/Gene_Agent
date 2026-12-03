@@ -169,28 +169,25 @@ def plan_push_open_wrap(scene, targets, *, planner_pool, output_dir, seed=123, p
             'attempts':attempts,'departure_candidates':departures}
         (output/'wrap_strategy.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
         if success:
-            return {**report,'steps':steps[:-1]}
+            return {**report,'steps':steps[:-1],'precontact_plan':steps[-1]['plan']}
     (output/'wrap_strategy.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
     return {**report,'steps':[]}
 
 
 def execute_push_open_wrap(scene, targets, *, observe, make_runtime, planner_pool, output_dir,
-                          seed=123, planner_mode=None):
+                          seed=123, planner_mode=None, preplanned=None):
     """正式执行逐段消费SDK实测起点；中途不调用物体重新感知。"""
     output=Path(output_dir)
-    selected=plan_push_open_wrap(scene,targets,planner_pool=planner_pool,
-        output_dir=output/'probe',seed=seed,planner_mode=planner_mode)
+    selected=preplanned if preplanned is not None else plan_push_open_wrap(
+        scene,targets,planner_pool=planner_pool,output_dir=output/'probe',seed=seed,planner_mode=planner_mode)
     report={k:v for k,v in selected.items() if k!='steps'};report['executions']=[]
     if not selected['success']:
         return scene,report
     for index,step in enumerate(selected['steps']):
         phase=step['phase']
-        # 首段已从本次实测起点求解。后续必须重新消费实际SDK起点。
-        planned=step['plan'] if index==0 else plan_observed_door_stage(
-            scene,{**_targets_for(targets,scene,phase),'planning_role':'execution'},
-            phase_id=phase.phase_id,planner_pool=planner_pool,
-            output_dir=output/'execution'/phase.name,seed=seed,planner_mode=planner_mode)
-        row={'phase_id':phase.phase_id,'plan':planned};report['executions'].append(row)
+        # Reuse the exact selected path; runtime still reads actual SDK start.
+        planned=step['plan']
+        row={'phase_id':phase.phase_id,'plan':planned,'trajectory_source':'selected_once_plan'};report['executions'].append(row)
         if not planned['success']:
             report.update(success=False,failure_stage=phase.phase_id);break
         runtime=make_runtime(planned['stage_collision_snapshot_sha256'])

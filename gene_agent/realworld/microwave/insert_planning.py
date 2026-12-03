@@ -1,6 +1,7 @@
 """现场状态适配；操作几何与规划算法复用现有 Knowledge、Skill 和 motion。"""
 
 from __future__ import annotations
+from .macro_planning import approved_plan
 
 from .prediction import is_prediction, predicted_report, reject_assumption_on_live_scene
 
@@ -152,6 +153,7 @@ def build_observed_bowl_insert_targets(
     }
 
 
+@approved_plan
 def plan_observed_bowl_insert_prefix(
     collision_scene: dict, pick_report: dict, *,
     microwave_frame_alignment: dict, planner_pool,
@@ -211,6 +213,7 @@ def plan_observed_bowl_insert_prefix(
             "held_turn_stage": stages.get("held_turn")}
 
 
+@approved_plan
 def plan_observed_bowl_insert_linear(
     collision_scene: dict, initial_targets: dict, pick_report: dict, *,
     microwave_frame_alignment: dict, hold_check: dict,
@@ -272,6 +275,7 @@ def plan_observed_bowl_insert_linear(
             "hold_relation_error_m_rad": hold_delta}
 
 
+@approved_plan
 def plan_observed_bowl_detached_retreat_stage(
     collision_scene: dict, targets_report: dict, release_report: dict, *,
     stage_name: str, microwave_frame_alignment: dict, planner_pool,

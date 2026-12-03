@@ -121,11 +121,39 @@ def run_observed_door_skill(
              phases=[dict(phase_id=p.phase_id, tcp_pose_world=p.tcp_pose_world.tolist(),
                           door_target_rad=p.door_angle_rad, operation=p.motion_kind)
                      for p in targets['phases']]))
+        approval = getattr(observe_collision_scene, "approve_macro", None) if execute else None
+        approved_macro = None
         for index in range(len(targets["phases"])):
             from .door_reposition import refresh_profile_reposition
-            targets = refresh_profile_reposition(scene, targets, index)
+            if approval is None:
+                targets = refresh_profile_reposition(scene, targets, index)
             phase = targets["phases"][index]
-            if execute and skill_id == "handle_pull" and phase.name == "retreat":
+            if approval is not None:
+                from .door_macro import macro_name, plan_door_macro
+                if approved_macro is None or approved_macro["macro"] != macro_name(phase):
+                    approved_macro = plan_door_macro(scene, targets, index, planner_pool=planner_pool,
+                        output_dir=destination/"macro_plans"/macro_name(phase), seed=seed,
+                        planner_mode=planner_mode)
+                    if not approved_macro["success"]:
+                        report.update(status="failed", first_failure={
+                            "phase_id": approved_macro["failure_phase"],
+                            "code": approved_macro.get("failure_category"),
+                            "message": approved_macro.get("message") or "Complete macro planning failed"})
+                        return save()
+                    label = destination.parent.name + "/" + approved_macro["macro"]
+                    if not approval(scene, label, approved_macro["samples"]):
+                        report.update(status="cancelled", first_failure={"code":"operator_rejected",
+                            "phase_id":phase.phase_id,"message":"Open3D macro was not approved"})
+                        return save()
+                    report.setdefault("macro_approvals", []).append({"macro":label,"approved":True})
+                targets = approved_macro["targets"]
+                phase = targets["phases"][index]
+                if approved_macro.get("clearance") is not None:
+                    report["retreat_clearance"] = approved_macro["clearance"]
+            if execute and approval is not None and skill_id == "handle_pull" and phase.name == "retreat":
+                from .operation_perception import use_operation_observations
+                use_operation_observations(observe_collision_scene)
+            if execute and approval is None and skill_id == "handle_pull" and phase.name == "retreat":
                 from .operation_perception import use_operation_observations
                 use_operation_observations(observe_collision_scene)
                 # 复用仿真retreat的完整位移向量，从实际SDK起点执行并保留净空余量。
@@ -157,12 +185,15 @@ def run_observed_door_skill(
                 max_microwave_translation_m=max_microwave_translation_m,
                 max_microwave_rotation_rad=max_microwave_rotation_rad,
             )
-            current_targets, selection = select_observed_door_phase_candidate(
-                scene, current_targets, phase_id=phase.phase_id,
-                planner_pool=planner_pool,
-                output_dir=destination / f"phase_{index:02d}" / "candidate_selection",
-                scene_revision=index, seed=seed, planner_mode=planner_mode,
-            )
+            if approved_macro is not None:
+                selection = approved_macro["selection"].get(phase.phase_id)
+            else:
+                current_targets, selection = select_observed_door_phase_candidate(
+                    scene, current_targets, phase_id=phase.phase_id,
+                    planner_pool=planner_pool,
+                    output_dir=destination / f"phase_{index:02d}" / "candidate_selection",
+                    scene_revision=index, seed=seed, planner_mode=planner_mode,
+                )
             targets = current_targets
             phase = targets["phases"][index]
             if selection is not None:
@@ -180,7 +211,8 @@ def run_observed_door_skill(
                 scene, wrap = execute_push_open_wrap(
                     scene, current_targets, observe=observe_collision_scene,
                     make_runtime=make_runtime, planner_pool=planner_pool,
-                    output_dir=destination / "handoff_wrap", seed=seed, planner_mode=planner_mode)
+                    output_dir=destination / "handoff_wrap", seed=seed, planner_mode=planner_mode,
+                    **({"preplanned": approved_macro["wrap"]} if approved_macro is not None else {}))
                 row["handoff_wrap"] = wrap
                 report["push_open_prepare_width_strategy"] = {
                     "selected": wrap.get("selected"), "source": "measured_compact_gripper_full_wrap"}
@@ -218,12 +250,17 @@ def run_observed_door_skill(
                        if skill_id == "handle_pull" and phase.name == "release" else {}),
                 )
             else:
-                planned = plan_observed_door_stage(
-                    scene, current_targets, phase_id=phase.phase_id,
-                    planner_pool=planner_pool,
-                    output_dir=destination / f"phase_{index:02d}",
-                    scene_revision=index, seed=seed, planner_mode=planner_mode,
-                )
+                if approved_macro is not None:
+                    planned = approved_macro["plans"][phase.phase_id]
+                elif execute and skill_id == "push_open" and phase.name == "pre_contact":
+                    planned = wrap["precontact_plan"]
+                else:
+                    planned = plan_observed_door_stage(
+                        scene, current_targets, phase_id=phase.phase_id,
+                        planner_pool=planner_pool,
+                        output_dir=destination / f"phase_{index:02d}",
+                        scene_revision=index, seed=seed, planner_mode=planner_mode,
+                    )
                 row["plan"] = planned
                 if not planned["success"]:
                     row["status"] = "failed"
@@ -277,12 +314,15 @@ def run_observed_door_skill(
                 if skill_id != "handle_pull" or phase.name != "close":
                     raise ValueError("闭门平移重定位只能发生在拉门前的闭爪接触阶段")
                 # 新门轴/柜体已进入碰撞场景；后续目标必须从新锚点重建，禁止复用旧目标。
-                rebuilt = build_observed_door_skill_targets(
-                    scene, skill_id=skill_id, config_path=config_path,
-                    handle_close_width_m=handle_close_width_m)
-                if [p.phase_id for p in rebuilt["phases"]] != [p.phase_id for p in targets["phases"]]:
-                    raise ValueError("接触后重定位改变了门Skill阶段合同")
-                targets = rebuilt
+                if approved_macro is None:
+                    rebuilt = build_observed_door_skill_targets(
+                        scene, skill_id=skill_id, config_path=config_path,
+                        handle_close_width_m=handle_close_width_m)
+                    if [p.phase_id for p in rebuilt["phases"]] != [p.phase_id for p in targets["phases"]]:
+                        raise ValueError("Door phase contract changed")
+                    targets = rebuilt
+                else:
+                    row["approved_macro_targets_retained"] = True
                 row["contact_reanchor"] = reanchor
             row["observed_after"] = _scene_state_summary(scene)
             row["door_angle_evidence_mode"] = (

@@ -89,11 +89,10 @@ def test_prepare_then_selected_goal_wrap_then_actual_precontact(tmp_path,monkeyp
     def wrap(actual,current,**kw):
         assert actual is compact and actual['provenance']['gripper_widths_m']['right']==.0196
         events.append('wrap_selected_goal')
-        return inside,{'success':wrap_success,'selected':'free_edge_tilt_5'}
+        return inside,{'success':wrap_success,'selected':'free_edge_tilt_5','precontact_plan':{'success':True,'stage_collision_snapshot_sha256':'planned','skill_stage_ref':'planned'}}
     monkeypatch.setattr(door_wrap,'execute_push_open_wrap',wrap)
-    def plan(actual,current,**kw):
-        assert actual is inside and current['collision_snapshot_sha256']=='inside_actual'
-        events.append('plan_actual_inside');return {'success':True,'stage_collision_snapshot_sha256':'planned','skill_stage_ref':'planned'}
+    def plan(*args,**kw):
+        pytest.fail('pre_contact must reuse the selected chain plan')
     monkeypatch.setattr(door,'plan_observed_door_stage',plan)
     monkeypatch.setattr(door,'load_planned_door_skill_stage',lambda _:SimpleNamespace(name='precontact'))
     class Runtime:
@@ -113,6 +112,6 @@ def test_prepare_then_selected_goal_wrap_then_actual_precontact(tmp_path,monkeyp
         max_door_angle_error_rad=.05)
     actions=[x for x in events if x!='sdk']
     expected=['prepare20']+(['select_formal_goal','wrap_selected_goal'] if gripper_success else [])
-    if gripper_success and wrap_success:expected+=['plan_actual_inside','execute_precontact']
+    if gripper_success and wrap_success:expected+=['execute_precontact']
     assert actions==expected and result['success'] is (gripper_success and wrap_success)
     assert not states

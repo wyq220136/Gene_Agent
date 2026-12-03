@@ -705,6 +705,7 @@ def run_site(config: dict, *, subtask: str, output_dir: str | Path,
                 tcp_height_fn=robots[group].tcp_height_from_sdk_fk,
                 min_tcp_z_m=speed["min_tcp_z_m"],
                 motion_speed_scale=speed["motion_speed_scale"],
+                stage_approval=(stage_approval.approve_command if execute else None),
                 max_tcp_speed_mps=speed["max_tcp_speed_mps"],
                 canfd_frequency_hz=speed["canfd_frequency_hz"],
                 tcp_speed_mps=speed.get("tcp_speed_mps"),
@@ -718,6 +719,11 @@ def run_site(config: dict, *, subtask: str, output_dir: str | Path,
                 except Exception:
                     pass
             return runtime
+
+        if execute:
+            from gene_agent.visualization.open3d_macro import Open3DMacroApproval
+            stage_approval = Open3DMacroApproval(output / "stage_approvals")
+            observer.approve_macro = stage_approval
 
         pool = CuroboPlannerPool(
             planner_factory=create_planner,
@@ -798,7 +804,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--right-port", type=int, default=8080)
     parser.add_argument("--gripper-config", default=str(_DEFAULT_GRIPPER_CONFIG))
     parser.add_argument("--max-age-s", type=float, default=5., help="真实采集帧有效期；不刷新旧时间戳")
-    parser.add_argument("--speed-scale", type=float, default=.1)
+    parser.add_argument("--speed-scale", type=float, default=.2)
     parser.add_argument("--collision-mode", choices=("full", "robot_only"))
     parser.add_argument("--curobo-optimization", choices=("baseline", "single_reuse"),
                         help="默认右臂full碰撞复用任务内引擎；baseline用于性能对照")
