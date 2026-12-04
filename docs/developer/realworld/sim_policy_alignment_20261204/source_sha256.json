@@ -1,0 +1,186 @@
+{
+  "gene_agent/realworld/microwave/attachment.py": {
+    "before_sha256": "fedfbaad9209bc80f439fe4f699586ad9c938edbd05243cfedf794e8ea22ba5a",
+    "after_sha256": "80838b9ce25d34376499351737bcc5c5a1fe93bc51d9c479bd2aa5a92163da29"
+  },
+  "gene_agent/realworld/microwave/bowl_candidates.py": {
+    "before_sha256": "5710fefdc15ac04a1e1e3caaa62fb56a7c2f2dc23e6557ea343dd34045d1e70c",
+    "after_sha256": "d3ef52f8bc78f5b8eab1b5208f48dedfa2b6af86077e3a87ebb149bfdacc58e2"
+  },
+  "gene_agent/realworld/microwave/door.py": {
+    "before_sha256": "53a28434dea6afeecdf349bb4bb5571fbb8421905b901040eb0aa48f703ce472",
+    "after_sha256": "0ef653f49ddc309c0efbd877ae223c6073d6a2103ba34524958074562b8b3595"
+  },
+  "gene_agent/realworld/microwave/door_close_geometry.py": {
+    "before_sha256": null,
+    "after_sha256": "1f0aee1d5bcdd9a713e3e197884a25732898c35212263a2fc6fef79ede390cfd"
+  },
+  "gene_agent/realworld/microwave/door_macro.py": {
+    "before_sha256": "7c442e750f7a422a791bd7dcafb51ff3b3b8416bcd06768283e5623a2db75eb8",
+    "after_sha256": "c1d8c0a244ff778bd8fd25ad8c5ebdb9d4d0b27607bb7c3afa4ef2d4a0968ee9"
+  },
+  "gene_agent/realworld/microwave/door_planning.py": {
+    "before_sha256": "a7e95d8d6d716f8729deacf7bdb41547890f7013863080b607fa30a04cca33ae",
+    "after_sha256": "b62bf150df21ef2a4629e633743df020b16e719995711dc95c304d5c7d052d69"
+  },
+  "gene_agent/realworld/microwave/door_wrap.py": {
+    "before_sha256": "908759cae3af7c575a760ad09eb96d22f4f2b063683bb047f4be11ea3015ab1d",
+    "after_sha256": "ce2e4adbe6dacbe2a86e49075cc2157cd53c6cd1d9819b434de2f3ba5adde02c"
+  },
+  "gene_agent/realworld/microwave/extract.py": {
+    "before_sha256": "4939e3e186c98a15500beb4c9da06d528c705cc76f9ce259f6ebabb0a1d53866",
+    "after_sha256": "1b5c7017773176543fa90ef9833f55713b4925ca6484fc8ac9d5f36512f77f6a"
+  },
+  "gene_agent/realworld/microwave/extract_planning.py": {
+    "before_sha256": "86040069ca69f42d26baa1cca4abc23cd7db529fc4ab7ee71b26efdab98c1500",
+    "after_sha256": "13c1ff17a2dac061c66cfa0a32f1bdc701de9a255ba52def7d339823637b90fc"
+  },
+  "gene_agent/realworld/microwave/insert.py": {
+    "before_sha256": "904f844f44eeb4769107afab547d6ae95294b7386bd6f92d84351a762343997f",
+    "after_sha256": "687b51aaa39792596e142bec73771b9dec09a9c4f4da6826b6d8f8334063e4cd"
+  },
+  "gene_agent/realworld/microwave/insert_planning.py": {
+    "before_sha256": "431fe0ff1c649d530372c91a15d663bd0bd47efb4456372456daec2ab95891f3",
+    "after_sha256": "b09834d869afc9a86ad75a315738c6b040ef832a1187a52a59a0a3d6334a8cbc"
+  },
+  "gene_agent/realworld/microwave/knob.py": {
+    "before_sha256": "60fb222ff1479c2c7be5d80796e3b1b866e176ab08dc50e528b0967775d0ba6f",
+    "after_sha256": "0d56896ac76682dfcc26d4b45fd177f9c12683de20ee97775255936c56a30a19"
+  },
+  "gene_agent/realworld/microwave/knob_geometry.py": {
+    "before_sha256": null,
+    "after_sha256": "8eab35ae04c68fafea8b17c961d2a1ab1a9c82751910570c32e3b42f60535fba"
+  },
+  "gene_agent/realworld/microwave/knob_planning.py": {
+    "before_sha256": "2140767512021219c7a8fba5e3bf64769046d7887f4a506c9bd4e31d9e51f4e2",
+    "after_sha256": "25e79f101a95084d149c24f74db721d5970d21e8e883528da26c277e0a088489"
+  },
+  "gene_agent/realworld/microwave/macro_planning.py": {
+    "before_sha256": "42cf9435f740462aa053456f9fa170ca639678404d6ed86639092f131a3ac0fb",
+    "after_sha256": "b0c5c49865aa01b2af430b69bc8c059eb3836427cb7f8d1d22406600f86e9b01"
+  },
+  "gene_agent/realworld/microwave/operation_perception.py": {
+    "before_sha256": "62a9204993f8dad70355dcfb73f2ca549253190e143c972ed4bbd700467a8a87",
+    "after_sha256": "5160cc1325fe5a33f0a9458d3df2936d97a3f8e76bdd2ba1e4cb4e27e19b452d"
+  },
+  "gene_agent/realworld/microwave/pick.py": {
+    "before_sha256": "6aff27bf3eee5c2574f18bb567ccf4bd993bf7d1080d923e1dfe596b8ee31be9",
+    "after_sha256": "b65d77f10100e7c34446181cc78ab233112ae6ff2fef74074ee87fdb9684c71c"
+  },
+  "gene_agent/realworld/microwave/pick_planning.py": {
+    "before_sha256": "fb83d499ed6078235088720c6b1cfdeabc77e4d6e0ca8498f113e87c38a458b2",
+    "after_sha256": "306d83c6c45d7cdbfa374fca6b65fc94cf60f41551e5d7ae6ef2e7532d475bc2"
+  },
+  "gene_agent/realworld/microwave/place.py": {
+    "before_sha256": "d2fca4421a863efb9ae3e6e719f26b8ad76bb71b4aa76a0e18daf63779d60df4",
+    "after_sha256": "92db1c1dcfd29c4851d196539316991fa55df3c1eede8c9e508dbc13c525e419"
+  },
+  "gene_agent/realworld/microwave/place_planning.py": {
+    "before_sha256": "388097f64a4fbfd390f6be13589bdfa2e6b83b4d292780825158a50065c8dfcb",
+    "after_sha256": "2179e292a63cef1f7dc57c7f1337fb5710c873d499281b5c6fb8b7efcc848b5b"
+  },
+  "gene_agent/realworld/microwave/plan_only.py": {
+    "before_sha256": "6b15154af91a886a4cd48b3b84b38a8aedaa4a7b7f2e4e140d1f82971d34cab7",
+    "after_sha256": "8fd8162b6acd1d95c17c281223eee53b6e1d1532b2ebc126ad22e1d70b3bd9a8"
+  },
+  "gene_agent/realworld/microwave/plan_only_world.py": {
+    "before_sha256": "7847e5c29c10b4f67f8319f24e1140a652f68c3ad3b019ac00f84e95e82a35fa",
+    "after_sha256": "8d2ab28477055aa9931eee9f0414ddfbefb43482f965631066e68316f1859867"
+  },
+  "gene_agent/realworld/microwave/scene.py": {
+    "before_sha256": "c698791f81097e2af43811df70329b9c7a9aea394fef2e8878578e7837f98c40",
+    "after_sha256": "bd126558cb776b5d06d0f29209c5ea21320aca4fcb74c53ba579a18c977af792"
+  },
+  "gene_agent/realworld/microwave/strategy_planning.py": {
+    "before_sha256": "7fe5b1b4c7274d3ff0534b41f5a2b7489c7cedefecbf3773dcb9855241cf1b7f",
+    "after_sha256": "5dce781141ecb49ac5b0add322f3732da28ce38fe0a553ffb6943913a92c5ded"
+  },
+  "gene_agent/realworld/microwave/task.py": {
+    "before_sha256": "33b43ab3c4dc42816847c16fad727007889449f8ef420cb69a634e78242f2070",
+    "after_sha256": "fd208c1730cb0d63f6a9fa47592037d67e4e1942dbfe1ccfd8ace2725e39deac"
+  },
+  "gene_agent/realworld/perception.py": {
+    "before_sha256": "0f967ae90e44d0c9af87067e402c8efc87ef19be49fa745f4fb3d79150af9171",
+    "after_sha256": "0802d66624ee5f7f33330b887ec1dedc42b5b8efc3fe6ff80b84e27c25303488"
+  },
+  "gene_agent/realworld/planning.py": {
+    "before_sha256": "f95b19291a325e7616d870b03199283b56ec001504474702f4b18728c125c127",
+    "after_sha256": "2fb7e43731c0a16c9f3f39bef13a3169f305663a764d8de49726af6d3d412584"
+  },
+  "gene_agent/realworld/pose_tracking.py": {
+    "before_sha256": "a30d7ac28b0b3fdf4fb4428de838c54de3013e788a196e3b91289800e710cab9",
+    "after_sha256": "2a38d2f0f618be01c12c8977904229bafc5ad699906dee6d0102c6a6498e6535"
+  },
+  "gene_agent/realworld/scene_drift.py": {
+    "before_sha256": "2a54d5c8d30ab82ce9094c688a822b69fd590ef653e169cbb6cfef7da0843ff0",
+    "after_sha256": "6b3931df440c61e303d2a0fb66b7f684a50714104e06733573b9160ed1caeafe"
+  },
+  "gene_agent/tasks/policies/microwave_task/operations/transfer_scene.py": {
+    "before_sha256": "78a6e6863242b666fc3d3a6ad720bc787188a9a2d6edcda9aaff39ae5800c2ee",
+    "after_sha256": "5e6ad9ae0301cc451437cdfa4938d2fcc5cb1292e2af04fbce56c46e71d96f21"
+  },
+  "tests/realworld/test_automatic_microwave_setup.py": {
+    "before_sha256": "0dd873e3c26c1997548c46ffbf91de4b996d2b4f6bb3bf06a5c1c5a56452bc66",
+    "after_sha256": "35b79df71c8adb42dd54381abe674dfeac562302c2cb25b2ee3d0a170274d4c3"
+  },
+  "tests/realworld/test_bowl_candidate_parity.py": {
+    "before_sha256": "04ccf577083eff9d84f237fad15c939501b8e1d72e84067471ee6127b4dd104e",
+    "after_sha256": "c6df58207e65fb06f7f9f581c621b3d7f321a3e242164cf6764c77119fe2f0fd"
+  },
+  "tests/realworld/test_gripper_settle_handoff.py": {
+    "before_sha256": "acb83cde2377410f5afcf67d03e80f24728b746c72cb8d60e057638150cdb79d",
+    "after_sha256": "7c90f678292d63d8eed0ec1ea66b4be65e60ef2a1efaec357c7a6e14f19dfd16"
+  },
+  "tests/realworld/test_keyframe_perception.py": {
+    "before_sha256": "e432f45e59d488a6878386bf388f169208001119b77c6431350c2c617abab27f",
+    "after_sha256": "d54efa5ba5d683e531a7195d12e1dfca61efb468972c5cb1e241be9c4a280759"
+  },
+  "tests/realworld/test_live_scene_guard_binding.py": {
+    "before_sha256": "f747b0bbc69111c47f63a894182b3f640310aa435b9f5daa2cdf83ffa51950d8",
+    "after_sha256": "39d00286a3abeb5093cba8c074c702f410299b508dfd748ead08d1c1cf03beb6"
+  },
+  "tests/realworld/test_microwave_plan_only.py": {
+    "before_sha256": "89f6d593bf1cd05ab5f643ce9d84e2f73944edacf5bddf9080c5cdf48e403de4",
+    "after_sha256": "31ef96d63c1908c207669a4fe33e3d866cca1dd66266afc7e56525d559e10c40"
+  },
+  "tests/realworld/test_performance_reuse.py": {
+    "before_sha256": "f92a69b18608d61c563ade376828c4d501182a8eca32d38471d2539640ac3b69",
+    "after_sha256": "165f0e3bdf3f396084574233a5d37f935a234c9ce36144468193f1ee70ed687c"
+  },
+  "tests/realworld/test_pose_tracking.py": {
+    "before_sha256": "888bc20c3967f32b4e80a19d4d64548950cd946b17304fd726b045f61871f49e",
+    "after_sha256": "7ee83308d0bc4a69850b56f83fab9a1569d247670da3f5f06ee65a599d2ceb98"
+  },
+  "tests/realworld/test_post_retreat_alignment.py": {
+    "before_sha256": "1735f2aebba93d66219843dae88c2b9880b89e7ad281211b23813ab3c29f076a",
+    "after_sha256": "d08698b046369e894c5a78ef13502ab1ecd009de325607c03cd1b456cc7a2bec"
+  },
+  "tests/realworld/test_removed_time_admission.py": {
+    "before_sha256": null,
+    "after_sha256": "6b49e05359e2416416c680d5ec59ef8f5e156725fb5661f992f2a7ca765020c7"
+  },
+  "tests/realworld/test_runtime_policy_cleanup.py": {
+    "before_sha256": "1ee3c75839341dc3696690926c0d8c271c72a3347ba49f4a10f1014e7b811e4d",
+    "after_sha256": "16ab2467c33738f777e3cfe285894537bc4fa9c7601853bcd18cd48d748f5db4"
+  },
+  "tests/realworld/test_scene_shadow.py": {
+    "before_sha256": "ce6b1b741ccb5463423f030807318014bb9b53ae0fc8dd855e45da1385bd2758",
+    "after_sha256": "8e9de0e3981f0c4c63ccf1ba243a34c943da4c9956fad1cd4bbd9ab3f6cbad84"
+  },
+  "tests/realworld/test_sim_bowl_migration.py": {
+    "before_sha256": null,
+    "after_sha256": "0c8fb7c316eed2aa0e674c3442fe39fd559f63354cea6d5dfb53eb4777d20447"
+  },
+  "tests/realworld/test_sim_door_knob_migration.py": {
+    "before_sha256": null,
+    "after_sha256": "bded57dc3accf3a638db4dd4fbc34ce3e7d09627e0dc6431ffc6380d2fe6b21f"
+  },
+  "tests/realworld/test_sim_macro_migration.py": {
+    "before_sha256": null,
+    "after_sha256": "9e68fb1045914daceeec391f2553a273809db009af58b046b8eb08ffe95fc751"
+  },
+  "tests/realworld/test_strategy_alignment.py": {
+    "before_sha256": "344253da30627aa2165c434f0b87e03ba0dd1f7cdc81d24cb49d10783bf16737",
+    "after_sha256": "bea6306b1a3dff44ad566c80f40be63ccae6848e922e258bc3277d03d553565e"
+  }
+}

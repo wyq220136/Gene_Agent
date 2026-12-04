@@ -135,18 +135,20 @@ def test_multiobject_tracking_records_slow_pose_request_age_without_rejection(tm
     assert provenance['frame_age_policy']=='record_only'
 
 
-def test_tracking_rejects_capture_without_host_time(tmp_path):
+def test_tracking_preserves_missing_host_time(tmp_path):
     class PoseClient:
-        def track_frame(self, *_args, **_kwargs):
-            raise AssertionError("设备时间不能用于帧龄检查")
+        def track_frame(self, session_id, **_kwargs):
+            return dict(ok=True, camera_id="0", session_id=session_id, T_camera_object=_pose(.2))
 
     settings = _settings(tmp_path, PoseClient())
     camera_path = settings["capture_dir"] / "camera.json"
     payload = json.loads(camera_path.read_text(encoding="utf-8"))
     del payload["captured_at_unix_ms"]
     camera_path.write_text(json.dumps(payload), encoding="utf-8")
-    with pytest.raises(ValueError, match="主机采集时间"):
-        track_observed_scene_from_capture(**settings)
+    scene = track_observed_scene_from_capture(**settings)
+    assert scene.timestamp_ms is None
+    record = json.loads((settings["output_dir"] / "capture_provenance.json").read_text())
+    assert record["processing_age_s"] is None and record["sensor_timestamp_ms"] == 42000.
 
 
 def test_capture_once_preserves_device_time_and_records_wall_time(tmp_path, monkeypatch):
@@ -171,12 +173,6 @@ def test_capture_once_preserves_device_time_and_records_wall_time(tmp_path, monk
 
         def get_frame(self):
             reads.append(True)
-            if len(reads) == 1:
-                return FramePacket(
-                    rgb=packet.rgb, depth=packet.depth,
-                    frame_number=41, timestamp_ms=41900.,
-                    serial=packet.serial, intrinsic_matrix=packet.intrinsic_matrix,
-                )
             return packet
 
         def close(self):
@@ -190,11 +186,11 @@ def test_capture_once_preserves_device_time_and_records_wall_time(tmp_path, monk
     saved = json.loads((capture / "camera.json").read_text(encoding="utf-8"))
     assert saved["timestamp_ms"] == 42000.
     assert saved["captured_at_unix_ms"] == 1000000.
-    assert reads == [True, True]
+    assert reads == [True]
     assert closed == [True]
 
 
-def test_capture_rejects_repeated_cached_frame(tmp_path, monkeypatch):
+def test_capture_preserves_repeated_packet_identity_and_original_time(tmp_path, monkeypatch):
     from gene_agent.realworld import pose_tracking as module
     from gene_agent.perception_modules.camera.live_rgbd_protocol import FramePacket
 
@@ -218,12 +214,18 @@ def test_capture_rejects_repeated_cached_frame(tmp_path, monkeypatch):
             pass
 
     monkeypatch.setattr(module, "CameraClient", Camera)
-    with pytest.raises(ValueError, match="更新的采集帧"):
-        capture_frozen_scene_frame(
-            output_dir=tmp_path / "capture", endpoint="test-camera",
-            expected_serial="camera-1", now_ms=1000000.,
+    session = module.FrozenCaptureSession("test-camera", "camera-1")
+    for index in range(2):
+        folder = capture_frozen_scene_frame(
+            output_dir=tmp_path / str(index), endpoint="test-camera",
+            expected_serial="camera-1", now_ms=1000000. + index, capture_session=session,
         )
-    assert not (tmp_path / "capture").exists()
+        record = json.loads((folder / "camera.json").read_text())
+        assert record["frame_number"] == 41 and record["timestamp_ms"] == 41900.
+        assert record["packet_repeated"] == bool(index)
+        assert record["captured_at_unix_ms"] == 1000000.
+        assert record["read_at_unix_ms"] == 1000000. + index
+    session.close()
 
 
 def test_tracked_scene_enters_existing_collision_export_without_simulation_step(tmp_path):
@@ -363,7 +365,7 @@ def test_session_registration_uses_current_mask_and_existing_mesh(tmp_path,monke
     assert (capture/"session_recovery/Bowl/Bowl_0/registration.json").is_file()
 
 
-def test_reused_camera_connection_keeps_new_exposure_and_checks_serial(tmp_path, monkeypatch):
+def test_reused_camera_connection_reads_one_packet_and_checks_serial(tmp_path, monkeypatch):
     from gene_agent.realworld import pose_tracking as module
     from gene_agent.perception_modules.camera.live_rgbd_protocol import FramePacket
     opened, infos, closed = [], [], []
@@ -383,7 +385,7 @@ def test_reused_camera_connection_keeps_new_exposure_and_checks_serial(tmp_path,
         module.capture_frozen_scene_frame(output_dir=tmp_path/str(index), endpoint="camera",
             expected_serial="camera-1", capture_session=session)
     assert opened == ["camera"] and len(infos) == 1 and closed == []
-    assert json.loads((tmp_path/"1/camera.json").read_text())["frame_number"] == 4
+    assert json.loads((tmp_path/"1/camera.json").read_text())["frame_number"] == 2
     session.client.serial = "different-camera"
     with pytest.raises(ValueError, match="序列号"):
         module.capture_frozen_scene_frame(output_dir=tmp_path/"bad", endpoint="camera",

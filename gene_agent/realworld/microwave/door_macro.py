@@ -16,6 +16,33 @@ def macro_name(phase):
 
 
 def plan_door_macro(scene,targets,start_index,*,planner_pool,output_dir,seed=123,planner_mode=None):
+    """从同一起态规划完整宏；只有原正式规划失败才使用几何备用目标。"""
+    options=dict(planner_pool=planner_pool,seed=seed,planner_mode=planner_mode)
+    result=_plan_door_candidate(scene,targets,start_index,output_dir=output_dir,**options)
+    label=macro_name(targets['phases'][start_index])
+    if result['success'] or label not in {'pull','close'}:
+        return result
+    from .door_planning import handle_pull_alternatives, close_push_alternatives
+    primary_failure=result
+    attempts=[{'candidate':'primary','success':False,
+               'failure_phase':result.get('failure_phase'),
+               'failure_category':result.get('failure_category')}]
+    alternatives=(handle_pull_alternatives(scene,targets) if label=='pull' else
+                  close_push_alternatives(scene,targets,failure=primary_failure))
+    for index,alternative in enumerate(alternatives):
+        folder=Path(output_dir)/'recovery'/f'{index:03d}'
+        current=_plan_door_candidate(scene,alternative,start_index,output_dir=folder,**options)
+        attempts.append({'candidate':alternative.get('route_candidate_id',str(index)),
+            'success':current['success'],'failure_phase':current.get('failure_phase'),
+            'failure_category':current.get('failure_category'),'report_dir':str(folder)})
+        if current['success']:
+            current.update(primary_failure=primary_failure,selection_attempts=attempts,
+                recovery_policy='same_start_complete_macro_after_primary_native_failure')
+            return current
+    return {**primary_failure,'selection_attempts':attempts}
+
+
+def _plan_door_candidate(scene,targets,start_index,*,planner_pool,output_dir,seed=123,planner_mode=None):
     output=Path(output_dir);output.mkdir(parents=True,exist_ok=True)
     label=macro_name(targets['phases'][start_index]);current=scene
     frozen=frozen_geometry(scene);model,data=frozen.model,frozen.data

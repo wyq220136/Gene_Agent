@@ -106,6 +106,7 @@ def test_independent_arms_overlap_and_width_override_avoids_read():
     reads = []
     class Robot:
         def __init__(self, group): self.group, self.sdk = group, object()
+        def tcp_pose_from_sdk_fk(self, joints): return np.eye(4)
         def read_joint_state(self):
             barrier.wait()
             return JointState(tuple(f"{self.group}_joint_{i}" for i in range(1,8)), (0.,)*7)
@@ -118,6 +119,7 @@ def test_independent_arms_overlap_and_width_override_avoids_read():
         with sampler.sample({"right": .05}) as pending:
             barrier.wait()  # 两臂读取可以与本线程视觉处理同时进行。
             samples = pending.result()
+        np.testing.assert_array_equal(samples["right"]["tcp_pose_sdk"], np.eye(4))
         assert reads == ["left"]
         assert samples["right"]["width_m"] == .05
         assert samples["right"]["width_source"] == "confirmed_execution_endpoint"
@@ -132,6 +134,7 @@ def test_shared_sdk_is_serialized():
     lock = Lock(); sdk = object()
     class Device:
         def __init__(self): self.sdk = sdk
+        def tcp_pose_from_sdk_fk(self, joints): return np.eye(4)
         def read_joint_state(self):
             with lock:
                 active[0] += 1; maximum[0] = max(maximum[0], active[0])
@@ -150,6 +153,7 @@ def test_shared_sdk_is_serialized():
 def test_visual_failure_joins_readers_before_return():
     done = []
     class Device:
+        def tcp_pose_from_sdk_fk(self, joints): return np.eye(4)
         def read_joint_state(self): time.sleep(.01); done.append(True); return request().start
         def read_width_m(self): return .04
     devices = {s: Device() for s in ("left", "right")}
@@ -161,8 +165,8 @@ def test_visual_failure_joins_readers_before_return():
     finally: sampler.close()
 
 
-@pytest.mark.parametrize("age,expected_reads", [(0., 1), (1., 2)])
-def test_guard_sample_avoids_initial_read_but_keeps_final_command_check(age, expected_reads):
+@pytest.mark.parametrize("age", [0., 1.])
+def test_explicit_guard_sample_age_does_not_change_final_sdk_command_check(age):
     req = request(); reads = []; widths = []; commands = []
     class Robot:
         group = "right"
@@ -185,8 +189,8 @@ def test_guard_sample_avoids_initial_read_but_keeps_final_command_check(age, exp
         planned_start=req.start, planned_start_width_m=.04, max_width_error_m=.005,
         planned_scene_snapshot_sha256="scene", execute=True)
     assert out["success"] and commands == [.04] and len(calls) == 1
-    assert len(reads) == expected_reads
-    assert len(widths) == expected_reads + 2  # 终态稳定确认读取三次。
+    assert len(reads) == 1  # 发令前仍读取实际关节。
+    assert len(widths) == 1  # 本阻塞夹爪已完成，读取一次终态开口。
 
 
 def test_selection_summary_separates_backend_work_and_reuse():

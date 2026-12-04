@@ -12,6 +12,14 @@ from gene_agent.motion.model import JointState, PlannerMode, PlanningSceneRef
 from gene_agent.motion.configuration import CollisionMode, resolve_collision_mode, collision_mode_metadata
 
 
+def trajectory_end_state(stage) -> JointState:
+    """从将要展示和下发的轨迹末帧构造下一段的规划起点。"""
+    trajectory = stage.result.trajectory if stage.result is not None else None
+    if trajectory is None or len(trajectory.positions_rad) == 0:
+        raise ValueError(f"{stage.name} 缺少可执行轨迹的末帧")
+    return JointState(trajectory.joint_names, trajectory.positions_rad[-1])
+
+
 def prepare_plan_only_context(
     collision_scene: Mapping, *, group: str,
     planner_pool: CuroboPlannerPool, scene_revision: int = 0,

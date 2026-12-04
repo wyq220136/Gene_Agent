@@ -58,7 +58,7 @@ def test_real_afford_candidates_bypass_simulation_geometry_filter(tmp_path, monk
         def to_dict(self):
             return {"selected_candidate_id": None, "stages": []}
 
-    def select(current, settings, *, seed, enforce_table_angle=True, proposals=None):
+    def select(current, settings, *, seed, enforce_table_angle=True, proposals=None, **options):
         _, base = grasp.active_arm_base_reference(current)
         if proposals is None:
             assert len(seen) == 0
@@ -70,6 +70,7 @@ def test_real_afford_candidates_bypass_simulation_geometry_filter(tmp_path, monk
                 enforce_table_angle=enforce_table_angle,
             )
         else:
+            assert options == {"linear_path_limits": None, "independent_collision_checks": False}
             assert len(current.candidates) == 160
             assert len(proposals) == 160
             assert enforce_table_angle is False
@@ -91,9 +92,11 @@ def test_real_afford_candidates_bypass_simulation_geometry_filter(tmp_path, monk
     report = real.plan_observed_bowl_grasp_stages(scene, output_dir=tmp_path / "real", seed=123)
     assert simulated["failure_stage"] == "candidate_selection"
     assert report["physical_pick_success"] is False
-    assert len(seen) == 2
+    assert len(seen) in (2, 3)
     sim_candidates, sim_proposals, sim_settings, sim_seed = seen[0]
     real_candidates, real_proposals, real_settings, real_seed = seen[1]
+    if len(seen) == 3:
+        assert all(c["candidate_id"].startswith("shoulder_") for c in seen[2][0])
     assert len(sim_candidates) == len(case.candidates) == 48
     assert len(real_candidates) == 160
     assert len(real_proposals) == 160
@@ -147,7 +150,7 @@ def test_real_afford_candidates_bypass_simulation_geometry_filter(tmp_path, monk
     # 自动筛选与仿真保持相同的 profile 限制，不悄悄换一套动作参数。
     with pytest.raises(ValueError, match="自动候选筛选"):
         real.plan_observed_bowl_grasp_stages(scene, output_dir=tmp_path / "invalid", profile_name="pick_bowl")
-    assert len(seen) == 2
+    assert len(seen) in (2, 3)
 
 
 def test_auto_pivot_is_tcp_local_and_depth_override_is_preserved():

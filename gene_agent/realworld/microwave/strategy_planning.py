@@ -11,10 +11,10 @@ import numpy as np
 from gene_agent.feedback.runtime_timing import timed_runtime_call
 from gene_agent.motion.model import (CollisionPolicy, JointState, MotionOperation,
     MotionRequest, PoseTarget)
-from gene_agent.realworld.planning import prepare_plan_only_context
+from gene_agent.realworld.planning import prepare_plan_only_context, trajectory_end_state
 from gene_agent.skills.runtime.planning import SkillStage
 from gene_agent.tasks.policies.microwave_task.operations.transfer_scene import (
-    FrozenGeometry, predict_released_insert_state,
+    FrozenGeometry,
     raise_retreat_for_released_pad_clearance, released_ceiling_clearance_snapshot)
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -148,11 +148,32 @@ def plan_sequence(scene, sequence, *, planner_pool, output, seed=123, spheres=No
         stages[name] = row["stage"]; rows.append({**row, "stage": row["stage"].to_dict()})
         if not row["success"]:
             return {"success": False, "failure_stage": name, "rows": rows, "stages": stages}
-        start = row["stage"].result.goal_state
+        start = trajectory_end_state(row["stage"])
     return {"success": True, "rows": rows, "stages": stages}
 
+def released_planning_geometry(frozen, end, tcp_bowl, width):
+    """由原求解器终点 FK 和当前持物关系构造开爪规划状态，仅用于撤出前瞻。"""
+    model = frozen.model
+    data = frozen.copy_data()
+    for name, value in zip(end.joint_names, end.positions_rad):
+        data.qpos[model.joint(name).qposadr[0]] = value
+    mujoco.mj_forward(model, data)
+    tcp = data.site(frozen.robot_metadata["tcp_sites"]["right"])
+    tcp_pose = np.eye(4)
+    tcp_pose[:3, :3] = tcp.xmat.reshape(3, 3)
+    tcp_pose[:3, 3] = tcp.xpos
+    bowl = tcp_pose @ tcp_bowl
+    addr = model.joint("bowl_free").qposadr[0]
+    data.qpos[addr:addr+3] = bowl[:3, 3]
+    mujoco.mju_mat2Quat(data.qpos[addr+3:addr+7], bowl[:3, :3].flatten())
+    for name in frozen.robot_metadata["grippers"]["right"]["joint_names"]:
+        data.qpos[model.joint(name).qposadr[0]] = width / 2
+    mujoco.mj_forward(model, data)
+    return FrozenGeometry(model, data, frozen.robot_metadata)
+
+
 def screen_insert(scene, attachment, families, *, planner_pool, output, seed=123):
-    """只采纳首个通过持物、松爪包络和开爪撤离全序列的候选。"""
+    """采纳首个持物进入与开爪撤出全序列均由 cuRobo 规划成功的候选。"""
     from gene_agent.realworld.devices.grippers.realman.adapter import bounded_opening_width
     settings = strategy_settings(); rows = []
     frozen = frozen_geometry(scene)
@@ -171,12 +192,9 @@ def screen_insert(scene, attachment, families, *, planner_pool, output, seed=123
         row = {"index": index, "held": held["rows"], "success": False}
         if not held["success"]:
             rows.append(row); continue
-        trajectory = held["stages"]["insert"].result.trajectory.to_dict()
-        released, envelope = predict_released_insert_state(frozen, trajectory,
-            np.asarray(family["object_goal"]), width, independent_collision_checks=False)
-        row["release_envelope"] = envelope
-        if released is None:
-            rows.append(row); continue
+        endpoint = trajectory_end_state(held["stages"]["insert"])
+        released = released_planning_geometry(frozen, endpoint, tcp_bowl, width)
+        row["release_state_source"] = "insert_endpoint_fk_and_observed_attachment"
         release_scene = predicted_scene(scene, released, folder/"release_scene")
         release_snapshot = released_ceiling_clearance_snapshot(
             release_scene["snapshot"], settings["retreat_clearance_margin_m"])
@@ -200,7 +218,7 @@ def screen_insert(scene, attachment, families, *, planner_pool, output, seed=123
                 summary = [{"index": r["index"], "success": r["success"],
                     "held_stages": [{"name": s["stage"]["name"], "success": s["success"],
                         "duration_s": s.get("planning_wall_s")} for s in r["held"]],
-                    "release_envelope_success": r.get("release_envelope",{}).get("success"),
+                    "release_state_source": r.get("release_state_source"),
                     "retreat_candidate_count": len(r.get("retreat_candidates",()))} for r in rows]
                 write_report(Path(output)/"insert_sequence_screen.json",
                     {"success": True, "selected_candidate_index": index, "candidate_screen": summary})
@@ -216,7 +234,7 @@ def screen_insert(scene, attachment, families, *, planner_pool, output, seed=123
     summary = [{"index":r["index"],"success":False,
         "failure_stages":[{"name":s["stage"]["name"],"failure":s["stage"]["result"].get("failure")}
                           for s in r["held"] if not s["success"]],
-        "release_envelope":r.get("release_envelope"),
+        "release_state_source": r.get("release_state_source"),
         "retreat_candidate_count":len(r.get("retreat_candidates",()))} for r in rows]
     write_report(Path(output)/"insert_sequence_screen.json",
         {"success": False, "failure_domain":domain, "candidate_screen":summary})

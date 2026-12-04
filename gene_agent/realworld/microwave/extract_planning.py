@@ -29,7 +29,7 @@ from gene_agent.motion.model import (
     PoseTarget,
 )
 from gene_agent.realworld.microwave.attachment import prepare_observed_bowl_attachment
-from gene_agent.realworld.planning import prepare_plan_only_context
+from gene_agent.realworld.planning import prepare_plan_only_context, trajectory_end_state
 from gene_agent.realworld.scene import observed_tcp_pose as _observed_tcp_pose
 from gene_agent.skills.library.transfer.planning.extraction import (
     ExtractionTargets,
@@ -160,25 +160,50 @@ def plan_observed_bowl_extract_prefix(
     output.mkdir(parents=True, exist_ok=True)
 
     from .strategy_planning import plan_stage, without_bowl, write_report
-    rows, stages, start = [], {}, None
-    for name in ("pre_extract_1", "pre_extract_2", "grasp"):
-        current_scene = without_bowl(collision_scene, output/"grasp_world") if name=="grasp" else collision_scene
-        planned = plan_stage(current_scene, name, targets_report["keyposes_world_tcp"][name],
-            planner_pool=planner_pool, output=output/name, seed=seed, start=start,
-            linear=name!="pre_extract_1")
-        stages[name] = planned["stage"]
-        rows.append({**planned, "stage": planned["stage"].to_dict()})
-        if not planned["success"]:
-            break
-        start = planned["stage"].result.goal_state
-    report = {"success": len(stages)==3 and all(s.status=="planned" for s in stages.values()),
-        "targets": targets_report, "plan": {"stages": rows},
+    def screen(poses, folder):
+        stages, rows, start = {}, [], None
+        for name in ("pre_extract_1", "pre_extract_2", "grasp"):
+            scene = without_bowl(collision_scene, folder/"grasp_world") if name == "grasp" else collision_scene
+            planned = plan_stage(scene, name, poses[name], planner_pool=planner_pool,
+                                 output=folder/name, seed=seed, start=start, linear=name != "pre_extract_1")
+            stage = planned["stage"]
+            stages[name] = stage
+            rows.append({**planned, "stage": stage.to_dict()})
+            if not planned["success"]:
+                break
+            start = trajectory_end_state(stage)
+        return stages, rows
+
+    poses = targets_report["keyposes_world_tcp"]
+    stages, rows = screen(poses, output/"nominal")
+    attempts = [{"policy": targets_report["target_policy"], "stages": rows}]
+    first = stages["pre_extract_1"].result
+    if not first.success and first.failure.kind.value == "goal_ik_no_solution":
+        from gene_agent.tasks.policies.microwave_task.operations.transfer_scene import shoulder_side_extract_targets
+        from .strategy_planning import frozen_geometry
+        frozen = frozen_geometry(collision_scene)
+        pads = frozen.robot_metadata["grippers"]["right"]["pad_geom_names"]
+        center = np.mean([frozen.data.geom(name).xpos for name in pads], axis=0)
+        inward = np.array(collision_scene["provenance"]["aligned_object_poses_world"][_MICROWAVE])[:3, 1]
+        alternatives = shoulder_side_extract_targets(
+            np.array(targets_report["bowl_pose_world"]), _observed_tcp_pose(collision_scene),
+            center, inward, frozen.data.body("right_link_1").xpos)
+        for candidate, details in alternatives or ():
+            candidate["grasp"][:3, 3] += targets_report["grasp_offset_world_m"]
+            stages, rows = screen(candidate, output/details["target_policy"])
+            attempts.append({"policy": details["target_policy"], "stages": rows})
+            if len(stages) == 3 and stages["grasp"].result.success:
+                poses.update({name: pose.tolist() for name, pose in candidate.items()})
+                targets_report.update(target_policy=details["target_policy"], target_derivation=details)
+                break
+    report = {"success": len(stages) == 3 and stages["grasp"].result.success,
+        "targets": targets_report, "plan": {"stages": rows, "candidate_attempts": attempts},
         "source_collision_snapshot_sha256": collision_scene["snapshot"]["snapshot_sha256"],
         "planning_wall_s": time.perf_counter()-started}
     targets_report["screened_prefix_trajectories"] = {
         n: s.result.trajectory.to_dict() for n,s in stages.items() if s.status=="planned"}
     write_report(output/"extract_plan.json", report)
-    return {**report, "pre_extract_1_stage": stages.get("pre_extract_1")}
+    return {**report, **{name + "_stage": stage for name, stage in stages.items()}}
 
 
 _OPERATIONS = {

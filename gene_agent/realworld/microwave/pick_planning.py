@@ -227,16 +227,34 @@ def plan_observed_bowl_grasp_stages(
     inventory_ref = write_candidate_inventory(output, case.candidates, candidate_order=candidate_order)
     evidence["candidate_diagnostics_ref"] = str(inventory_ref)
     recording = current_motion_recording()
-    if recording is not None:
-        evidence["replay_selection_ref"] = recording.note_selection(
-            collision_scene, case.candidates, target["candidate_parameters"], effective_profile, seed)
+    def select(proposals):
+        return plan_bowl_grasp_stages(case, settings, seed=seed, enforce_table_angle=False,
+            proposals=proposals, linear_path_limits=None, independent_collision_checks=False)
+
     try:
-        selected = plan_bowl_grasp_stages(
-            case, settings, seed=seed, enforce_table_angle=False,
-            proposals=ordered_proposals,
-            linear_path_limits=None,
-            independent_collision_checks=False,
-        )
+        selected = select(ordered_proposals)
+        evidence["candidate_banks"] = [{"bank": target["candidate_parameters"].get("candidate_bank", "afford"),
+            "count": len(ordered_proposals), "selected": selected.plan.selected_candidate_id}]
+        if selected.plan.selected_candidate_id is None and frozen_candidates is None:
+            secondary, parameters = observed_bowl_candidates(
+                collision_scene, case.bowl_pose, pose_source=target["pose_source"], shoulder_world=position)
+            if secondary:
+                primary = write_candidate_inventory(output/"afford", case.candidates, selected.plan.to_dict(),
+                                                    candidate_order=candidate_order)
+                evidence["candidate_banks"][0]["diagnostics_ref"] = str(primary)
+                case = replace(case, candidates=secondary)
+                target["candidate_parameters"] = parameters
+                settings = replace(settings, max_grasp_candidates=len(secondary))
+                ordered_proposals = _affordtoolact_proposals(case)
+                candidate_order = [item.candidate_id for item in ordered_proposals]
+                selected = select(ordered_proposals)
+                evidence.update(candidate_parameters=parameters, max_grasp_candidates=len(secondary),
+                    geometry_filtered_candidate_count=len(secondary), generated_candidate_count=len(secondary))
+                evidence["candidate_banks"].append({"bank": "shoulder", "count": len(secondary),
+                    "selected": selected.plan.selected_candidate_id})
+        if recording is not None:
+            evidence["replay_selection_ref"] = recording.note_selection(
+                collision_scene, case.candidates, target["candidate_parameters"], effective_profile, seed)
     except Exception as error:
         evidence["failure"] = {"type": type(error).__name__, "message": str(error)}
         write_candidate_inventory(output, case.candidates, candidate_order=candidate_order, error=evidence["failure"])
@@ -302,6 +320,7 @@ def plan_observed_bowl_grasp_stages(
         "skill_profile": profile_name,
         "skill_profile_sha256": hashlib.sha256(profile_bytes).hexdigest(),
         "candidate_selection_ref": str(evidence_path),
+        "selection_ref": str(output / "selection.json"),
         "grasp_prefix_planned": planned_prefix,
         "physical_pick_success": False,
         "claim": "只规划抓碗前缀；未执行夹爪、物理夹持或抬升",
@@ -495,8 +514,8 @@ def plan_observed_bowl_motion_stage(
         result = context["planner"].plan(request)
         if result.request_id != request.request_id or result.operation is not request.operation:
             raise RuntimeError("抓碗阶段 planner 返回的请求 ID 或路径类型不一致")
-    if result.success and (result.trajectory is None or result.goal_state is None):
-        raise RuntimeError("抓碗阶段成功结果缺少连续轨迹或终点关节")
+    if result.success and result.trajectory is None:
+        raise RuntimeError("抓碗阶段成功结果缺少连续轨迹")
     postcheck = None
     # 真机只采用cuRobo规划避障结果，不再以MuJoCo预测接触二次拒绝。
     accepted = bool(result.success)
@@ -602,7 +621,7 @@ def plan_observed_bowl_lift(
         raise ValueError("已执行 approach 目标与原选中 Bowl 候选不同")
     old_request = motion_request_from_dict(actual_row["request"])
     old_result = motion_result_from_dict(actual_row["result"])
-    if not old_result.success or old_result.goal_state is None or old_request.operation.value != "linear_tcp":
+    if not old_result.success or old_result.trajectory is None or old_request.operation.value != "linear_tcp":
         raise ValueError("已执行 approach 的原始直线规划事实不完整")
     output = Path(output_dir).resolve()
     started = time.perf_counter()

@@ -555,41 +555,45 @@ def insert_candidate_families(runtime, world_bowl, tcp_bowl, *,
     world_ceiling = np.eye(4)
     world_ceiling[:3, :3] = runtime.data.geom_xmat[ceiling_id].reshape(3, 3)
     world_ceiling[:3, 3] = runtime.data.geom_xpos[ceiling_id]
-    adapted_families = []
-    for family in candidate_families:
-        probe = runtime.copy_data()
-        adr = runtime.model.joint('bowl_free').qposadr[0]
-        goal = family['object_goal']
-        probe.qpos[adr:adr+3] = goal[:3, 3]
-        mujoco.mju_mat2Quat(probe.qpos[adr+3:adr+7], goal[:3, :3].ravel())
-        mujoco.mj_forward(runtime.model, probe)
-        cavity = cavity_footprint_margins(runtime.model, probe, geoms)
-        # 整碗仍可关门；底面中心及完整底半径仍在转盘投影内，预留原5mm余量。
-        front_axis = cavity['front_axis']
-        cavity_room = cavity['axis_minimum_margin_m'][front_axis]
-        turn_radius = float(np.sum(np.abs(inward @ turn_rotation) * runtime.model.geom_size[turntable]))
-        bowl_bottom = runtime.model.geom('bowl_bottom').id
-        bottom_radius = float(runtime.model.geom_size[bowl_bottom, 0])
-        support_room = (float(np.dot(goal[:3, 3] - runtime.data.geom_xpos[turntable], inward))
-                        + turn_radius - bottom_radius)
-        maximum_outward = max(0., min(cavity_room, support_room) - retreat_clearance_margin_m)
-        adjusted_goal, clearance_policy = clearance_adjusted_insert_goal(
-            goal, tcp_bowl, inward, spheres_tcp, world_ceiling,
-            runtime.model.geom_size[ceiling_id] + runtime.model.geom_margin[ceiling_id],
-            margin_m=retreat_clearance_margin_m, max_outward_m=maximum_outward,
-        )
-        family['clearance_policy'] = {**clearance_policy, 'adjusted': False,
-                                      'outward_distance_m': 0., 'candidate_variant': 'nominal'}
-        if clearance_policy['adjusted']:
-            adjusted_targets = object_relative_insert_targets(adjusted_goal, tcp_bowl, inward)
-            adjusted_targets = rotate_retreat_keyposes(adjusted_targets, {
-                'retreat_1': retreat_rotation, 'retreat_2': retreat_rotation})
-            adapted_families.append({
-                'object_goal': adjusted_goal, 'targets': adjusted_targets,
-                'orientation_policy': family['orientation_policy'],
-                'clearance_policy': {**clearance_policy, 'support_check': cavity},
-            })
-    candidate_families.extend(adapted_families)
+    def add_clearance_variants(families):
+        adapted_families = []
+        for family in families:
+            probe = runtime.copy_data()
+            adr = runtime.model.joint('bowl_free').qposadr[0]
+            goal = family['object_goal']
+            probe.qpos[adr:adr+3] = goal[:3, 3]
+            mujoco.mju_mat2Quat(probe.qpos[adr+3:adr+7], goal[:3, :3].ravel())
+            mujoco.mj_forward(runtime.model, probe)
+            cavity = cavity_footprint_margins(runtime.model, probe, geoms)
+            # 整碗仍可关门；底面中心及完整底半径仍在转盘投影内，预留原5mm余量。
+            front_axis = cavity['front_axis']
+            cavity_room = cavity['axis_minimum_margin_m'][front_axis]
+            turn_radius = float(np.sum(np.abs(inward @ turn_rotation) * runtime.model.geom_size[turntable]))
+            bowl_bottom = runtime.model.geom('bowl_bottom').id
+            bottom_radius = float(runtime.model.geom_size[bowl_bottom, 0])
+            support_room = (float(np.dot(goal[:3, 3] - runtime.data.geom_xpos[turntable], inward))
+                            + turn_radius - bottom_radius)
+            maximum_outward = max(0., min(cavity_room, support_room) - retreat_clearance_margin_m)
+            adjusted_goal, clearance_policy = clearance_adjusted_insert_goal(
+                goal, tcp_bowl, inward, spheres_tcp, world_ceiling,
+                runtime.model.geom_size[ceiling_id] + runtime.model.geom_margin[ceiling_id],
+                margin_m=retreat_clearance_margin_m, max_outward_m=maximum_outward,
+            )
+            family['clearance_policy'] = {**clearance_policy, 'adjusted': False,
+                                          'outward_distance_m': 0., 'candidate_variant': 'nominal'}
+            if clearance_policy['adjusted']:
+                adjusted_targets = object_relative_insert_targets(adjusted_goal, tcp_bowl, inward)
+                adjusted_targets = rotate_retreat_keyposes(adjusted_targets, {
+                    'retreat_1': retreat_rotation, 'retreat_2': retreat_rotation})
+                adapted_families.append({
+                    'object_goal': adjusted_goal, 'targets': adjusted_targets,
+                    'orientation_policy': family['orientation_policy'],
+                    'clearance_policy': {**clearance_policy, 'support_check': cavity},
+                })
+        return [*families, *adapted_families]
+
+    nominal_families = tuple(candidate_families)
+    candidate_families = add_clearance_variants(nominal_families)
     # 炉外先在实际碗心绕世界竖直轴转向，保持碗口倾角和相对夹持位姿。
     # 末轴只用于优先排序；由全臂求解整段运动，禁止直接修改关节或夹持状态。
     wrist_name = runtime.robot_metadata['joint_groups']['right'][-1]
@@ -602,6 +606,83 @@ def insert_candidate_families(runtime, world_bowl, tcp_bowl, *,
     for direction in (preferred_sign, -preferred_sign):
         turn_tcp = held_turn_tcp(world_bowl, tcp_bowl, direction * 45.)
         candidate_families.extend({**family, 'held_turn': turn_tcp} for family in original_families)
+    def additional_families():
+        # 碗口绕世界竖直轴转向可改变末端 IK，而不改变进炉直线或碗口倾角。
+        # 在炉口正向和机器人基座到碗目标的径向之间分两步偏转，并核对另一侧。
+        # 偏转保持腕部在炉口半空间；每个姿态重算贴底高度、腕部净空和撤离路径。
+        arm_root = runtime.data.body(runtime.robot_metadata['group_root_bodies']['right'])
+        radial = nominal_object_goal[:2, 3] - arm_root.xpos[:2]
+        heading_delta = np.rad2deg(np.arctan2(
+            inward[0] * radial[1] - inward[1] * radial[0], np.dot(inward[:2], radial)))
+        angle = np.copysign(np.clip(abs(heading_delta), 25., 60.), heading_delta)
+        levels = sorted({0, len(nominal_families) // 2, len(nominal_families) - 1})
+        for yaw_offset in (angle / 2, angle, -angle / 2, -angle):
+            yaw_rotation = Rotation.from_euler('z', yaw_offset, degrees=True).as_matrix()
+            turned = []
+            for level in levels:
+                reference = nominal_families[level]
+                goal = reference['object_goal'].copy()
+                goal[:3, :3] = yaw_rotation @ goal[:3, :3]
+                goal[2, 3] = (runtime.data.geom_xpos[turntable][2] + turn_half_height
+                              - lowest_collision_offset(goal[:3, :3]) + .002)
+                targets = object_relative_insert_targets(goal, tcp_bowl, inward)
+                targets = rotate_retreat_keyposes(targets, {
+                    'retreat_1': retreat_rotation, 'retreat_2': retreat_rotation})
+                turned.append({
+                    'object_goal': goal, 'targets': targets,
+                    'orientation_policy': {**reference['orientation_policy'],
+                        'terminal_yaw_offset_deg': float(yaw_offset),
+                        'arm_radial_heading_delta_deg': float(heading_delta)},
+                })
+            yield from add_clearance_variants(turned)
+
+        # 转盘支撑的是区域；耗尽中心线目标后，可向肩侧平移碗心而保持进炉直线。
+        side = np.cross(np.array([0., 0., 1.]), inward)
+        side /= np.linalg.norm(side)
+        shoulder = runtime.data.body("right_link_1").xpos
+        if np.dot(side, shoulder - nominal_object_goal[:3, 3]) < 0:
+            side = -side
+        from scipy.spatial import ConvexHull
+        model = runtime.model
+        mesh = int(model.geom_dataid[turntable])
+        if mesh < 0:
+            return
+        offset, count = model.mesh_vertadr[mesh], model.mesh_vertnum[mesh]
+        vertices = model.mesh_vert[offset:offset + count] @ turn_rotation.T + runtime.data.geom_xpos[turntable]
+        support_edges = ConvexHull(vertices[:, :2]).equations
+        translated = []
+        for family in nominal_families:
+            goal = family["object_goal"].copy()
+            probe = runtime.copy_data()
+            adr = runtime.model.joint("bowl_free").qposadr[0]
+            probe.qpos[adr:adr+3] = goal[:3, 3]
+            mujoco.mju_mat2Quat(probe.qpos[adr+3:adr+7], goal[:3, :3].ravel())
+            mujoco.mj_forward(runtime.model, probe)
+            cavity = cavity_footprint_margins(runtime.model, probe, geoms)
+            cavity_room = cavity["axis_minimum_margin_m"][1 - cavity["front_axis"]]
+            bottom = runtime.model.geom("bowl_bottom").id
+            radius = float(runtime.model.geom_size[bottom, 0])
+            # 转盘是轴向经过重排的 mesh；从世界平面投影取支撑边界。
+            # 面方程的法线已单位化，向内收缩碗底半径和既有支撑余量。
+            consumed = support_edges[:, :2] @ probe.geom_xpos[bottom, :2] + support_edges[:, 2]
+            slope = support_edges[:, :2] @ side[:2]
+            room = -consumed - radius - retreat_clearance_margin_m
+            if np.any(room < 0.) or not np.any(slope > 1e-8):
+                continue
+            support_room = float(np.min(room[slope > 1e-8] / slope[slope > 1e-8]))
+            shift = min(cavity_room - retreat_clearance_margin_m, support_room)
+            if shift <= 0.:
+                continue
+            goal[:3, 3] += side * shift
+            targets = object_relative_insert_targets(goal, tcp_bowl, inward)
+            targets = rotate_retreat_keyposes(targets, {
+                "retreat_1": retreat_rotation, "retreat_2": retreat_rotation})
+            translated.append({"object_goal": goal, "targets": targets,
+                "orientation_policy": {**family["orientation_policy"], "lateral_shift_m": float(shift),
+                                       "lateral_direction_world": side.tolist()}})
+        yield from add_clearance_variants(translated)
+
+    candidate_families.extend(additional_families())
     if not candidate_families:
         raise RuntimeError('插入姿态候选生成结果为空')
     return candidate_families
@@ -770,6 +851,28 @@ def actual_bowl_extract_targets(
         "pad_pivot_tcp_m": pivot.tolist(),
         "pose_source": "online_actual_bowl_pose",
     }
+
+def shoulder_side_extract_targets(bowl, tcp, pad_center, inward, shoulder):
+    """从炉口与右肩的角平分线斜向接近；维持外侧预备点的炉口法向退距。"""
+    axis = np.asarray(inward, dtype=float)
+    toward = np.asarray(bowl[:3, 3]) - np.asarray(shoulder)
+    toward[2] = 0.
+    norm = np.linalg.norm(toward)
+    if norm < 1e-8 or np.dot(toward, axis) <= 0.:
+        return None
+    direction = axis + toward / norm
+    direction /= np.linalg.norm(direction)
+    targets, details = actual_bowl_extract_targets(bowl, tcp, pad_center, direction)
+    delta = targets["pre_extract_1"][:3, 3] - targets["pre_extract_2"][:3, 3]
+    targets["pre_extract_1"][:3, 3] = targets["pre_extract_2"][:3, 3] + delta / np.dot(direction, axis)
+    details.update(target_policy="shoulder_side_cavity_rim",
+                   microwave_inward_world=axis.tolist(), shoulder_world=np.asarray(shoulder).tolist())
+    axial, axial_details = actual_bowl_extract_targets(bowl, tcp, pad_center, axis)
+    depth = np.dot(axial["pre_extract_2"][:3, 3] - axial["pre_extract_1"][:3, 3], axis)
+    axial["pre_extract_1"][:3, 3] = axial["pre_extract_2"][:3, 3] - toward * depth / np.dot(toward, axis)
+    axial_details.update(target_policy="shoulder_side_entry_axial_grasp",
+                         microwave_inward_world=axis.tolist(), shoulder_world=np.asarray(shoulder).tolist())
+    return [(targets, details), (axial, axial_details)]
 
 def actual_hold_retreat_targets(tcp_world, inward_world) -> dict[str, np.ndarray]:
     """先小幅抬离转盘，再保持实际夹持姿态完全退到炉口外。"""

@@ -138,6 +138,9 @@ class RealworldRunDiagnostics:
         self._playback_trajectories = {}
         self._progress_sequence = 0
         self._progress_started = time.monotonic()
+        from .failure_archive import FailureArchive
+        self.failure_archive = FailureArchive(self.root)
+        self._terminal_report = None
         from .curobo_log_policy import FailureOnlyCuroboLogs
         self.curobo_logs = FailureOnlyCuroboLogs(self) if failure_only else None
 
@@ -186,6 +189,8 @@ class RealworldRunDiagnostics:
             write_json(self.root / "diagnostic_manifest.json", dict(schema_version=1,
                 options=self.options, metadata=self.metadata,
                 initial_scene_ref="initial_scene/manifest.json", events_ref="events.jsonl",
+                error_contract="gene_agent.sim_real_failure.v1", summary_ref="summary.json",
+                failure_index_ref="failure_index.json", request_failures_ref="request_failures.jsonl",
                 planned_trajectory_dir="planned_trajectories",
                 code_identity_ref='code_identity.json', progress_ref='progress.jsonl',
                 scene_viewer=dict(entrypoint="tools/viewers/view_realworld_scene.py",
@@ -307,7 +312,20 @@ class RealworldRunDiagnostics:
         """在 planner 释放前按操作终态决定是否落盘详细 cuRobo 证据。"""
         if self.curobo_logs is not None:
             self.curobo_logs.finish(report)
+        # 已完成的报告只供旁路读取，不复制可能带执行对象的策略状态。
+        self._terminal_report = report
         return report
+
+    def record_request_failure(self, request, result, *, source_ref=None, request_ref=None, full=False):
+        """轻量请求失败始终保存；反馈异常不改写 planner 或 Skill 返回值。"""
+        if result.success:
+            return None
+        try:
+            return self.failure_archive.record(request, result, source_ref=source_ref,
+                                               request_ref=request_ref, full=full)
+        except Exception as error:
+            self.record_error("normalized_failure", error)
+            return None
 
     def record_error(self, scope, error):
         self.errors.append(dict(scope=scope, error=f"{type(error).__name__}: {error}"))
@@ -392,6 +410,10 @@ class RealworldRunDiagnostics:
             self.record_trajectory(request, result)
             value = result.to_dict()
             identity = f"{call_id}_{index:04d}"
+            if not result.success:
+                value["error_report_ref"] = self.record_request_failure(
+                    request, result, source_ref=f"motion_results/{identity}.json",
+                    request_ref=str(replay_ref) if replay_ref else None, full=True)
             ref = write_json(self.root / "motion_results" / f"{identity}.json", value)
             result_refs.append(str(ref.relative_to(self.root)))
             event = dict(schema_version=1, episode_id=self.root.name,
@@ -411,6 +433,7 @@ class RealworldRunDiagnostics:
                     if Path(replay_ref).is_relative_to(self.root) else str(replay_ref)) if replay_ref else None),
                 success=result.success, duration_s=result.duration_s,
                 duration_scope="backend_method_only",
+                error_report_ref=value.get("error_report_ref"),
                 runtime_timing_event_id=result.metrics.get("runtime_timing_event_id"))
             if not result.success:
                 try:
@@ -469,7 +492,8 @@ class RealworldRunDiagnostics:
         if error is not None:
             try:
                 write_json(self.root / "diagnostic_exception.json", dict(
-                    error=f"{typ.__name__}: {error}", traceback="".join(traceback.format_exception(typ, error, tb))))
+                    error=f"{typ.__name__}: {error}", exception_type=typ.__name__,
+                    traceback="".join(traceback.format_exception(typ, error, tb))))
             except Exception as recording_error:
                 self.record_error("exception_recording", recording_error)
         try:
@@ -481,6 +505,10 @@ class RealworldRunDiagnostics:
             self.record_error("archive_inputs", recording_error)
         self.archive.manifest["recording_errors"] = list(self.errors)
         for scope, finalize in (("archive_manifest", self.archive.save),
+                                ("normalized_failures", lambda: self.failure_archive.finish(
+                                    self._terminal_report, exception=(
+                                        {"error": f"{typ.__name__}: {error}", "type": typ.__name__}
+                                        if error is not None else None))),
                                 ("failure_summary", lambda: write_realworld_summary(self.root, compact=self.curobo_logs is not None))):
             try:
                 finalize()
@@ -594,6 +622,15 @@ def inspect_realworld_run(root, *, candidate=None, stage=None):
 def write_realworld_summary(root, *, compact=False):
     root = Path(root)
     payload = inspect_realworld_run(root)
+    index_path = root / "failure_index.json"
+    if index_path.is_file():
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        payload["error_contract"] = index["contract"]
+        payload["failure_index_ref"] = "failure_index.json"
+        payload["primary_error_id"] = index["primary_error_id"]
+        summary_path = root / "summary.json"
+        if summary_path.is_file():
+            payload["failure"] = json.loads(summary_path.read_text(encoding="utf-8")).get("failure")
     events = payload["events"]
     if compact:
         unique_failures = {}

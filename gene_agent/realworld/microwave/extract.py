@@ -210,19 +210,9 @@ def run_observed_bowl_extract(
                         return stop("pre_extract_1", "extract_prefix_planning_failed",
                                     "原取碗 Skill 前缀没有完整可执行轨迹")
                     targets = prefix["targets"]
-                planned = ({"success": True, "stage": prefix["pre_extract_1_stage"],
-                            "stage_collision_snapshot_sha256": scene["snapshot"]["snapshot_sha256"]}
-                           if index == 0 else plan_observed_bowl_extract_motion_stage(
-                               scene, targets, stage_name=name,
-                               microwave_frame_alignment=microwave_frame_alignment,
-                               planner_pool=planner_pool,
-                               output_dir=output / f"stage_{index:02d}_{name}",
-                               max_microwave_translation_m=max_microwave_translation_m,
-                               max_microwave_rotation_rad=max_microwave_rotation_rad,
-                               max_bowl_translation_m=max_bowl_translation_m,
-                               max_bowl_rotation_rad=max_bowl_rotation_rad,
-                               seed=seed,
-                           ))
+                selected_stage = prefix[name + "_stage"]
+                planned = {"success": True, "stage": selected_stage,
+                           "stage_collision_snapshot_sha256": selected_stage.request.scene.snapshot_sha256}
                 if index > 0 and execute:
                     path = _check(
                         check_contact_path, scene, planned, ask_manual=ask_manual,

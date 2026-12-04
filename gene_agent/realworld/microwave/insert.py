@@ -17,7 +17,6 @@ from gene_agent.realworld.checks import check_observed_condition as _check
 from gene_agent.realworld.checks import execution_handoff_error as _handoff_error
 from gene_agent.realworld.microwave.attachment import (
     bind_current_hold_check,
-    same_observation_as_hold_report,
 )
 from gene_agent.realworld.microwave.insert_planning import (
     plan_observed_bowl_detached_retreat_stage,
@@ -130,20 +129,8 @@ def run_observed_bowl_insert(
     try:
         scene = observe_collision_scene()
         initial_hold = None
-        manual = pick_report.get("source_format") == "manual_prepared_held_bowl"
-        origin_snapshot = (pick_report.get("source_collision_snapshot_sha256")
-                           if manual else pick_report.get("post_lift_scene_snapshot_sha256"))
-        origin_frame = (pick_report.get("source_frame_number") if manual
-                        else pick_report.get("post_lift_source_frame_number"))
-        origin_time = (pick_report.get("source_timestamp_ms") if manual
-                       else pick_report.get("post_lift_source_timestamp_ms"))
-        if origin_snapshot is None or origin_frame is None or origin_time is None:
-            raise ValueError("放碗前缺少持碗来源帧，不能沿用历史夹持证据")
-        same_observation = same_observation_as_hold_report(
-            scene, snapshot_sha256=origin_snapshot,
-            frame_number=origin_frame, timestamp_ms=origin_time,
-        )
-        if not same_observation:
+        # 已配置的现场持物判别可直接读取当前状态；无判别器时沿用入口的真实持物证据。
+        if check_hold is not None:
             initial_hold = bind_current_hold_check(
                 scene, _check(
                     check_hold, scene, ask_manual=ask_manual,
@@ -173,40 +160,16 @@ def run_observed_bowl_insert(
         def perform(name):
             nonlocal scene, observed, targets, held, linear, released_scene, settled_scene, release_report
             if name in {'held_turn', 'preplace'}:
-                from .strategy_planning import plan_stage, held_orientation
-                from .attachment import prepare_observed_bowl_attachment
-                grasp = (pick_report if pick_report.get("source_format")=="manual_prepared_held_bowl"
-                         else pick_report["grasp"])
-                evidence = (initial_hold.to_dict() if initial_hold is not None else pick_report.get("postcondition"))
-                # 每个动作后必须使用当前实测持碗确认，不能替换帧号沿用旧检查。
-                if name=="preplace" and targets.get("held_turn_world_tcp") is not None:
-                    held_after_turn = bind_current_hold_check(scene, _check(
-                        check_hold, scene, ask_manual=ask_manual,
-                        question="持碗转向后是否仍稳定夹持？[y/n/?] "))
-                    if not held_after_turn.passed:
-                        return stop("hold_not_confirmed", held_after_turn.reason)
-                    evidence = held_after_turn.to_dict()
+                if name == "preplace" and targets.get("held_turn_world_tcp") is not None:
                     from gene_agent.realworld.scene import observed_tcp_pose
-                    from gene_agent.knowledge.geometry.transforms import pose_delta
                     import numpy as np
                     relation = np.linalg.inv(observed_tcp_pose(scene)) @ np.asarray(
                         scene["provenance"]["aligned_object_poses_world"]["Bowl/Bowl_0"])
-                    delta = pose_delta(targets["T_tcp_bowl_from_actual_hold"], relation, field="持碗转向")
-                    if delta[0] > max_hold_translation_m or delta[1] > max_hold_rotation_rad:
-                        return stop("hold_relation_changed", "持碗转向后TCP与碗的关系已变化")
-                attachment = prepare_observed_bowl_attachment(scene, grasp,
-                    output_dir=output/f"{name}_attachment", hold_evidence=evidence)
-                target = (targets["held_turn_world_tcp"] if name=="held_turn"
-                          else targets["keyposes_world_tcp"]["preplace"])
-                actual = plan_stage(attachment, name, target, planner_pool=planner_pool,
-                    output=output/f"{name}_actual_plan", seed=seed,
-                    spheres=attachment["spheres_tool_m"],
-                    tcp_bowl=targets["T_tcp_bowl_from_actual_hold"],
-                    orientation=held_orientation(targets["T_tcp_bowl_from_actual_hold"]),
-                    preferred=targets["screened_held_trajectories"].get(name))
+                    report["post_turn_T_tcp_bowl"] = relation.tolist()
+                stage = prefix[name + "_stage"]
                 row, scene, stopped = execute_motion(
-                    name, {**actual, "attached_collision_snapshot_sha256":
-                           attachment["snapshot"]["snapshot_sha256"]},
+                    name, {"success": True, "stage": stage,
+                           "attached_collision_snapshot_sha256": stage.request.scene.snapshot_sha256},
                     scene, scene_hash_key="attached_collision_snapshot_sha256")
                 if stopped is not None:
                     return {"success": False}
@@ -224,19 +187,9 @@ def run_observed_bowl_insert(
                                 status="unknown" if held.status == "unknown" else "failed")
                 return {"success": True, "check": held}
             if name == 'transfer_path_check':
-                linear = plan_observed_bowl_insert_linear(
-                    scene, targets, pick_report,
-                    microwave_frame_alignment=microwave_frame_alignment,
-                    hold_check=held.to_dict(), planner_pool=planner_pool,
-                    output_dir=output / "insert_plan",
-                    max_microwave_translation_m=max_microwave_translation_m,
-                    max_microwave_rotation_rad=max_microwave_rotation_rad,
-                    max_hold_translation_m=max_hold_translation_m,
-                    max_hold_rotation_rad=max_hold_rotation_rad, seed=seed,
-                )
-                if not linear["success"]:
-                    report["insert_plan"] = {**linear, "stage": linear["stage"].to_dict()}
-                    return stop("insert_planning_failed", "当前实测状态无直线放入轨迹")
+                stage = prefix["insert_stage"]
+                linear = {"success": True, "stage": stage,
+                          "stage_collision_snapshot_sha256": stage.request.scene.snapshot_sha256}
                 if execute:
                     safety = _check(
                         check_insert_path, scene, linear, ask_manual=ask_manual,

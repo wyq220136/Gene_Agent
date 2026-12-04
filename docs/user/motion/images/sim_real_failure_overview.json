@@ -1,0 +1,39 @@
+{
+  "source": "viser_reconstruction",
+  "recorded_at_unix_ms": 1796314873802.564,
+  "image": "sim_real_failure_overview.png",
+  "active_panel": "7 · 失败目标 / IK 候选（未执行）",
+  "camera": {
+    "position": [
+      0.9144465118700815,
+      -0.25748813773305157,
+      0.5874583134409922
+    ],
+    "wxyz": [
+      -0.48901129030449264,
+      0.7838503355539302,
+      0.3246814398571394,
+      -0.20255510859768763
+    ],
+    "fov": 0.85
+  },
+  "source_run": "/data1/yuquan/Gene_agent/runs/tmp/sim_real_error_alignment_20261203/real_source/task1_plan_20261203_190021",
+  "source_frame_number": 90633,
+  "base_scene_snapshot_sha256": "9e7136ab1a2f6f7ce48c0604866a9cb50a545a1f76fb8e07c4b58ccab6370199",
+  "claim": "保存状态的浏览器渲染；不是现场相机照片或连续真实执行视频",
+  "camera_view": "overview",
+  "failure_phase": "handle_pull/02_grasp",
+  "result_ref": "open_door_first/handle_pull/macro_plans/pull/02/plan.json",
+  "error_id": "1bce8020e33be1f5cd3d",
+  "candidate_displayed": true,
+  "failure_snapshot_sha256": "b7dd6b30a3df8630aae22ca90a897937c04e6685af931f1872e2d4020f0fe3b7",
+  "rendered_qpos_snapshot_sha256": "b7dd6b30a3df8630aae22ca90a897937c04e6685af931f1872e2d4020f0fe3b7",
+  "source_frame_snapshot_sha256": "9e7136ab1a2f6f7ce48c0604866a9cb50a545a1f76fb8e07c4b58ccab6370199",
+  "overlay": [
+    "VISER SAVED-STATE RECONSTRUCTION | NOT A PHYSICAL CAMERA",
+    "handle_pull/02_grasp | IK CANDIDATE NOT EXECUTED | FK error 27.2 mm"
+  ],
+  "original_capture_name": "20261204_002113_8729e005.png",
+  "source_archive": "task.tar(18).gz",
+  "source_archive_sha256": "81341b7c67fa78ad3f8cbe32726ac922dccdcbbc63db9c1a7fd1591eb9fdb28c"
+}

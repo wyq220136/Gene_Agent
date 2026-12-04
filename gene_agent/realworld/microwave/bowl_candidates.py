@@ -15,7 +15,7 @@ from gene_agent.tasks.policies.microwave_task.planning.grasp import legacy_bowl_
 PROFILE_PATH = Path(__file__).resolve().parents[3] / "data/task_1/realworld/pick_bowl.json"
 
 
-def observed_bowl_candidates(collision_scene, bowl_pose_world, *, pose_source):
+def observed_bowl_candidates(collision_scene, bowl_pose_world, *, pose_source, shoulder_world=None):
     """先在 SDK frame 生成、排序和限高，再统一变换到规划 world。
 
     AffordToolAct 仅偏好 SDK -X、其次 -Y，不删除背侧/近竖直候选。
@@ -67,12 +67,34 @@ def observed_bowl_candidates(collision_scene, bowl_pose_world, *, pose_source):
         values = np.asarray(parameters[key], dtype=float)
         if values.ndim != 1 or not len(values) or not np.isfinite(values).all():
             raise ValueError(f"真机 Bowl {key} 必须是一维非空有限列表")
+    bank = "afford"
+    if shoulder_world is not None:
+        from gene_agent.knowledge import bowl_azimuth_for_world_approach
+        shoulder_sdk = sdk_world[:3, :3] @ np.asarray(shoulder_world) + sdk_world[:3, 3]
+        direction = sdk_bowl[:3, 3] - shoulder_sdk
+        tilted = [v for v in parameters["tip_y_rad"] if 0 < abs(v) < np.pi / 2]
+        if not tilted or np.linalg.norm(direction) < 1e-9:
+            return (), {}
+        try:
+            anchor, _ = bowl_azimuth_for_world_approach(sdk_bowl, direction, tip_y_rad=tilted[0])
+        except ValueError as error:
+            if "没有唯一的环侧方位" in str(error):
+                return (), {}
+            raise
+        # 去掉与原网格重合的方位；完整环已包含肩侧和对侧，不重复筛选同一目标。
+        angles = np.asarray(parameters["azimuths_rad"])
+        shifted = np.mod(anchor + angles, 2 * np.pi)
+        unique = [v for v in shifted if not np.any(np.abs(np.angle(np.exp(1j*(v-angles)))) < 1e-10)]
+        if not unique:
+            return (), {}
+        parameters["azimuths_rad"] = unique
+        bank = "shoulder"
     generated = []
     for index, depth in enumerate(depths):
         for candidate in bowl_grasp_candidates(
             sdk_bowl, parameters={**parameters, "depth_m": float(depth)}, pose_source=pose_source,
         ):
-            generated.append({**candidate, "candidate_id": f"real_d{index:02d}_{candidate['candidate_id']}"})
+            generated.append({**candidate, "candidate_id": f"{'real' if bank == 'afford' else 'shoulder'}_d{index:02d}_{candidate['candidate_id']}"})
     # 共享旧排序直接用 TCP 位置，和 AffordToolAct 相同；不传仿真 tilt_pivot override。
     ordered = legacy_bowl_proposals(generated, object_pose_world=sdk_bowl)
     by_id = {item["candidate_id"]: item for item in generated}
@@ -100,7 +122,7 @@ def observed_bowl_candidates(collision_scene, bowl_pose_world, *, pose_source):
                             "table_height_at_candidate_sdk_m": local_table_height,
                             "table_clamp_delta_sdk_z_m": float(target[2, 3] - original[2, 3])})
     return tuple(candidates), {
-        "pose_table_consistency": pose_consistency,
+        "pose_table_consistency": pose_consistency, "candidate_bank": bank,
         "source": profile["source"], "profile_path": str(PROFILE_PATH),
         "profile_sha256": hashlib.sha256(raw).hexdigest(),
         "depths_m": depths.tolist(), **parameters, "parameter_frame": "right_sdk_base",

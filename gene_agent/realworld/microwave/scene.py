@@ -16,7 +16,8 @@ import numpy as np
 
 from gene_agent.knowledge.geometry import validate_pose
 from gene_agent.motion.curobo.scene import export_collision_scene
-from gene_agent.realworld.perception import ObservedScene
+from gene_agent.realworld.perception import (ObservedScene, elapsed_seconds,
+                                            recorded_timestamp, usable_timestamp)
 from gene_agent.realworld.gripper_state import endpoint_overrides, retained_width_source
 from gene_agent.realworld.pose_tracking import (
     capture_frozen_scene_frame,
@@ -129,9 +130,9 @@ def build_observed_collision_scene(
             T_perception_object_scene_asset=current_alignment,
         )
         source = microwave_root_anchor.get("source")
-        verified_at = float(microwave_root_anchor["verified_at_unix_ms"])
-        if not isinstance(source, str) or not source.strip() or not math.isfinite(verified_at):
-            raise ValueError("微波炉本体锚点须有有效现场核对时间和来源")
+        verified_at = recorded_timestamp(microwave_root_anchor.get("verified_at_unix_ms"))
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("微波炉本体锚点须有现场来源")
         anchor_pose = validate_pose(
             microwave_root_anchor["T_world_scene_asset"],
             field_name="T_world_microwave_stationary_anchor",
@@ -377,14 +378,6 @@ def build_live_microwave_collision_scene(
 
     now_ms = time.time() * 1000.
 
-    def validate_timestamp(timestamp_ms: float, name: str) -> None:
-        value = float(timestamp_ms)
-        if not math.isfinite(value) or value < 0:
-            raise ValueError(f"{name} 时间无效")
-
-
-    # 本轮新采集的物体/门角只记录帧龄，不因模型计算耗时拒绝。
-    validate_timestamp(observed.timestamp_ms, "物体同帧 pose ")
     joint_limits = microwave_articulated_joint_limits()
     checked_angles = {}
     for key, title in required_angles:
@@ -396,10 +389,9 @@ def build_live_microwave_collision_scene(
         lower, upper = joint_limits[key]
         if not lower - 1e-6 <= angle <= upper + 1e-6:
             raise ValueError(f"{title}规划角超出当前微波炉资产关节限位 [{lower}, {upper}] rad")
-        validate_timestamp(reading["observed_at_unix_ms"], title)
         checked_angles[key] = {
             "angle_rad": angle,
-            "observed_at_unix_ms": float(reading["observed_at_unix_ms"]),
+            "observed_at_unix_ms": recorded_timestamp(reading.get("observed_at_unix_ms")),
             "source": source,
         }
         if key in retained_angles:
@@ -468,15 +460,11 @@ def build_live_microwave_collision_scene(
                    "started_monotonic_s": started_mono, "ended_monotonic_s": time.monotonic()}
                   if sample is None else {key: sample[key] for key in (
                       "started_at_unix_ms", "sampled_at_unix_ms", "started_monotonic_s", "ended_monotonic_s")})
-        if (not all(math.isfinite(float(v)) for v in stamps.values())
-                or stamps["sampled_at_unix_ms"] < stamps["started_at_unix_ms"]
-                or stamps["started_monotonic_s"] > time.monotonic()
-                or stamps["ended_monotonic_s"] < stamps["started_monotonic_s"]):
-            raise ValueError(f"{group} 机器人采样时间无效")
         if sample is not None and sample["width_source"] != source:
             raise ValueError("夹爪并行采样来源与本次复用声明不一致")
-        sample_times[group] = stamps
-    sampled_at_ms = max(row["sampled_at_unix_ms"] for row in sample_times.values())
+        sample_times[group] = {key: recorded_timestamp(value) for key, value in stamps.items()}
+    ends = [usable_timestamp(row["sampled_at_unix_ms"]) for row in sample_times.values()]
+    sampled_at_ms = max(ends) if None not in ends else None
 
     result = build_observed_collision_scene(
         observed, **dict(scene_parameters),
@@ -503,8 +491,8 @@ def build_live_microwave_collision_scene(
         "freshness_check": "fresh_input_age_record_only",
         "robot_sample_age_policy": "record_only",
         "export_age_policy": "record_only",
-        "object_age_at_input_s": (now_ms - observed.timestamp_ms) / 1000.,
-        "object_age_at_export_s": (completed_at_ms - observed.timestamp_ms) / 1000.,
+        "object_age_at_input_s": elapsed_seconds(observed.timestamp_ms, now_ms),
+        "object_age_at_export_s": elapsed_seconds(observed.timestamp_ms, completed_at_ms),
         "robot_sampled_at_unix_ms": sampled_at_ms,
         "robot_sample_times": sample_times,
         "state_sampling_mode": "parallel_with_vision" if robot_samples is not None else "serial",
@@ -559,11 +547,9 @@ def make_live_microwave_observer(
     base = Path(output_dir).expanduser().resolve()
     sequence = count()
 
-    def observe(*, gripper_width_overrides: Mapping[str, float] | None = None, _bootstrap_retry=False) -> dict:
-        gripper_width_overrides = endpoint_overrides(grippers, gripper_width_overrides)
-        folder = base / f"{next(sequence):04d}"
-        if operation_perception is not None:
-            operation_perception.prepare_capture()
+    last_camera_observation = None
+
+    def capture_for_scene(folder):
         capture = capture_frozen_scene_frame(
             output_dir=folder / "capture", endpoint=camera_endpoint,
             expected_serial=expected_serial,
@@ -583,12 +569,24 @@ def make_live_microwave_observer(
             camera_record = json.loads((capture / "camera.json").read_text(encoding="utf-8"))
             with Image.open(capture / "depth.png") as depth:
                 check_capture_camera(camera_record, camera_calibration, (depth.height, depth.width))
+        return capture
+
+    def observe(*, gripper_width_overrides: Mapping[str, float] | None = None, _bootstrap_retry=False) -> dict:
+        nonlocal last_camera_observation
+        gripper_width_overrides = endpoint_overrides(grippers, gripper_width_overrides)
+        folder = base / f"{next(sequence):04d}"
+        if operation_perception is not None:
+            operation_perception.prepare_capture()
+        selected_sessions = (sessions if operation_perception is None else
+                             operation_perception.selected_sessions(sessions))
+        reuse_camera = (operation_perception is not None and not selected_sessions
+                        and last_camera_observation is not None)
+        folder.mkdir(parents=True, exist_ok=True)
+        capture = None if reuse_camera else capture_for_scene(folder)
         from contextlib import nullcontext
         # 相机帧冻结后启动设备采样；与 Pose HTTP 等待重叠，且不共享 cuRobo。
         with (state_sampler.sample(gripper_width_overrides) if state_sampler is not None
               else nullcontext(None)) as pending:
-            selected_sessions = (sessions if operation_perception is None else
-                                 operation_perception.selected_sessions(sessions))
             if selected_sessions:
                 reasons = getattr(operation_perception, "pending_reasons", {})
                 # 首次使用仍沿用准备阶段的跟踪会话；只在交互后的关键判定点
@@ -620,13 +618,16 @@ def make_live_microwave_observer(
                     if pending is not None:
                         pending.result()
                     return observe(gripper_width_overrides=gripper_width_overrides, _bootstrap_retry=True)
+            elif reuse_camera:
+                observed = last_camera_observation
             else:
                 record = json.loads((capture / "camera.json").read_text(encoding="utf-8"))
                 observed = ObservedScene(
                     side, camera_id, int(record["frame_number"]),
-                    float(record["captured_at_unix_ms"]), np.asarray(T_sdk_camera),
+                    recorded_timestamp(record.get("captured_at_unix_ms")), np.asarray(T_sdk_camera),
                     {}, {"camera": str(capture / "camera.json")}, True,
                 )
+            camera_observation = observed
             scoped_anchor = None
             from .live_perception import HandleOrbitError
             from .operation_perception import KeyframeStateError
@@ -643,6 +644,11 @@ def make_live_microwave_observer(
                         robots[static["active_group"]].read_joint_state().positions_rad)
                         if samples is None else samples[static["active_group"]]["tcp_pose_sdk"])
                     observed, angles, scoped_anchor = operation_perception.consume(observed, tcp_pose_sdk=sdk_tcp, capture_dir=capture)
+                    if observed.perception_refresh is not None:
+                        observed = replace(observed, perception_refresh={
+                            **observed.perception_refresh,
+                            "camera_sample_mode": "retained" if reuse_camera else "acquired",
+                        })
             except (HandleOrbitError, KeyframeStateError) as error:
                 if isinstance(error, KeyframeStateError):
                     diagnostics_path = folder / "object_state_diagnostics.json"
@@ -669,7 +675,7 @@ def make_live_microwave_observer(
                       microwave_root_anchor_reader(observed))
             if observation_filter is not None:
                 observed = observation_filter(observed)
-            return build_live_microwave_collision_scene(
+            result = build_live_microwave_collision_scene(
                 observed=observed, robots=robots, grippers=grippers,
                 angles=angles, scene_parameters={**static, "output_dir": folder / "scene"},
                 max_age_s=max_age_s, microwave_pose_mesh_path=microwave_pose_mesh_path,
@@ -678,6 +684,12 @@ def make_live_microwave_observer(
                 gripper_width_overrides=gripper_width_overrides,
                 robot_samples=None if pending is None else pending.result(),
             )
+
+            if operation_perception is not None and not reuse_camera:
+                # 只复用相机来源。对象由操作策略决定是否重测，SDK 每轮照常采样。
+                last_camera_observation = replace(camera_observation, object_poses_sdk={},
+                    sources={k: v for k, v in camera_observation.sources.items() if k == "camera"})
+            return result
 
     if operation_perception is not None:
         observe.begin_operation = operation_perception.begin_operation

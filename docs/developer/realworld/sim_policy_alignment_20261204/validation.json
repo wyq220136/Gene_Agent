@@ -1,0 +1,60 @@
+{
+  "scope": "Offline source/geometry/contract and actual GPU integration only; no robot execution.",
+  "realworld_suite": {
+    "tests": 649,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "source_unchanged_during_final_suite": true,
+  "gpu_cases": [
+    {
+      "case": "nearby_pose",
+      "success": true,
+      "backend": "curobo",
+      "wall_s": 14.325409811921418
+    },
+    {
+      "case": "nearby_linear",
+      "success": true,
+      "backend": "curobo",
+      "wall_s": 0.5412631670478731
+    },
+    {
+      "case": "unreachable_target",
+      "success": false,
+      "backend": "curobo",
+      "wall_s": 20.01141806389205
+    }
+  ],
+  "corridor_cases": [
+    {
+      "case": "nearby_pose",
+      "success": true,
+      "backend": "curobo",
+      "wall_s": 14.034893681062385
+    },
+    {
+      "case": "nearby_linear",
+      "success": true,
+      "backend": "curobo",
+      "wall_s": 0.5393763319589198
+    }
+  ],
+  "native_negative_failure_kind": "goal_ik_no_solution",
+  "independent_collision_checks": false,
+  "ordinary_linear_path_limits": null,
+  "hardware_commands": 0,
+  "physical_task_success": "not_tested",
+  "realworld_success_rate": "not_measured",
+  "simulation_runtime_modified": false,
+  "changed_python_files": 46,
+  "review_resolution": {
+    "finding": "Optional goal_state could diverge from dispatched trajectory during release/next-stage prediction.",
+    "resolution": "trajectory_end_state reads actual names and final trajectory sample; bowl/door/knob consumers use it. Pick still reads post-close actual SDK start.",
+    "regression": "Final full suite includes missing/inconsistent goal metadata cases with real FK; original audit finding is retained, not rewritten."
+  },
+  "raw_temporary_outputs_removed": true,
+  "removed_exact_path": "/data1/yuquan/Gene_agent/runs/tmp/sim_policy_alignment_20261204",
+  "completed_at": "2026-12-04T15:50:24.462552"
+}

@@ -201,7 +201,7 @@ def run_observed_bowl_grasp(
         selection = plan_observed_bowl_grasp_stages(
             scene, output_dir=output / "selection", seed=seed,
         )
-        report["selection_ref"] = str(output / "selection/selection.json")
+        report["selection_ref"] = selection.get("selection_ref", str(output / "selection/selection.json"))
         report["selected_candidate_id"] = selection.get("selected_candidate_id")
         if not selection.get("grasp_prefix_planned"):
             report.update(status="failed", first_failure=_grasp_selection_failure(selection))

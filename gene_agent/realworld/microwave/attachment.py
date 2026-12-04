@@ -21,6 +21,7 @@ from gene_agent.motion.curobo.attachment import (
 )
 from gene_agent.motion.curobo.scene import export_collision_scene
 from gene_agent.tasks.checks import CheckResult
+from gene_agent.realworld.perception import usable_timestamp
 
 _BOWL = "Bowl/Bowl_0"
 _SIMULATION_SOURCES = {
@@ -31,7 +32,7 @@ _SIMULATION_SOURCES = {
 
 def same_observation_as_hold_report(
     scene: Mapping, *, snapshot_sha256: str,
-    frame_number: int, timestamp_ms: float,
+    frame_number: int, timestamp_ms: float | str | None, scene_path: str | None = None,
 ) -> bool:
     """区分碰撞状态相同与真正的同一观测帧。
 
@@ -41,13 +42,17 @@ def same_observation_as_hold_report(
     snapshot = scene["snapshot"]
     source = scene["provenance"]
     frame = int(source["source_frame_number"])
-    timestamp = float(source["source_timestamp_ms"])
+    timestamp = usable_timestamp(source.get("source_timestamp_ms"))
     old_frame = int(frame_number)
-    old_timestamp = float(timestamp_ms)
+    old_timestamp = usable_timestamp(timestamp_ms)
     # 只判断能否复用同一持碗证据；其他状态交由现有持碗感知处理，
     # 不再要求帧号/时间递增，也不以同帧表达变化硬退出。
-    return (frame == old_frame and timestamp == old_timestamp
-            and snapshot.get("snapshot_sha256") == snapshot_sha256)
+    if frame != old_frame or snapshot.get("snapshot_sha256") != snapshot_sha256:
+        return False
+    # 每次 observe 单独导出场景，沿用同一图像的 SDK 更新也有独立路径。
+    if scene_path:
+        return scene_path == scene.get("scene_xml_path")
+    return timestamp is not None and timestamp == old_timestamp
 
 
 def bind_current_hold_check(scene: Mapping, check: CheckResult) -> CheckResult:
@@ -108,6 +113,7 @@ def make_manual_held_bowl_report(scene: dict, check: CheckResult) -> dict:
         "source_collision_snapshot_sha256": snapshot["snapshot_sha256"],
         "source_frame_number": source["source_frame_number"],
         "source_timestamp_ms": source["source_timestamp_ms"],
+        "source_observation_scene_path": scene.get("scene_xml_path"),
         "postcondition": check.to_dict(),
         "claim": "人工准备并确认当前持碗；未执行本项目 Pick 或抓取 Skill",
     }
@@ -136,7 +142,8 @@ def validate_manual_held_bowl_report(
     same = same_observation_as_hold_report(
         scene, snapshot_sha256=report["source_collision_snapshot_sha256"],
         frame_number=report["source_frame_number"],
-        timestamp_ms=report["source_timestamp_ms"],
+        timestamp_ms=report.get("source_timestamp_ms"),
+        scene_path=report.get("source_observation_scene_path"),
     )
     if not same and current_hold_check is None:
         raise ValueError("更新后的放碗观测必须重新确认当前仍持碗")

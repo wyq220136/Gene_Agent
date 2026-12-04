@@ -75,17 +75,45 @@ def test_prediction_does_not_retimestamp_or_move_other_arm(observed_scene, tmp_p
     assert scene["snapshot"]["snapshot_sha256"] != original["snapshot"]["snapshot_sha256"]
 
 
-@pytest.mark.parametrize("bad", ["start", "backend", "limit"])
-def test_invalid_motion_cannot_advance_shadow(observed_scene, tmp_path, bad):
+def test_non_curobo_motion_cannot_advance_shadow(observed_scene, tmp_path):
     w = PlanOnlyWorld(observed_scene, tmp_path/"plan", max_start_error_rad=.03)
     before = w.data.qpos.copy()
-    stage = stage_for(w, offset=100. if bad=="limit" else .001,
-                      start_offset=.1 if bad=="start" else 0.,
-                      backend="diagnostic" if bad=="backend" else "curobo")
+    stage = stage_for(w, backend="diagnostic")
     with pytest.raises(ValueError):
         w.motion("bad", stage)
     np.testing.assert_array_equal(w.data.qpos, before)
     assert not w.stages
+
+
+@pytest.mark.parametrize("kind", ["request_start", "trajectory_start", "reported_goal",
+                                  "reported_goal_names", "shadow_limit"])
+def test_preview_numeric_differences_are_diagnostic_not_live_admission(
+        observed_scene, tmp_path, kind):
+    from dataclasses import replace
+    w = PlanOnlyWorld(observed_scene, tmp_path/"plan", max_start_error_rad=.03)
+    stage = stage_for(w, offset=100. if kind == "shadow_limit" else .001,
+                      start_offset=.1 if kind == "trajectory_start" else 0.)
+    if kind == "request_start":
+        stage = replace(stage, request=replace(stage.request, start=JointState(
+            w.names, tuple(q+.001 for q in stage.request.start.positions_rad))))
+    if kind == "reported_goal":
+        stage = replace(stage, result=replace(stage.result, goal_state=JointState(
+            w.names, tuple(q+.001 for q in stage.result.goal_state.positions_rad))))
+    if kind == "reported_goal_names":
+        stage = replace(stage, result=replace(stage.result,
+            goal_state=JointState(("other_group_joint",), (0.,))))
+    w.motion("numeric_diagnostic", stage)
+    row = w.stages[-1]
+    diagnostic = row["details"]["prediction_diagnostics"]
+    assert diagnostic["policy"] == "record_only_not_execution_admission"
+    assert row["execution_forbidden"] is True and row["predicted"] is True
+    np.testing.assert_allclose([w.joint(n) for n in w.names],
+                               stage.result.trajectory.positions_rad[-1])
+    if kind == "request_start": assert diagnostic["request_start_error_rad"] > 1e-6
+    if kind == "trajectory_start": assert diagnostic["trajectory_start_error_rad"] > .03
+    if kind == "reported_goal": assert diagnostic["reported_goal_error_rad"] > 1e-6
+    if kind == "reported_goal_names": assert diagnostic["reported_goal_error_rad"] is None
+    if kind == "shadow_limit": assert diagnostic["shadow_joint_range_exceedances"]
 
 
 def test_planning_assumption_is_rejected_by_real_checks(observed_scene, tmp_path):

@@ -33,9 +33,8 @@ def test_preferred_path_delegates_to_curobo_instead_of_extra_collision_check(lin
     assert result['preferred_trajectory_validation']['collision_postcheck_performed'] is False
 
 
-@pytest.mark.parametrize('skill,expected_moving',[
-    ('push_open',('microwave_door',)),('push_close',())])
-def test_only_open_precontact_allows_remaining_door_contact(tmp_path,monkeypatch,skill,expected_moving):
+@pytest.mark.parametrize('skill',['push_open','push_close'])
+def test_precontact_plans_with_door_panel_in_world(tmp_path,monkeypatch,skill):
     path=tmp_path/'config.json';data=json.dumps({'schema_version':1}).encode();path.write_bytes(data)
     phase=DoorPhase(f'{skill}/00_pre_contact',skill,'pre_contact',np.eye(4),.5,.08,'plan','avoid_door')
     targets={'collision_snapshot_sha256':'source','skill_id':skill,'phases':(phase,),
@@ -45,7 +44,7 @@ def test_only_open_precontact_allows_remaining_door_contact(tmp_path,monkeypatch
     def export(actual,chosen,*,output_dir):
         assert actual is scene
         options=door_stage_collision_options(chosen)
-        assert options['moving_body_names']==expected_moving
+        assert options['moving_body_names']==()
         assert options['disabled_body_names']==()
         raise ExportReached
     monkeypatch.setattr(door_planning,'export_observed_door_stage_scene',export)

@@ -346,9 +346,11 @@ def test_completed_door_resegments_instead_of_tracking_old_closed_pose(prepared_
             'timestamp_ms':time.time()*1000.,'captured_at_unix_ms':time.time()*1000.,
             'intrinsic_matrix':np.eye(3).tolist()}))
         return output_dir
+    sdk_calls = []
     class Sampler:
         @contextmanager
         def sample(self,*a):
+            sdk_calls.append(len(sdk_calls) + 1)
             yield SimpleNamespace(result=lambda:{'right':{'tcp_pose_sdk':np.eye(4)}})
     monkeypatch.setattr(module,'capture_frozen_scene_frame',capture)
     monkeypatch.setattr(module,'build_live_microwave_collision_scene',lambda **kw:kw)
@@ -365,7 +367,14 @@ def test_completed_door_resegments_instead_of_tracking_old_closed_pose(prepared_
     refresh=result['observed'].perception_refresh
     assert refresh['refresh_reasons'][MICROWAVE]=='post_action:open_door/retreat'
     # 同一终态的后续检查继续复用，不重复进入神经感知。
-    assert observer()['observed'].perception_refresh['refreshed_object_ids']==[]
+    reused = observer()['observed']
+    assert reused.perception_refresh['refreshed_object_ids'] == []
+    assert reused.perception_refresh['camera_sample_mode'] == 'retained'
+    assert reused.frame_number == result['observed'].frame_number
+    assert reused.timestamp_ms == result['observed'].timestamp_ms
+    assert reused.sources["camera"] == result["observed"].sources["camera"]
+    assert len(captures) == 1 and sdk_calls == [1, 2]
+    assert not (tmp_path/'observations/0001/capture').exists()
     assert calls==[('stop',record['sessions'][MICROWAVE]),('register',MICROWAVE)]
 
 

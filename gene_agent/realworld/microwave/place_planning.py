@@ -31,7 +31,7 @@ from gene_agent.motion.model import (
     PoseTarget,
 )
 from gene_agent.realworld.microwave.attachment import prepare_observed_bowl_attachment
-from gene_agent.realworld.planning import prepare_plan_only_context
+from gene_agent.realworld.planning import prepare_plan_only_context, trajectory_end_state
 from gene_agent.realworld.scene import observed_tcp_pose as _observed_tcp_pose
 from gene_agent.skills.runtime.planning import SkillContext, SkillStage
 from gene_agent.skills.library.transfer.planning.placement import PlacementTargets, PlaceObjectSkill
@@ -180,16 +180,77 @@ def plan_observed_table_place_prefix(
     if attachment.get("planning_attachment_enabled", True) and len(attachment["spheres_tool_m"]) != 32:
         raise ValueError("旧桌面 Place 的携物碰撞代理必须为 32 球")
 
-    from .strategy_planning import plan_stage, write_report
-    row = plan_stage(attachment, "preplace", targets_report["keyposes_world_tcp"]["preplace"],
-        planner_pool=planner_pool, output=output/"preplace", seed=seed,
-        spheres=attachment["spheres_tool_m"], tcp_bowl=targets_report["T_tcp_bowl_from_actual_hold"],
-        max_tilt_deg=None, max_attempts=5)
-    report = {**row, "stage": row["stage"].to_dict(), "targets": targets_report,
+    from .strategy_planning import plan_stage, strategy_settings, write_report
+
+    tcp_bowl = np.asarray(targets_report["T_tcp_bowl_from_actual_hold"])
+    keyposes = targets_report["keyposes_world_tcp"]
+    goal = np.asarray(targets_report["target_object_pose_world"])
+    place = np.asarray(keyposes["place"])
+    pre_height = keyposes["preplace"][2][3] - place[2, 3]
+    retreat_height = keyposes["retreat"][2][3] - place[2, 3]
+    attempts = []
+    for index, (policy, candidate_goal) in enumerate(_table_goal_candidates(collision_scene, goal)):
+        candidate = PlacementTargets.from_attachment(
+            PoseTarget("world_tcp", candidate_goal @ np.linalg.inv(tcp_bowl)), tcp_bowl,
+            preplace_distance_m=pre_height, retreat_distance_m=retreat_height)
+        folder = output/f"candidate_{index:02d}"
+        stages = {}
+        for name in ("preplace", "place"):
+            row = plan_stage(attachment, name, getattr(candidate, name).matrix,
+                planner_pool=planner_pool, output=folder/name, seed=seed,
+                start=trajectory_end_state(stages["preplace"]) if name == "place" else None,
+                spheres=attachment["spheres_tool_m"], tcp_bowl=tcp_bowl, linear=name == "place",
+                max_tilt_deg=None, max_attempts=5,
+                optimizer_clearance=strategy_settings()["table_object_goal"]["place_optimizer_clearance_m"]
+                    if name == "place" else None)
+            stages[name] = row["stage"]
+            if not row["success"]:
+                break
+        attempts.append({"policy": policy, "stages": {n:s.to_dict() for n,s in stages.items()}})
+        if row["success"]:
+            targets_report["keyposes_world_tcp"] = {
+                n: getattr(candidate, n).matrix.tolist() for n in ("preplace", "place", "retreat")}
+            targets_report["target_object_pose_world"] = candidate_goal.tolist()
+            targets_report["object_goal"].update(desired_bowl_goal=candidate_goal.tolist(), selection=policy)
+            break
+    report = {"success": row["success"], "stage": row["stage"].to_dict(), "targets": targets_report,
+        "stage_collision_snapshot_sha256": attachment["snapshot"]["snapshot_sha256"],
         "attached_collision_snapshot_sha256": attachment["snapshot"]["snapshot_sha256"],
-        "plan": row["stage"].to_dict()}
+        "plan": {"candidate_attempts": attempts}, "planning_wall_s": time.perf_counter()-started}
     write_report(output/"table_plan.json", report)
-    return {**report, "preplace_stage": row["stage"]}
+    return {**report, "preplace_stage": stages.get("preplace"), "place_stage": stages.get("place")}
+
+
+def _table_goal_candidates(scene, goal):
+    """名义直立位姿优先。保持放置中心及高度转向，再考虑实际持碗位置的桌面支撑。"""
+    yield "nominal", goal
+    from scipy.spatial.transform import Rotation
+    for angle in (45., -45., 90., -90., 135., -135., 180.):
+        rotated = goal.copy()
+        rotated[:3, :3] = Rotation.from_euler("z", angle, degrees=True).as_matrix() @ goal[:3, :3]
+        yield f"yaw_{angle:g}", rotated
+
+    from .strategy_planning import frozen_geometry
+    frozen = frozen_geometry(scene)
+    held = np.asarray(scene["provenance"]["aligned_object_poses_world"][_BOWL])
+    projected = goal.copy()
+    projected[:2, 3] = held[:2, 3]
+    axis = held[:3, 0].copy()
+    axis[2] = 0.
+    if np.linalg.norm(axis) < 1e-8:
+        return
+    axis /= np.linalg.norm(axis)
+    up = np.array([0., 0., 1.])
+    projected[:3, :3] = np.column_stack((axis, up, np.cross(axis, up)))
+    # 用碗的几何外接半径约束备用目标中心，下降路径由正式 cuRobo 规划。
+    model = frozen.model
+    body = model.body("bowl").id
+    ids = np.flatnonzero((model.geom_bodyid == body) & ((model.geom_contype | model.geom_conaffinity) != 0))
+    radius = max(np.linalg.norm(model.geom_pos[i][[0, 2]]) + model.geom_rbound[i] for i in ids)
+    table = frozen.data.geom("scene_table")
+    local = table.xmat.reshape(3, 3).T @ (projected[:3, 3] - table.xpos)
+    if np.all(np.abs(local[:2]) + radius <= model.geom("scene_table").size[:2]):
+        yield "actual_hold_column", projected
 
 
 @approved_plan
@@ -331,8 +392,8 @@ def plan_observed_table_detached_retreat(
     result = context["planner"].plan(request)
     if result.request_id != request.request_id or result.operation is not request.operation:
         raise RuntimeError("桌面撤离 planner 返回的请求 ID 或路径类型不一致")
-    if result.success and (result.trajectory is None or result.goal_state is None):
-        raise RuntimeError("成功的桌面撤离缺少连续轨迹或终点关节")
+    if result.success and result.trajectory is None:
+        raise RuntimeError("成功的桌面撤离缺少连续轨迹")
     stage = SkillStage(
         "retreat", "planned" if result.success else "failed",
         target, request, result,

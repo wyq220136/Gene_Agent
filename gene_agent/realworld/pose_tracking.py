@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from pathlib import Path
 import time
 from typing import Mapping
@@ -20,7 +19,8 @@ from gene_agent.knowledge.geometry import validate_pose
 from gene_agent.perception_modules.camera.camera_client import CameraClient
 from gene_agent.perception_modules.interactive_realworld_perception import save_capture
 
-from .perception import _object_pose_path, ObservedScene
+from .perception import (ObservedScene, _object_pose_path, elapsed_seconds,
+                         recorded_timestamp, timestamps_conflict)
 from gene_agent.perception_modules.pose_est.pose_client import PoseSessionMissing
 
 
@@ -34,11 +34,13 @@ def _sha256(path: Path) -> str:
 
 
 class FrozenCaptureSession:
-    """惰性复用相机连接；保留每次采集的哨兵帧，确保运动后获取新曝光。"""
+    """复用相机连接，每次读取并保存设备返回的一帧。"""
     def __init__(self, endpoint, expected_serial):
         self.endpoint, self.expected_serial = endpoint, expected_serial
         self.client = None
         self.closed = False
+        self.last_packet_key = None
+        self.last_captured_at = None
 
     def capture(self):
         if self.closed:
@@ -48,11 +50,8 @@ class FrozenCaptureSession:
                 self.client = CameraClient(self.endpoint)
                 if self.client.info().get("serial") != self.expected_serial:
                     raise ValueError("camera server 设备序列号与指定相机不一致")
-            previous = self.client.get_frame()
             packet = self.client.get_frame()
-            if packet.frame_number <= previous.frame_number:
-                raise ValueError("camera server 没有返回更新的采集帧")
-            if previous.serial != self.expected_serial or packet.serial != self.expected_serial:
+            if packet.serial != self.expected_serial:
                 raise ValueError("采集帧的相机序列号与指定相机不一致")
             return packet
         except BaseException:
@@ -72,10 +71,10 @@ def capture_frozen_scene_frame(
     *, output_dir: str | Path, endpoint: str, expected_serial: str,
     now_ms: float | None = None, capture_session: FrozenCaptureSession | None = None,
 ) -> Path:
-    """从 camera server 等到一帧新图，只保存它并记录主机采集时刻。
+    """从 camera server 读取一帧图像，只保存它并记录主机采集时刻。
 
     RealSense 的原始 ``timestamp_ms`` 可能使用设备时钟，不能直接与
-    ``time.time()`` 相减。这里另存主机 Unix 毫秒供现场帧龄检查，
+    ``time.time()`` 相减。这里另存主机 Unix 毫秒供现场帧龄诊断，
     原始设备时间继续留在 camera.json 中供跨传感器诊断。
     """
     output = Path(output_dir).expanduser().resolve()
@@ -92,11 +91,17 @@ def capture_frozen_scene_frame(
             session.close()
     if packet.serial != expected_serial:
         raise ValueError("采集帧的相机序列号与指定相机不一致")
-    if not math.isfinite(captured_at) or captured_at < 0:
-        raise ValueError("主机采集时间必须是有效 Unix 毫秒")
     saved = save_capture(packet, output)
     camera = json.loads(saved.camera.read_text(encoding="utf-8"))
-    camera["captured_at_unix_ms"] = captured_at
+    camera["timestamp_ms"] = recorded_timestamp(camera.get("timestamp_ms"))
+    packet_key = (packet.serial, packet.frame_number, camera["timestamp_ms"])
+    repeated = packet_key == session.last_packet_key
+    camera["read_at_unix_ms"] = recorded_timestamp(captured_at)
+    if not repeated:
+        session.last_packet_key = packet_key
+        session.last_captured_at = camera["read_at_unix_ms"]
+    camera["captured_at_unix_ms"] = session.last_captured_at
+    camera["packet_repeated"] = repeated
     saved.camera.write_text(json.dumps(
         camera, ensure_ascii=False, indent=2, allow_nan=False,
     ) + "\n", encoding="utf-8")
@@ -141,15 +146,11 @@ def track_observed_scene_from_capture(
     if camera.get("serial") != expected_serial:
         raise ValueError("采集相机序列号与已核对设备不一致")
     frame = int(camera["frame_number"])
-    sensor_timestamp = float(camera["timestamp_ms"])
-    if "captured_at_unix_ms" not in camera:
-        raise ValueError("采集文件缺少主机采集时间，不能把 RealSense 设备时间当作 Unix 时间")
-    timestamp = float(camera["captured_at_unix_ms"])
-    current = time.time() * 1000. if now_ms is None else float(now_ms)
-    if (frame < 0 or not math.isfinite(timestamp) or timestamp < 0
-            or not math.isfinite(sensor_timestamp) or sensor_timestamp < 0
-            or not math.isfinite(current)):
-        raise ValueError("相机帧号、时间或有效期无效")
+    sensor_timestamp = recorded_timestamp(camera.get("timestamp_ms"))
+    timestamp = recorded_timestamp(camera.get("captured_at_unix_ms"))
+    started_at = time.time() * 1000. if now_ms is None else now_ms
+    if frame < 0:
+        raise ValueError("相机帧号无效")
     # 先核对 ID，再请求远端模型；非法路径不能进入输出目录。
     output = Path(output_dir).expanduser().resolve()
     if output.exists() and any(output.iterdir()):
@@ -195,9 +196,7 @@ def track_observed_scene_from_capture(
             raise ValueError(f"{object_id} tracking session 或相机来源不一致")
         if "frame_number" in response and int(response["frame_number"]) != frame:
             raise ValueError(f"{object_id} tracking 帧号与冻结帧不一致")
-        if ("timestamp_ms" in response
-                and not math.isclose(float(response["timestamp_ms"]), sensor_timestamp,
-                                     rel_tol=0., abs_tol=1.)):
+        if timestamps_conflict(response.get("timestamp_ms"), sensor_timestamp):
             raise ValueError(f"{object_id} tracking 时间与冻结帧不一致")
         responses[str(object_id)] = validate_pose(
             response["T_camera_object"], field_name=f"T_camera_{object_id}",
@@ -205,13 +204,13 @@ def track_observed_scene_from_capture(
     after = {name: _sha256(path) for name, path in paths.items()}
     if before != after:
         raise ValueError("多物体 tracking 期间采集文件已变化，不能声称同帧")
-    verified_now = current if now_ms is not None else time.time() * 1000.
-    processing_age_s = (verified_now - timestamp) / 1000.
+    verified_now = time.time() * 1000. if now_ms is None else now_ms
+    processing_age_s = elapsed_seconds(timestamp, verified_now)
     output.mkdir(parents=True, exist_ok=True)
     camera_output = output / "camera" / f"camera_parameters_{camera_id}.json"
     camera_output.parent.mkdir(parents=True, exist_ok=True)
     camera_output.write_text(json.dumps({
-        **camera, "sensor_timestamp_ms": sensor_timestamp,
+        **camera, "captured_at_unix_ms": timestamp, "sensor_timestamp_ms": sensor_timestamp,
         "timestamp_ms": timestamp,
         f"{side}_extrinsic_matrix": T_camera.tolist(),
     }, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
@@ -233,6 +232,7 @@ def track_observed_scene_from_capture(
         "object_ids": list(responses),
         "recovered_session_objects": recovered,
         "processing_age_s": processing_age_s, "frame_age_policy": "record_only",
+        "age_at_input_s": elapsed_seconds(timestamp, started_at),
         "execution_frame_usable": None,
         "fresh_segmentation_registration_objects": fresh,
         "pose_update_method": ("current_frame_segmentation_then_registration"

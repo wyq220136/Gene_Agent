@@ -38,8 +38,11 @@ class TaskPreview:
         self.pick_report = self.grasp_report = None
 
     def call(self, fn, *args, folder, kind, **kwargs):
-        return fn(*args, **{**_options(fn, self.options[kind]), **kwargs},
-                  planner_pool=self.pool, output_dir=folder)
+        arguments = {**_options(fn, self.options[kind]), **kwargs,
+                     "output_dir": folder}
+        if "planner_pool" in inspect.signature(fn).parameters:
+            arguments["planner_pool"] = self.pool
+        return fn(*args, **arguments)
 
     def motion(self, name, report, key="stage", **kwargs):
         stage = report.get(key)
@@ -70,60 +73,45 @@ class TaskPreview:
             articulation=("microwave_door_joint", phase.door_angle_rad) if moving else None)
 
     def plan_door(self, spec, folder):
+        from .door_macro import plan_door_macro, macro_name
         w, options = self.world, self.options["door"]
-        for skill in door_skill_sequence(spec.door_part):
-            config = json.loads(Path(options["config_path"]).read_text(encoding="utf-8"))
+        config = json.loads(Path(options["config_path"]).read_text(encoding="utf-8"))
+        sequence = door.observed_door_sequence(spec.door_part,
+            w.scene()["provenance"]["door_angle_rad"], config,
+            final_tolerance_rad=options["max_door_angle_error_rad"])
+        for skill in sequence:
             targets = door.build_observed_door_skill_targets(w.scene(), skill_id=skill,
                 config_path=options["config_path"],
                 handle_close_width_m=(float(config.get("reopen_handle_close_width_m", .010))
                     if spec.name == "open_door_second" and skill == "handle_pull" else None))
-            for index in range(len(targets["phases"])):
-                from .door_reposition import refresh_profile_reposition
-                targets = refresh_profile_reposition(w.scene(), targets, index)
-                phase = targets["phases"][index]
-                if skill == "handle_pull" and phase.name == "retreat":
-                    from dataclasses import replace
-                    from gene_agent.realworld.scene import observed_tcp_pose
-                    from .door_clearance import handle_pull_retreat_pose
-                    release = next(p for p in targets["phases"] if p.name == "release")
-                    delta = phase.tcp_pose_world[:3, 3] - release.tcp_pose_world[:3, 3]
-                    target, _ = handle_pull_retreat_pose(w.scene(), observed_tcp_pose(w.scene()),
-                        nominal_lift_m=float(delta[2]), nominal_delta_world=delta,
-                        height_margin_m=float(config.get("handle_to_push_height_margin_m", .01)))
-                    phases = list(targets["phases"])
-                    phases[index] = replace(phase, tcp_pose_world=target)
-                    targets = {**targets, "phases": tuple(phases)}
-                    phase = phases[index]
-                targets = door.rebase_observed_door_skill_targets(targets, w.scene(),
-                    max_microwave_translation_m=options["max_microwave_translation_m"],
-                    max_microwave_rotation_rad=options["max_microwave_rotation_rad"])
-                targets, selected = self.call(door.select_observed_door_phase_candidate,
-                    w.scene(), targets, phase_id=phase.phase_id,
-                    folder=folder / skill / f"phase_{index:02d}" / "selection",
-                    kind="door", scene_revision=w.revision)
-                if selected is not None and not selected["success"]:
-                    raise PlanningFailed("goal_ik_no_solution", phase.phase_id, selected)
-                if skill == "push_open" and phase.name == "pre_contact":
-                    from .door_wrap import plan_push_open_wrap
-                    wrap = plan_push_open_wrap(w.scene(), targets, planner_pool=self.pool,
-                        output_dir=folder/skill/"handoff_wrap", seed=options.get("seed", 123),
-                        planner_mode=options.get("planner_mode"))
-                    if not wrap["success"]:
-                        raise PlanningFailed("door_wrap_failed", "门板换边完整路径未通过cuRobo",
-                            {k:v for k,v in wrap.items() if k!='steps'})
-                    for step in wrap["steps"]:
-                        w.motion(spec.name+"/"+step["phase"].phase_id, step["stage"],
-                            collision_ref=step["plan"]["stage_collision_snapshot_ref"])
-                    targets = door.rebase_observed_door_skill_targets(targets, w.scene(),
-                        max_microwave_translation_m=options["max_microwave_translation_m"],
-                        max_microwave_rotation_rad=options["max_microwave_rotation_rad"])
-                    pre = wrap["precontact_plan"]
-                    w.motion(spec.name+"/"+phase.phase_id,
-                        door.load_planned_door_skill_stage(pre["skill_stage_ref"]),
-                        collision_ref=pre["stage_collision_snapshot_ref"])
-                    continue
-                self.door_stage(folder / skill / f"phase_{index:02d}", targets,
-                                targets["phases"][index], spec.name)
+            index = 0
+            while index < len(targets["phases"]):
+                label = macro_name(targets["phases"][index])
+                macro = plan_door_macro(w.scene(), targets, index,
+                    planner_pool=self.pool, output_dir=folder/skill/label,
+                    seed=options.get("seed",123), planner_mode=options.get("planner_mode"))
+                if not macro["success"]:
+                    raise PlanningFailed(macro.get("failure_category") or "door_planning_failed",
+                        macro.get("failure_phase") or label, macro)
+                targets = macro["targets"]
+                while index < len(targets["phases"]):
+                    phase = targets["phases"][index]
+                    if macro_name(phase) != label:
+                        break
+                    if phase.motion_kind == "gripper":
+                        w.event(spec.name+"/"+phase.phase_id, width=phase.gripper_width_m)
+                    else:
+                        if phase.skill_id == "push_open" and phase.name == "pre_contact":
+                            for step in (macro.get("wrap") or {}).get("steps", ()):
+                                w.motion(spec.name+"/"+step["phase"].phase_id, step["stage"],
+                                    collision_ref=step["plan"]["stage_collision_snapshot_ref"])
+                        planned = macro["plans"][phase.phase_id]
+                        stage = door.load_planned_door_skill_stage(planned["skill_stage_ref"])
+                        moving = phase.name.startswith(("pull_", "swing_", "push_"))
+                        w.motion(spec.name+"/"+phase.phase_id, stage,
+                            collision_ref=planned["stage_collision_snapshot_ref"],
+                            articulation=("microwave_door_joint",phase.door_angle_rad) if moving else None)
+                    index += 1
 
     def plan_transition(self, spec, folder):
         w, options = self.world, self.options["door"]
@@ -165,9 +153,8 @@ class TaskPreview:
 
     def plan_pick(self, spec, folder):
         w = self.world
-        selection = pick.plan_observed_bowl_grasp_stages(w.scene(),
-            **_options(pick.plan_observed_bowl_grasp_stages,self.options["pick"]),
-            output_dir=folder/"selection")
+        selection = self.call(pick.plan_observed_bowl_grasp_stages, w.scene(),
+            folder=folder/"selection", kind="pick")
         if not selection["grasp_prefix_planned"]:
             raise PlanningFailed("grasp_selection_failed", "抓碗候选未通过", selection)
         plan_rows = {r["name"]: r for r in selection["plan"]["stages"]}
@@ -220,21 +207,8 @@ class TaskPreview:
         targets = prefix["targets"]
         if prefix.get("held_turn_stage") is not None:
             self.motion(spec.name+"/held_turn", prefix, key="held_turn_stage")
-            from .strategy_planning import plan_stage, held_orientation
-            from .attachment import prepare_observed_bowl_attachment
-            attachment = prepare_observed_bowl_attachment(w.scene(), self.pick_report["grasp"],
-                output_dir=folder/"held_turn_attachment", hold_evidence=assumption_check(w.scene()).to_dict())
-            adjusted = plan_stage(attachment, "preplace", targets["keyposes_world_tcp"]["preplace"],
-                planner_pool=self.pool, output=folder/"actual_preplace",
-                spheres=attachment["spheres_tool_m"], tcp_bowl=targets["T_tcp_bowl_from_actual_hold"],
-                orientation=held_orientation(targets["T_tcp_bowl_from_actual_hold"]))
-            prefix = {**prefix, "preplace_stage": adjusted["stage"],
-                      "stage_collision_snapshot_sha256": adjusted["stage_collision_snapshot_sha256"]}
         self.motion(spec.name+"/preplace", prefix, key="preplace_stage")
-        linear = self.call(insert.plan_observed_bowl_insert_linear,
-            w.scene(), targets, self.pick_report, folder=folder/"insert", kind="insert",
-            hold_check=assumption_check(w.scene()).to_dict(), scene_revision=w.revision)
-        self.motion(spec.name+"/insert", linear)
+        self.motion(spec.name+"/insert", prefix, key="insert_stage")
         release = self.release(spec.name, w.robot["grippers"][w.group]["width_range_m"][1],
                                self.options["insert"].get("settle_duration_s", .5))
         for name in ("retreat_lift", "retreat_1", "retreat_2"):
@@ -258,10 +232,7 @@ class TaskPreview:
         targets = prefix["targets"]
         self.motion(spec.name+"/pre_extract_1", prefix, key="pre_extract_1_stage")
         for name in ("pre_extract_2", "grasp"):
-            report = self.call(extract.plan_observed_bowl_extract_motion_stage,
-                w.scene(), targets, folder=folder/name, kind="extract",
-                stage_name=name, scene_revision=w.revision)
-            self.motion(spec.name+"/"+name, report)
+            self.motion(spec.name+"/"+name, prefix, key=name+"_stage")
         w.event(spec.name+"/close", width=profile["grasp_opening_width_m"],
                 duration_s=self.options["extract"].get("grasp_settle_time_s", .5))
         w.event(spec.name+"/attach", attach=True,
@@ -287,10 +258,7 @@ class TaskPreview:
             raise PlanningFailed("table_prefix_failed", "桌面放置前缀规划失败", prefix["plan"])
         targets = prefix["targets"]
         self.motion(spec.name+"/preplace", prefix, key="preplace_stage")
-        descent = self.call(place.plan_observed_table_descent,
-            w.scene(), targets, self.grasp_report, folder=folder/"place", kind="table",
-            current_hold_check=assumption_check(w.scene()), scene_revision=w.revision)
-        self.motion(spec.name+"/place", descent)
+        self.motion(spec.name+"/place", prefix, key="place_stage")
         release = self.release(spec.name, w.robot["grippers"][w.group]["width_range_m"][1],
                                self.options["table"].get("settle_duration_s", .5))
         report = self.call(place.plan_observed_table_detached_retreat,
@@ -322,7 +290,10 @@ class TaskPreview:
             if target.action == "wait":
                 w.event(name, duration_s=target.settle_time_s)
             elif target.action.startswith("gripper_"):
-                w.event(name, width=target.gripper_width_m)
+                # 只在预览中使用已选接触几何；它不是SDK实测开口。
+                width = (selection.get("predicted_contact_width_m", target.gripper_width_m)
+                         if target.action == "gripper_grasp" else target.gripper_width_m)
+                w.event(name, width=width)
             else:
                 planned = self.call(knob.plan_observed_knob_motion_stage,
                     w.scene(), selection, folder=folder/target.name, kind="knob",

@@ -1,4 +1,4 @@
-"""真机按操作终态保存 cuRobo 详情；正常候选淘汰不触发落盘。"""
+"""cuRobo 详情按操作终态保存；所有失败请求另存轻量索引，不增加求解。"""
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -90,6 +90,9 @@ class FailureOnlyCuroboLogs:
         requests, results = tuple(requests), tuple(results)
         for request, result in zip(requests, results):
             self.recorder.record_trajectory(request, result)
+            record_failure = getattr(self.recorder, "record_request_failure", None)
+            if not result.success and callable(record_failure):
+                record_failure(request, result)
         self.batches += 1
         self.requests += len(requests)
         self.failed_requests += sum(not result.success for result in results)
@@ -155,6 +158,8 @@ class FailureOnlyCuroboLogs:
                 policy="terminal_failure_only", status=self.status,
                 batches=self.batches, requests=self.requests, failed_requests=self.failed_requests,
                 saved_failed_requests=self.saved_failed_requests, event_scope="failed_requests_only",
+                lightweight_failure_index="request_failures.jsonl",
+                lightweight_scope="all_failed_requests; no_extra_solver_calls",
                 note="候选失败数不是操作失败数；仅 cuRobo 导致操作终态失败时保存详细批次")
         return report
 

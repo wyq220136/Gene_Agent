@@ -8,6 +8,7 @@ import time
 
 import numpy as np
 
+from gene_agent.realworld.perception import recorded_timestamp
 from .live_perception import LiveArticulationReader
 from .perception_setup import BOWL, MICROWAVE, KNOB
 
@@ -79,9 +80,7 @@ class OperationPerception:
                     self.reader._initial_root = self.reader.root.copy()
         self.include_knob = include_knob
         frame = setup.get("reference_frame", {"frame_number": 0})
-        stamp = float(frame.get("captured_at_unix_ms", 0.))
-        if not math.isfinite(stamp) or stamp < 0:
-            raise ValueError("关闭参考时间无效")
+        stamp = recorded_timestamp(frame.get("captured_at_unix_ms"))
         self.poses = {key: value.copy() for key, value in self.reader.reference.items()}
         self.records = {key: {"frame_number": int(frame["frame_number"]),
                              "observed_at_unix_ms": stamp,
@@ -226,10 +225,8 @@ class OperationPerception:
         return {key: session for key, session in sessions.items() if key in selected}
 
     def consume(self, observed, *, tcp_pose_sdk=None, capture_dir=None):
-        if (not observed.pose_frame_verified
-                or not math.isfinite(observed.timestamp_ms)
-                or observed.timestamp_ms < 0):
-            raise ValueError("操作感知需要已核对来源和有效时间字段")
+        if not observed.pose_frame_verified:
+            raise ValueError("操作感知需要已核对来源")
         if not np.allclose(observed.T_sdk_camera, self.reader.setup["camera"]["T_sdk_camera"],
                            atol=1e-8, rtol=0):
             raise ValueError("运行外参与感知参考不一致")

@@ -12,6 +12,7 @@ from scipy.spatial.transform import Rotation, Slerp
 from .door_clearance import opened_door_geometry
 from .door_planning import plan_observed_door_stage, load_planned_door_skill_stage
 from .strategy_planning import frozen_geometry, predicted_scene
+from gene_agent.realworld.planning import trajectory_end_state
 from gene_agent.realworld.scene import observed_tcp_pose
 
 
@@ -28,7 +29,7 @@ def tool_envelope_tcp(scene):
         body, name = model.body(int(model.geom_bodyid[i])).name, model.geom(i).name
         if not body.startswith(group + '_') or 'visual' in name:
             continue
-        if not any(key in body for key in ('link_6', 'gripper', 'jaw')):
+        if not any(key in body for key in ('link_6', 'gripper', 'jaw', 'wrist_camera')):
             continue
         kind = int(model.geom_type[i])
         if kind == int(mujoco.mjtGeom.mjGEOM_MESH):
@@ -159,7 +160,8 @@ def plan_push_open_wrap(scene, targets, *, planner_pool, output_dir, seed=123, p
             stage=load_planned_door_skill_stage(planned['skill_stage_ref'])
             steps.append({'phase':phase,'plan':planned,'stage':stage})
             frozen=frozen_geometry(current)
-            for name,value in zip(stage.result.goal_state.joint_names,stage.result.goal_state.positions_rad):
+            endpoint = trajectory_end_state(stage)
+            for name,value in zip(endpoint.joint_names, endpoint.positions_rad):
                 frozen.data.qpos[frozen.model.joint(name).qposadr[0]]=value
             mujoco.mj_forward(frozen.model,frozen.data)
             current=predicted_scene(current,frozen,folder/'predicted_scene')

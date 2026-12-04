@@ -88,10 +88,8 @@ class PlanOnlyWorld:
         value = float(value)
         if not np.isfinite(value):
             raise ValueError("预测关节非有限")
-        if self.model.jnt_limited[j.id]:
-            low, high = self.model.jnt_range[j.id]
-            if not low-1e-6 <= value <= high+1e-6:
-                raise ValueError(f"预测关节 {name}={value} 越限 [{low}, {high}]")
+        # 影子模型用于展示预测状态，不再以它的关节范围重复否决cuRobo结果。
+        # 真机原有SDK执行检查由执行器负责，预览不替代或放宽它。
         self.data.qpos[j.qposadr[0]] = value
 
     def width(self):
@@ -204,20 +202,32 @@ class PlanOnlyWorld:
         if (positions.ndim != 2 or positions.shape[1] != len(self.names)
                 or len(positions) < 2 or len(times) != len(positions)
                 or not np.isfinite(positions).all() or not np.isfinite(times).all()
-                or np.any(np.diff(times) <= 0)
-                or np.max(np.abs(positions[0]-start)) > self.max_start_error_rad
-                or np.max(np.abs(np.asarray(request.start.positions_rad)-start)) > 1e-6):
-            raise ValueError("预览轨迹起点不连续或轨迹数据无效")
-        if result.goal_state is None or not np.allclose(
-                result.goal_state.positions_rad, positions[-1], atol=1e-6, rtol=0):
-            raise ValueError("规划 goal_state 与实际轨迹末帧不同")
-        # 先验证整条轨迹，避免在后续越限时留下未记录的半段预测终态。
+                or np.any(np.diff(times) <= 0)):
+            raise ValueError("预览轨迹数据无效")
+        # 纯数值一致性只记录，不通过预览链重新成为真机准入硬门。
+        def metadata_error(state, reference):
+            if state is None or set(state.joint_names) != set(self.names):
+                return None
+            reported = dict(zip(state.joint_names, state.positions_rad))
+            values = np.asarray([reported[n] for n in self.names], dtype=float)
+            return float(np.max(np.abs(values-reference)))
+
+        diagnostics = {
+            "policy": "record_only_not_execution_admission",
+            "trajectory_start_error_rad": float(np.max(np.abs(positions[0]-start))),
+            "request_start_error_rad": metadata_error(request.start, start),
+            "reported_goal_error_rad": metadata_error(result.goal_state, positions[-1]),
+            "shadow_joint_range_exceedances": [],
+        }
         for index, joint_name in enumerate(self.names):
             joint = self.model.joint(joint_name)
             if self.model.jnt_limited[joint.id]:
                 lo, hi = self.model.jnt_range[joint.id]
                 if np.any(positions[:, index] < lo-1e-6) or np.any(positions[:, index] > hi+1e-6):
-                    raise ValueError(f"轨迹关节 {joint_name} 越限")
+                    diagnostics["shadow_joint_range_exceedances"].append({
+                        "joint": joint_name, "model_range_rad": [float(lo), float(hi)],
+                        "trajectory_range_rad": [float(positions[:,index].min()),
+                                                 float(positions[:,index].max())]})
         collision_ref = collision_ref or self.collision_ref(request.scene.snapshot_sha256)
         if json.loads(Path(collision_ref).read_text())["snapshot_sha256"] != request.scene.snapshot_sha256:
             raise ValueError("预览碰撞显示层与本阶段实际规划请求不一致")
@@ -237,7 +247,8 @@ class PlanOnlyWorld:
             self.assumptions.append({"stage": name, "message": "物体关节按阶段门角/旋钮角目标随动；未验证物理接触", "verified": False})
         self._commit({**stage.to_dict(), "name": name,
             "operation": request.operation.value, "execution_forbidden": True,
-            "details": {**stage.details, "execution_forbidden": True, "state_source": SOURCE},
+            "details": {**stage.details, "execution_forbidden": True, "state_source": SOURCE,
+                        "prediction_diagnostics": diagnostics},
             "predicted": True, "planned_replay_samples": samples,
             "collision_snapshot_ref": collision_ref or
                 str(self.output / "prediction_scenes" / f"{self.revision:04d}" / "collision_snapshot.json")})

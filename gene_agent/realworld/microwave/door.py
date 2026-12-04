@@ -14,7 +14,7 @@ import numpy as np
 from gene_agent.motion.curobo.session import CuroboPlannerPool
 from gene_agent.motion.model import JointState, PlannerMode
 from gene_agent.realworld.microwave.door_planning import (
-    build_observed_door_skill_targets,
+    build_observed_door_skill_targets, observed_door_sequence,
     load_planned_door_skill_stage,
     plan_observed_door_stage,
     rebase_observed_door_skill_targets,
@@ -113,6 +113,25 @@ def run_observed_door_skill(
             scene, skill_id=skill_id, config_path=config_path,
             handle_close_width_m=handle_close_width_m,
         )
+        if skill_id == "handle_pull" and "resolved_config" in targets:
+            config = targets["resolved_config"]
+            order = observed_door_sequence("open", initial_angle, config,
+                                           final_tolerance_rad=max_door_angle_error_rad)
+            source = scene["provenance"]
+            report["initial_angle_decision"] = {
+                "observed_angle_rad": initial_angle, "source_frame_number": source.get("source_frame_number"),
+                "skill_sequence": list(order), "not_required": [n for n in door_skill_sequence("open") if n not in order]}
+            if targets.get("not_required"):
+                report.update(status="not_required", reason=targets["reason"], hardware_commands=0)
+                if not order:
+                    from gene_agent.realworld.checks import bind_check_to_scene
+                    estimated = (source.get("state_source") == "microwave_plan_only" or
+                                 "Microwave/Microwave_0" in (source.get("perception_refresh") or {}).get(
+                                     "estimated_object_ids", ()))
+                    check = door_angle_check(initial_angle, target_rad=math.radians(config["push_angle_deg"]),
+                        tolerance_rad=max_door_angle_error_rad, source="observed_door_angle", predicted=estimated)
+                    report["initial_postcondition"] = bind_check_to_scene(scene, check).to_dict()
+                return save()
         # 跨门换边必须在prepare_width后的实际状态上选择正式候选，再验证完整绕行。
         # 不再用名义pre_contact的单段成功决定是否直接穿过门板。
         from gene_agent.feedback.realworld_progress import emit, emit_lazy
@@ -564,6 +583,15 @@ def run_observed_door_subtask(
                 "reopen_handle_close_width_m", .010)) if reopen and skill_id == "handle_pull" else None),
             select_push_handoff=bool(execute and skill_id == "push_open"),
         )
+        if skill.get("initial_angle_decision") is not None:
+            result["initial_angle_decision"] = skill["initial_angle_decision"]
+        if skill_id == "handle_pull" and skill.get("status") == "not_required":
+            if skill.get("initial_postcondition") is not None:
+                result["initial_postcondition"] = skill["initial_postcondition"]
+                confirmed = execute and has_realworld_success_evidence(skill["initial_postcondition"])
+                result.update(success=bool(confirmed), status="already_satisfied" if confirmed else "unknown")
+                return save()
+            continue
         if skill.get("push_open_prepare_width_strategy") is not None:
             result["push_open_prepare_width_strategy"] = skill["push_open_prepare_width_strategy"]
         if skill.get("handle_to_push_transition") is not None:

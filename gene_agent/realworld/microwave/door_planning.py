@@ -148,6 +148,98 @@ def _prepare_push_open_phases(phases):
     return (prepare, *phases)
 
 
+def observed_door_sequence(part, angle_rad, config, *, final_tolerance_rad):
+    from gene_agent.skills.library.door.sequence import door_skill_sequence
+    order = door_skill_sequence(part)
+    if part == "open":
+        goal = math.radians(config["push_angle_deg"])
+        if abs(angle_rad - goal) <= final_tolerance_rad:
+            return ()
+        if angle_rad >= math.radians(config["pull_angle_deg"]):
+            return ("push_open",)
+    return order
+
+
+def _pull_route(knowledge, candidate, observed_angle, tuning, pad_offset=None):
+    """把闭门参考抓点绕实测门轴变换到起始角，再生成剩余拉门弧段。"""
+    from gene_agent.knowledge.operation import AxisSpec
+    from gene_agent.knowledge.operation.handle_pull import generate_handle_pull_path
+
+    path = knowledge.handle_pull_path
+    axis = AxisSpec(path.axis_point_world, path.axis_direction_world, "world", path.axis_source)
+    turn = Rotation.from_rotvec(np.asarray(axis.direction) * observed_angle).as_matrix()
+    grasp = candidate.grasp_tcp_pose_world.copy()
+    grasp[:3, 3] = axis.point + turn @ (grasp[:3, 3] - axis.point)
+    grasp[:3, :3] = turn @ grasp[:3, :3]
+    path, labels, widths = generate_handle_pull_path(
+        grasp, axis, start_angle_rad=observed_angle, target_angle_rad=path.target_angle_rad,
+        tip_rotation_x_scale=float(tuning.get("tip_rotation_x_scale", 1.)),
+        pregrasp_distance_m=float(tuning.get("pregrasp_distance_m", .03)),
+        retreat_distance_m=float(tuning.get("retreat_distance_m", .015)),
+        retreat_up_m=float(tuning.get("retreat_up_m", 0.)),
+        open_width_m=knowledge.handle_pull_widths_m[0], close_width_m=knowledge.handle_pull_widths_m[2])
+    if pad_offset is not None:
+        # 腕俯仰改变时保持指垫中点与把手的相对接触位置。最后的撤离保留原偏移。
+        points = []
+        for point in path.waypoints:
+            delta = point.angle_rad - observed_angle
+            rotation = Rotation.from_rotvec(axis.direction * delta).as_matrix()
+            pose = point.tcp_pose_world.copy()
+            pose[:3, 3] += (rotation @ grasp[:3, :3] - pose[:3, :3]) @ pad_offset
+            points.append(replace(point, tcp_pose_world=pose))
+        path = replace(path, waypoints=tuple(points))
+    return replace(knowledge, handle_pull_selected_candidate_id=candidate.candidate_id,
+                   handle_pull_path=path, handle_pull_labels=labels, handle_pull_widths_m=widths)
+
+
+def handle_pull_alternatives(scene, targets):
+    """供完整宏依次尝试。开口、手工覆盖和主路径的运动类型沿用现场设置。"""
+    from .strategy_planning import frozen_geometry
+    frozen = frozen_geometry(scene)
+    group = scene["snapshot"]["active_group"]
+    tool = frozen.robot_metadata
+    site = frozen.data.site(tool["tcp_sites"][group])
+    pad_center = np.mean([frozen.data.geom(n).xpos for n in tool["grippers"][group]["pad_geom_names"]], axis=0)
+    offset = site.xmat.reshape(3, 3).T @ (pad_center - site.xpos)
+    knowledge = targets["knowledge"]
+    overrides = targets["resolved_config"].get("stage_overrides_microwave", {})
+    for candidate in knowledge.handle_pull_candidates:
+        updated = _pull_route(knowledge, candidate, targets["observed_door_angle_rad"],
+                              targets["knowledge_tuning"].get("handle_pull", {}), offset)
+        route = door_phases(handle=updated)
+        phases = tuple(replace(old, tcp_pose_world=new.tcp_pose_world,
+                               door_angle_rad=new.door_angle_rad)
+                       if old.phase_id not in overrides else old
+                       for old, new in zip(targets["phases"], route, strict=True))
+        if all(np.allclose(old.tcp_pose_world, new.tcp_pose_world, atol=1e-9, rtol=0.)
+               for old, new in zip(targets["phases"], phases, strict=True)):
+            continue
+        yield {**targets, "phases": phases, "knowledge": updated,
+               "route_candidate_id": candidate.candidate_id}
+
+
+def close_push_alternatives(scene, targets, *, failure=None):
+    """只替换失败的接触、逐角推压或撤离；整链从同一场景重规划。"""
+    failed = (failure or {}).get("failure_phase")
+    phase = next((p for p in targets["phases"] if p.phase_id == failed), None)
+    if phase is None:
+        return
+    if phase.name == "contact":
+        phase = next(p for p in targets["phases"] if p.name == "pre_contact")
+    if phase.name == "retreat":
+        modes, count = ("observed_normal",), 1
+    elif phase.name == "pre_contact" or phase.name.startswith("push_"):
+        arc = 0 if phase.name == "pre_contact" else int(phase.name.removeprefix("push_"))
+        count = len(targets["knowledge"].door_candidate_sets[arc].candidates)
+        modes = ("panel_top", "pad_top", "finite_top") if phase.name == "pre_contact" else ("push_candidate",)
+    else:
+        return
+    for mode in modes:
+        for index in range(count):
+            yield {**targets, "close_recovery": {"phase_id": phase.phase_id, "kind": mode, "index": index},
+                   "route_candidate_id": f"{phase.phase_id}/{mode}/{index:03d}"}
+
+
 def build_observed_door_skill_targets(
     collision_scene: dict, *, skill_id: str,
     config_path: str | Path = _DEFAULT_CONFIG,
@@ -187,6 +279,10 @@ def build_observed_door_skill_targets(
     config = json.loads(config_bytes)
     if config.get("schema_version") != 1:
         raise ValueError("门 Skill 配置版本必须为 1")
+    if skill_id == "handle_pull" and observed_angle >= math.radians(config["pull_angle_deg"]):
+        return {"skill_id": skill_id, "phases": (), "not_required": True,
+                "observed_door_angle_rad": observed_angle, "resolved_config": config,
+                "reason": "observed_door_past_pull_target"}
     profile = (load_push_open_profile(_ROOT, config, snapshot["active_group"])
                if skill_id == "push_open" else None)
 
@@ -205,11 +301,19 @@ def build_observed_door_skill_targets(
             "handle_pull": {**tuning.get("handle_pull", {}).get("handle_pull", {}),
                             "close_width_m": float(handle_close_width_m)}}}
     from gene_agent.skills.library.door.sequence import door_skill_angle_range
-    start_deg, target_deg = door_skill_angle_range(skill_id, config, observed_angle)
+    if skill_id == "handle_pull":
+        start_deg, target_deg = float(np.rad2deg(observed_angle)), float(config["pull_angle_deg"])
+    else:
+        start_deg, target_deg = door_skill_angle_range(skill_id, config, observed_angle)
     knowledge = build_door_knowledge(
         _ROOT, case, config, tuning, kind=skill_id,
         start_deg=float(start_deg), target_deg=float(target_deg),
     )
+    if skill_id == "handle_pull" and abs(observed_angle) > 1e-9:
+        candidate = next(c for c in knowledge.handle_pull_candidates
+                         if c.candidate_id == knowledge.handle_pull_selected_candidate_id)
+        knowledge = _pull_route(knowledge, candidate, observed_angle,
+                                tuning.get("handle_pull", {}).get("handle_pull", {}))
     phases = door_phases(
         handle=knowledge if skill_id == "handle_pull" else None,
         push_open=knowledge if skill_id == "push_open" else None,
@@ -289,6 +393,12 @@ def select_observed_door_phase_candidate(
         raise ValueError(f"未知或重复的门阶段：{phase_id}")
     phase_index = matches[0]
     phase = phases[phase_index]
+    route = targets.get("close_recovery")
+    if route and route["phase_id"] == phase.phase_id:
+        from .door_close_geometry import close_route_targets
+        phases = close_route_targets(collision_scene, targets, phase_index, route)
+        return {**targets, "phases": phases}, {"success": True, "source": "close_geometry_target",
+                                                "route_candidate_id": targets["route_candidate_id"]}
     if phase.skill_id not in {"push_open", "push_close"}:
         return targets, None
     if phase.name == "pre_contact":

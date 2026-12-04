@@ -1,0 +1,75 @@
+{
+  "raw_temporary_outputs_removed": true,
+  "artifacts": [
+    {
+      "ref": "source_delta.patch",
+      "bytes": 221175,
+      "sha256": "cd0f486d98dd9fd4851dd51a126d3e11e842e527b202c48eb823b9450cac8d8b"
+    },
+    {
+      "ref": "validation.json",
+      "bytes": 1908,
+      "sha256": "75329a85e140f835defd624ee94e6a9773c9cbfc46740c1293386045e1bb37df"
+    },
+    {
+      "ref": "source_sha256.json",
+      "bytes": 10356,
+      "sha256": "87deea1605d3224fb74d59ec4e7bcf89e5c556eda79a9e980d9f152c03f11bdc"
+    },
+    {
+      "ref": "README.md",
+      "bytes": 6977,
+      "sha256": "20f12e905a8b749f82207019bd70a7391c331804810de179882a62b6fd57c8d5"
+    },
+    {
+      "ref": "removed_checks_handover_20261204.md",
+      "bytes": 18935,
+      "sha256": "0b32e0427d64a627cc5b6045a02f6c9911f0b0cabf926c2a30defd97a017ab7b"
+    },
+    {
+      "ref": "validation/all_realworld.log",
+      "bytes": 944,
+      "sha256": "f5147c989fcc20cbcbdaba002eceef3644ccf0ee0aebf1428a10771434f33841"
+    },
+    {
+      "ref": "validation/all_realworld.xml",
+      "bytes": 99081,
+      "sha256": "e5878f9f138c0399a4bfc382d2a2b23fe7acb97788a8f7f5526843a3e3b03969"
+    },
+    {
+      "ref": "validation/gpu_result.json",
+      "bytes": 73230,
+      "sha256": "c5131039955e3943b1e41d5c873d7c2daa60c01cad1bdecd65255b446464599b"
+    },
+    {
+      "ref": "validation/gpu.log",
+      "bytes": 338,
+      "sha256": "3c7f19dcf6609c282349ec2f446678132f00d210d550bbb25f18c149d64d5949"
+    },
+    {
+      "ref": "validation/gpu_corridor_result.json",
+      "bytes": 26116,
+      "sha256": "6d1cee6a222a1db277b2f044de1e8bb593da77730339ab4f8978e2f1f464b16a"
+    },
+    {
+      "ref": "validation/gpu_corridor.log",
+      "bytes": 239,
+      "sha256": "71bf6e00ed1be09042d7ffe95614ffe9eea78308e81c14ac7f400e6d30d639a3"
+    },
+    {
+      "ref": "validation/final_suite_record.json",
+      "bytes": 15384,
+      "sha256": "bf7137f3085d5acb39787b314849814584aebd4501310d36fe2fd4d882a16b45"
+    },
+    {
+      "ref": "validation/independent_review.json",
+      "bytes": 3290,
+      "sha256": "e1974f1fd0676eae53d951e1c3af6a7321dd6f7e947c8300531c067ef29afd8e"
+    },
+    {
+      "ref": "validation/repair_iteration.md",
+      "bytes": 785,
+      "sha256": "8be2563e7ecf54873ec1006dcffbe986cc4ea52c18d2bccd37c07c08922d85ee"
+    }
+  ]
+}

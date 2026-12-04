@@ -96,22 +96,23 @@ def _close(runtime):
     )
 
 
-def test_derived_collision_stage_still_rechecks_physical_source_scene():
+def test_derived_collision_stage_does_not_add_command_level_scene_veto():
     observe, make_runtime, gripper = _inputs(.05)
     assert observe()["snapshot"]["snapshot_sha256"] == "base-10"
     result = _close(make_runtime("derived-stage-hash"))
-    assert result["failure"]["code"] == "scene_recheck_failed"
-    assert "Bowl/Bowl_0" in result["failure"]["details"]["reason"]
-    assert gripper.commands == []
+    assert result["status"] == "executed"
+    assert gripper.commands == [.04]
+    assert observe()["provenance"]["source_frame_number"] == 11
 
 
-def test_small_pose_noise_allows_command_and_records_new_frame():
+def test_command_uses_sdk_without_a_second_camera_capture():
     observe, make_runtime, gripper = _inputs(.003)
     observe()
     result = _close(make_runtime("derived-stage-hash"))
     assert result["status"] == "executed"
-    assert result["scene_recheck"]["evidence"]["current_frame_number"] == 11
+    assert "scene_recheck" not in result
     assert gripper.commands == [.04]
+    assert observe()["provenance"]["source_frame_number"] == 11
 
 
 def test_single_bowl_subtask_reuses_operation_state_without_command_capture(
@@ -146,7 +147,7 @@ def test_single_bowl_subtask_reuses_operation_state_without_command_capture(
     assert next(scenes)["provenance"]["source_frame_number"] == 11
 
 
-def test_full_task_entry_binds_same_recheck_and_stops_at_first_failure(
+def test_full_task_entry_preserves_operation_result_without_recheck_veto(
     tmp_path, monkeypatch,
 ):
     from gene_agent.realworld.microwave import task as realworld_task1
@@ -164,8 +165,9 @@ def test_full_task_entry_binds_same_recheck_and_stops_at_first_failure(
     def fake_runner(**kwargs):
         kwargs["observe_collision_scene"]()
         execution = _close(kwargs["make_runtime"]("derived-stage-hash"))
+        assert execution["success"]
         return {"status": "failed", "success": False,
-                "first_failure": execution["failure"]}
+                "first_failure": {"code": "fixture_stop"}}
 
     monkeypatch.setattr(realworld_task1, "run_observed_door_subtask", fake_runner)
     result = realworld_task1.run_observed_microwave_task1(
@@ -174,9 +176,10 @@ def test_full_task_entry_binds_same_recheck_and_stops_at_first_failure(
         output_dir=tmp_path, subtask_options={}, execute=True,
         scene_drift_limits=LIMITS,
     )
-    assert result["first_failure"]["code"] == "scene_recheck_failed"
+    assert result["first_failure"]["code"] == "fixture_stop"
     assert len(result["steps"]) == 1
-    assert gripper.commands == []
+    assert gripper.commands == [.04]
+    assert next(scenes)["provenance"]["source_frame_number"] == 11
 
 
 def test_guard_forwards_interaction_hook_to_runtime_once():

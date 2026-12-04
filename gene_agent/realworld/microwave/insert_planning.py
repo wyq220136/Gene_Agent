@@ -33,7 +33,6 @@ from gene_agent.motion.model import (
 from gene_agent.realworld.microwave.attachment import (
     prepare_observed_bowl_attachment,
     require_current_hold_check,
-    same_observation_as_hold_report,
     validate_manual_held_bowl_report,
 )
 from gene_agent.realworld.planning import prepare_plan_only_context
@@ -79,16 +78,6 @@ def build_observed_bowl_insert_targets(
             or not pick_report.get("post_lift_scene_snapshot_sha256")):
         raise ValueError("放碗目标需要已执行且确认持碗的 Pick 结果")
     if not manual and not preview:
-        pick_frame = pick_report.get("post_lift_source_frame_number")
-        pick_timestamp = pick_report.get("post_lift_source_timestamp_ms")
-        if pick_frame is None or pick_timestamp is None:
-            raise ValueError("Pick 缺少最终帧来源，不能沿用旧持碗证据")
-        same_observation = same_observation_as_hold_report(
-            scene, snapshot_sha256=pick_report["post_lift_scene_snapshot_sha256"],
-            frame_number=pick_frame, timestamp_ms=pick_timestamp,
-        )
-        if not same_observation and current_hold_check is None:
-            raise ValueError("更新后的放碗观测必须重新确认当前仍持碗")
         check = (current_hold_check if current_hold_check is not None
                  else pick_report.get("postcondition") or {})
         if current_hold_check is not None:
@@ -140,7 +129,7 @@ def build_observed_bowl_insert_targets(
                         "manual_prepared_held_bowl" if manual else "executed_pick"),
         "T_world_profile_microwave": (T_world_microwave @ T_scene_profile).tolist(),
         "T_tcp_bowl_from_actual_hold": T_tcp_bowl.tolist(),
-        "target_policy": "full_insert_release_envelope_and_released_retreat_screen",
+        "target_policy": "held_insert_and_open_gripper_retreat_curobo_screen",
         "candidate_families": [{k: ({n: p.tolist() for n, p in v.items()} if k == "targets"
             else v.tolist() if isinstance(v, np.ndarray) else v)
             for k, v in family.items()} for family in families],
@@ -162,7 +151,7 @@ def plan_observed_bowl_insert_prefix(
     insert_depth_offset_m: float = .02,
     retreat_rotation_local_deg=(0., 0., 0.),
 ) -> dict:
-    """筛持物进入、完整松爪包络、开爪撤离全序列；预测不作为执行事实。"""
+    """按持物进入与开爪撤出全序列筛选；前瞻只使用运动学状态。"""
     output = Path(output_dir).resolve()
     started = time.perf_counter()
     targets_report = build_observed_bowl_insert_targets(
@@ -210,7 +199,7 @@ def plan_observed_bowl_insert_prefix(
             release_retreat_preflight=screen["retreat_evidence"])
     write_report(output/"insert_plan.json", report)
     return {**report, "preplace_stage": stages.get("preplace"),
-            "held_turn_stage": stages.get("held_turn")}
+            "held_turn_stage": stages.get("held_turn"), "insert_stage": stages.get("insert")}
 
 
 @approved_plan

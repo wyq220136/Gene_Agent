@@ -127,20 +127,16 @@ def test_handoff_does_not_repeat_gripper_feedback_validation():
     assert error is None
 
 
-@pytest.mark.parametrize("width,allowed,expected",[(.024,True,None),(.024,False,None),
-                                                  (float("nan"),True,"读数")])
-def test_knob_wait_checks_match_the_active_physical_phase(width,allowed,expected):
-    from gene_agent.realworld.microwave.knob import _wait_handoff_error
-    error=_wait_handoff_error(_scene(1,.041),_scene(2,width),
-        max_joint_error_rad=.02,max_width_error_m=.005,allow_gripper_motion=allowed)
-    assert error is None if expected is None else expected in error
-
-
-def test_knob_grasp_settle_still_rejects_arm_motion():
-    from gene_agent.realworld.microwave.knob import _wait_handoff_error
-    error=_wait_handoff_error(_scene(1,.041),_scene(2,.024,q=(.05,)*7),
-        max_joint_error_rad=.02,max_width_error_m=.005,allow_gripper_motion=True)
-    assert error and "关节" in error
+@pytest.mark.parametrize("next_width,next_q", [
+    (.024, (0.,) * 7), (.041, (0.,) * 7), (.024, (.05,) * 7), (.041, (.05,) * 7)])
+def test_knob_force_grasp_feedback_is_not_revalidated_on_handoff(monkeypatch, next_width, next_q):
+    from gene_agent.realworld.microwave.knob import _handoff_error
+    runtime, options, events = _rig(monkeypatch)
+    execution = runtime.run_gripper_stage("knob/close", execute=True, confirm_stable_endpoint=True, **options)
+    assert events == ["grasp", ("settle", 1.5), "read_end"]
+    assert execution["measured_end_width_m"] == pytest.approx(.024)
+    assert _handoff_error(_scene(1, .041), _scene(1, next_width, q=next_q), execution,
+                          max_joint_error_rad=.02, max_width_error_m=.005) is None
 
 
 @pytest.mark.parametrize("mode,timeout,finish_at,expected", [

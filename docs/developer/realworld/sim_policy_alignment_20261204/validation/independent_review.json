@@ -1,0 +1,53 @@
+{
+  "范围": "对照read_snapshot.tar.gz，逐链核查本次真实微波炉门、碗、旋钮的规划、批准、感知及SDK接线。人工部分为源码审查，未执行设备。",
+  "结论": [
+    [
+      "C01/C02",
+      "door_planning.observed_door_sequence按输入实测角选择未完成动作，25度用于切分拉门/推门。door_macro.plan_door_macro先求完整主宏，失败才对pull/close从同一起点尝试备用；retreat与push沿批准轨迹。"
+    ],
+    [
+      "C03-C10",
+      "scene.make_live_microwave_observer按实际待测对象请求一张图。SDK-only有本次缓存时沿用原frame/time/camera path，持续采样两臂SDK；异常时间只保存，冻结文件哈希、session/camera/帧来源保留。公共交接函数未恢复逐条比对。"
+    ],
+    [
+      "C11/C12",
+      "prepare_plan_only_context关闭额外起点/轨迹碰撞结果否决，旋钮前瞻调用cuRobo与mj_forward，读取FK/site而不读取接触。碗越过炉口5mm属取出终态。"
+    ],
+    [
+      "C13",
+      "AffordToolAct door_cycle_task.py:58-63,703-725,1099,1185 的push/retract路径横偏及超调上限为0.01m；真机普通linear不普设5mm横偏。"
+    ],
+    [
+      "C14-C16",
+      "perception_setup初始化时进行柜体直立判定，live_perception显式关闭重复直立要求。启动800仅发阻塞命令。正常交互按SDK motion_complete等待再判目标开口。"
+    ],
+    [
+      "预览与批准",
+      "PlanOnlyWorld.motion的请求起点、可选goal、影子关节范围仅诊断。保留真实cuRobo结果、有限轨迹、关节映射、请求和显示快照身份。macro_planning.approved_plan在consume模式取已批准结果，door_wrap接收preplanned，不重算。"
+    ]
+  ],
+  "已发现问题": [
+    {
+      "位置": "realworld/microwave/strategy_planning.py:195–196",
+      "事实": "释放FK从result.goal_state取值；MotionResult允许goal为空或和轨迹不同。当前cuRobo适配器从轨迹末帧构造goal，正式原生结果是同值。",
+      "状态": "已报告主线，由主线修复并复测；本文出具时不认定已修。"
+    }
+  ],
+  "测试": {
+    "审核负责四个模块": "138 passed in 10.49s",
+    "全量第一次": "637 passed, 7 failed；其中四项test_performance_reuse失败为既有SDK假设备未实现FK和旧读数次数，另由负责人修订。",
+    "限制": "无真机运动、物理夹持或接触验收。额外/回放相机重复原包仅保存原帧和原时间，真实服务器使用单次get_frame自身等待新包的取数合同。"
+  },
+  "后续复核": {
+    "条目": "insert释放FK的可选goal依赖",
+    "结果": "已由主线修复，独立审查确认现在从实际轨迹末帧取关节值。",
+    "证据": [
+      "realworld/planning.trajectory_end_state",
+      "strategy_planning.plan_sequence:151",
+      "strategy_planning.screen_insert:195-196",
+      "test_sim_bowl_migration.test_insert_release_fk_uses_dispatched_last_sample 的goal不存在/goal与末帧不同两个参数样例",
+      "bowl/endpoint.log 11 passed"
+    ],
+    "SDK测试": "test_performance_reuse.py 修订既有SDK假设备FK、显式回调样本龄和终态读数测试，20 passed in 1.46s。本项没有改生产SDK执行逻辑。"
+  }
+}

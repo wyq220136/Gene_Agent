@@ -43,6 +43,8 @@ def is_microwave_actual_run(root):
     for path, report in _reports(root):
         if not isinstance(report, dict) or isinstance(report.get('execute'), bool):
             continue
+        if report.get('environment') == 'realworld' or str(report.get('source_format', '')).startswith('realworld'):
+            continue  # 公共 summary 也可来自 SDK；不能误认成完整 MuJoCo 实际 qpos。
         if (report.get('task') == 'microwave_task1'
                 or report.get('source_format', '').startswith('mujoco_physical')
                 or report.get('source_format', '').startswith('mujoco_robot_execution')

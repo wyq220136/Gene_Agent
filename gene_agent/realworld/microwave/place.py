@@ -159,6 +159,9 @@ def run_observed_table_place(
                     return stop("preplace", "place_prefix_planning_failed",
                                 "原 Place Skill 没有完整可执行前缀")
                 targets = prefix["targets"]
+                stage = prefix["place_stage"]
+                descent = {"success": True, "stage": stage,
+                           "stage_collision_snapshot_sha256": stage.request.scene.snapshot_sha256}
                 planned = {"success": True, "stage": prefix["preplace_stage"],
                            "stage_collision_snapshot_sha256": prefix[
                                "stage_collision_snapshot_sha256"]}
@@ -189,18 +192,6 @@ def run_observed_table_place(
                                 status="unknown" if held.status == "unknown" else "failed")
                 return {"success": True, "check": held}
             if name == 'transfer_path_check':
-                descent = plan_observed_table_descent(
-                    scene, targets, grasp_report, current_hold_check=held,
-                    table_height_alignment=table_height_alignment,
-                    planner_pool=planner_pool, output_dir=output / "descent_plan",
-                    max_table_height_delta_m=max_table_height_delta_m,
-                    max_hold_translation_m=max_hold_translation_m,
-                    max_hold_rotation_rad=max_hold_rotation_rad,
-                    seed=seed,
-                )
-                if not descent["success"]:
-                    report["descent_plan"] = {**descent, "stage": descent["stage"].to_dict()}
-                    return stop("place", "descent_planning_failed", "桌面下降无可执行轨迹")
                 if execute:
                     safety = _check(
                         check_place_path, scene, descent, ask_manual=ask_manual,

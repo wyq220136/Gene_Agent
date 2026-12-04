@@ -87,21 +87,26 @@ def test_insert_candidate_order_and_targets_equal_reference(scene):
     bowl=np.asarray(scene["provenance"]["aligned_object_poses_world"]["Bowl/Bowl_0"])
     tcp_bowl=np.linalg.inv(observed_tcp_pose(scene))@bowl
     path=REFERENCE/"gene_agent/tasks/policies/microwave_task/simulation_bowl/insert.py"
-    source=path.read_text().splitlines()
+    source=path.read_text()
+    # 以语义边界抽取纯目标生成段，避免仿真函数增删行后切进另一段代码。
+    start=source.index('    microwave_body = runtime.data.body("microwave")',
+                       source.index('def run_physical_insert_bowl('))
+    end=source.index('    place_delta = world_microwave',start)
     original_code=("\ndef original(runtime, world_bowl, tcp_bowl, *, "
         "insert_depth_offset_m=.02, insert_tcp_table_angle_max_deg=70., "
         "insert_max_bowl_tilt_deg=14., retreat_clearance_margin_m=.005,"
         "retreat_rotation_local_deg=(0.,0.,0.)):\n"
-        +"\n".join(source[831:975])+"\n    return candidate_families\n")
+        +source[start:end]+"\n    return list(insertion_families())\n")
     namespace=dict(vars(geometry))
     exec(compile(original_code,str(path),"exec"),namespace)
     original=namespace["original"](frozen,bowl,tcp_bowl)
     actual=geometry.insert_candidate_families(frozen,bowl,tcp_bowl)
     compare(actual,original)
     assert len(actual)>=3
-    assert all("held_turn" not in f for f in actual[:len(actual)//3])
+    first_turn=next(i for i,f in enumerate(actual) if "held_turn" in f)
+    assert first_turn>0 and all("held_turn" not in f for f in actual[:first_turn])
 
-def test_table_target_equal_reference(scene):
+def test_nominal_table_target_equal_reference_before_sim_only_contact_sweep(scene):
     if not REFERENCE.exists():
         pytest.skip("缺少独立参考目录")
     frozen=planning.frozen_geometry(scene)
@@ -110,8 +115,12 @@ def test_table_target_equal_reference(scene):
     tcp=observed_tcp_pose(scene)
     config=REFERENCE/"data/task_1/simulation/physical_table_place.json"
     options=json.loads(config.read_text())["object_goal"]
+    from gene_agent.skills.library.transfer.planning.placement import PlacementTargets
     namespace={"np":np,"json":json,"mujoco":__import__("mujoco"),
-        "PoseTarget":PoseTarget,"PHYSICAL_PLACE_CONFIG":config}
+        "PoseTarget":PoseTarget,"PlacementTargets":PlacementTargets,
+        "PHYSICAL_PLACE_CONFIG":config,
+        # 比较两路径共同的目标生成，不把独立仿真接触扫描搬进真机。
+        "_clear_table_column":lambda runtime, nominal, attachment, margin: (nominal, {})}
     original=reference_function(
         "gene_agent/tasks/policies/microwave_task/simulation_bowl/place.py",
         "_object_relative_table_target",namespace)
@@ -135,34 +144,34 @@ def test_geometry_adapter_has_no_execution_or_step_interface(scene):
     np.testing.assert_array_equal(frozen.data.qpos,original)
     assert scene["provenance"]["physics_stepped"] is False
 
-def test_full_insert_screen_skips_release_rejected_and_stops_at_first_complete(scene,tmp_path,monkeypatch):
-    calls=[];families=[{"targets":{n:np.eye(4) for n in ("preplace","insert","retreat_1","retreat_2")},
-                      "object_goal":np.eye(4)} for _ in range(3)]
-    trajectory=SimpleNamespace(to_dict=lambda:{"joint_names":["j"],"positions_rad":[[0.],[.1]]})
-    stage=SimpleNamespace(result=SimpleNamespace(trajectory=trajectory))
-    def sequence(current,sequence,**kwargs):
-        names=[n for n,_ in sequence]
-        calls.append(tuple(names))
-        return {"success":True,"rows":[],"stages":{n:stage for n in names}}
-    counter=[]
-    def release(*args):
-        counter.append(1)
-        if len(counter)==1:
-            return None,{"success":False,"reason_code":"release_envelope_forbidden_contact"}
-        return SimpleNamespace(model=None,data=None,robot_metadata={}),{"success":True}
+def test_full_insert_screen_retries_after_retreat_planning_failure(scene,tmp_path,monkeypatch):
+    held = ("preplace", "insert")
+    retreat = ("retreat_lift", "retreat_1", "retreat_2")
+    families = [{"targets": {n: np.eye(4) for n in (*held, *retreat)}, "object_goal":np.eye(4)}
+                for _ in range(3)]
+    frozen = planning.frozen_geometry(scene)
+    names = frozen.robot_metadata["joint_groups"]["right"]
+    end = SimpleNamespace(joint_names=names, positions_rad=[
+        frozen.data.qpos[frozen.model.joint(n).qposadr[0]] for n in names])
+    from gene_agent.motion.model import JointTrajectory
+    q = tuple(end.positions_rad)
+    trajectory = JointTrajectory(tuple(names), (0., .1), (q, q))
+    stage = SimpleNamespace(result=SimpleNamespace(trajectory=trajectory, goal_state=None))
+    calls = []
+    def sequence(current, sequence, **kwargs):
+        stages = tuple(n for n,_ in sequence)
+        calls.append(stages)
+        ok = stages == held or calls.count(held) == 2
+        return {"success":ok,"rows": [], "stages":{n:stage for n in stages}}
     monkeypatch.setattr(planning,"plan_sequence",sequence)
-    monkeypatch.setattr(planning,"predict_released_insert_state",release)
-    monkeypatch.setattr(planning,"predicted_scene",lambda *args: {
-        **scene,"snapshot":dict(scene["snapshot"]),"provenance":dict(scene["provenance"])})
-    monkeypatch.setattr(planning,"released_ceiling_clearance_snapshot",lambda x,*args:x)
     monkeypatch.setattr(planning,"raise_retreat_for_released_pad_clearance",
-        lambda *args,**kw:({**families[0]["targets"],"retreat_lift":np.eye(4)},{"outward_fraction":kw["outward_fraction"]}))
+        lambda *args,**kw:(families[0]["targets"], {"outward_fraction":kw["outward_fraction"]}))
     attachment={**scene,"spheres_tool_m":[[0.,0.,0.,.01]]}
     result=planning.screen_insert(scene,attachment,families,planner_pool=object(),output=tmp_path/"screen")
     assert result["success"] and result["index"]==1
-    assert len(counter)==2
-    assert calls==[("preplace","insert"),("preplace","insert"),
-                   ("retreat_lift","retreat_1","retreat_2")]
+    assert calls == [held, *([retreat] * len(planning.RETREAT_FRACTIONS)), held, retreat]
+    assert all(row["release_state_source"] == "insert_endpoint_fk_and_observed_attachment"
+               for row in result["candidate_screen"])
 
 
 def test_sdk_tcp_uses_same_sampled_joints_once_without_model_fk():
@@ -205,19 +214,25 @@ def test_real_insert_executes_clearance_lift_from_actual_feedback(tmp_path,monke
     from gene_agent.skills.runtime.planning import SkillStage
     import gene_agent.realworld.microwave.strategy_planning as planner
     action=[];reads=[]
-    def stage(name):return SkillStage(name,"planned")
+    from gene_agent.motion.model import MotionRequest, MotionOperation, PlanningSceneRef, JointState, CollisionPolicy
+    def stage(name):
+        req = MotionRequest(name, MotionOperation.LINEAR_TCP if name != "preplace" else MotionOperation.PLAN,
+            "right", JointState(("j1","j2"), (.1,.2)), PoseTarget("world_tcp",np.eye(4)),
+            PlanningSceneRef(0, "attached" if name in {"insert","preplace"} else "now", "full_world"),
+            CollisionPolicy(),seed=123)
+        return SkillStage(name,"planned",req.target, req)
     poses={n:np.eye(4).tolist() for n in ("preplace","insert","retreat_1","retreat_2")}
     targets={"source_frame_number":1,"T_world_profile_microwave":np.eye(4).tolist(),
         "T_tcp_bowl_from_actual_hold":np.eye(4).tolist(),
         "keyposes_world_tcp":poses,"held_turn_world_tcp":None,
         "screened_held_trajectories":{}}
     def prefix(*args,**kw):
-        return {"success":True,"targets":targets,"preplace_stage":stage("preplace"),
+        return {"success":True,"targets":targets,"preplace_stage":stage("preplace"),"insert_stage":stage("insert"),
                 "attached_collision_snapshot_sha256":"attached"}
     def current_plan(scene,name,*args,**kw):
         return {"success":True,"stage":stage(name),"stage_collision_snapshot_sha256":"now"}
     def linear(scene,*args,**kw):
-        return current_plan(scene,"insert")
+        pytest.fail("选中完整前缀后不得再次规划直线插入")
     def retreat(scene,*args,stage_name,**kw):
         assert reads[-1]>=5
         return current_plan(scene,stage_name)

@@ -285,8 +285,8 @@ def run_observed_microwave_subtask(
             planner_pool=planner_pool, output_dir=output_dir, subtask_options=options,
             execute=execute, scene_drift_limits=scene_drift_limits, selection=name)
     if scene_drift_limits is not None:
-        # 同一个子任务函数仍负责目标和阶段；这里只在输入边界绑定
-        # 发令前的现场重观测，不改变已有 Skill 或规划逻辑。
+        # 同一个子任务函数负责目标和阶段；兼容绑定器只传递阶段观察与交互事件，
+        # 不安装逐指令视觉刷新或二次交接拒止。
         observe_collision_scene, make_runtime = bind_live_scene_guard(
             observe_collision_scene, make_runtime, limits=scene_drift_limits,
         )
@@ -330,6 +330,10 @@ def _postcondition_evidence(kind: str, outcome: dict) -> tuple[object, bool]:
         # 后置检查缺失或未知，都不能把完整 Task 推进到下一动作。
         skills = outcome.get("skills")
         rows = skills if isinstance(skills, list) else []
+        initial = outcome.get("initial_postcondition")
+        if not rows and has_realworld_success_evidence(initial):
+            # 已经满足开门终态时，无需伪造一条拉门/推门执行记录。
+            return initial, True
         checked = bool(rows) and all(
             isinstance(row, dict)
             and has_realworld_success_evidence(row.get("postcondition"))
@@ -365,8 +369,8 @@ def run_observed_microwave_task1(
         raise ValueError('现场组合入口只接受 all、load_bowl、unload_bowl')
     resolve_subtask(selection, policy=MicrowaveTaskPolicy(include_knob=include_knob))
     if scene_drift_limits is not None:
-        # 完整任务和单独子任务使用同一个现场复核绑定器；每段仍由原
-        # 观察回调提供新场景，不能把上一段的成功当作下一段的现场证据。
+        # 完整任务和单独子任务共用阶段观察/交互事件接线；按需更新真实状态，
+        # 不因每次发令增加一次全量视觉刷新或交接一致性拒止。
         observe_collision_scene, make_runtime = bind_live_scene_guard(
             observe_collision_scene, make_runtime, limits=scene_drift_limits,
         )

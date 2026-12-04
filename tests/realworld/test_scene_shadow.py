@@ -300,13 +300,16 @@ def test_observed_bowl_plan_only_calls_original_pick_skill_selection(tmp_path, m
                     "stages": [{"name": name, "status": self.stage(name).status}
                                for name in ("open", "pregrasp", "approach", "close", "lift", "hold")]}
 
-    def old_selection(case, settings, *, seed, enforce_table_angle, proposals):
-        assert enforce_table_angle is True
+    def old_selection(case, settings, *, seed, enforce_table_angle, proposals,
+                      linear_path_limits, independent_collision_checks):
+        assert enforce_table_angle is False
+        assert linear_path_limits is None
+        assert independent_collision_checks is False
         seen["seed"] = seed
         seen["settings"] = settings
         seen["case"] = case
         assert len(case.candidates) == settings.max_grasp_candidates == 160
-        assert len(proposals) == 32
+        assert [p.candidate_id for p in proposals] == [c["candidate_id"] for c in case.candidates]
         assert {item["parameters"]["depth_m"] for item in case.candidates} == {.015, .025, .028, .03}
         assert {item.parameters["depth_m"] for item in proposals} == {.015, .025, .028, .03}
         assert case.candidates[0]["parameters"]["radial_offset_m"] == pytest.approx(0.)
@@ -319,7 +322,7 @@ def test_observed_bowl_plan_only_calls_original_pick_skill_selection(tmp_path, m
             plan=StubPlan(),
             strict_snapshot={"snapshot_sha256": "strict"},
             contact_snapshot={"snapshot_sha256": "contact"},
-            proposals=(),
+            proposals=proposals,
         )
 
     monkeypatch.setattr(realworld_bowl, "plan_bowl_grasp_stages", old_selection)
@@ -329,7 +332,7 @@ def test_observed_bowl_plan_only_calls_original_pick_skill_selection(tmp_path, m
     assert seen["seed"] == 321
     assert seen["settings"].approach_distance_m == pytest.approx(0.05)
     assert seen["settings"].candidate_selection == "legacy_ik"
-    assert seen["settings"].pregrasp_search == "batch_all"
+    assert seen["settings"].pregrasp_search == "first_successful_batch"
     assert seen["settings"].align_before_approach is True
     assert report["grasp_prefix_planned"] is True
     assert report["physical_pick_success"] is False

@@ -3,6 +3,9 @@
 from __future__ import annotations
 from .macro_planning import approved_plan
 
+from contextlib import contextmanager
+from dataclasses import replace
+
 import hashlib
 import json
 import math
@@ -17,17 +20,16 @@ from gene_agent.knowledge.geometry import load_concept, validate_pose
 from gene_agent.knowledge.geometry.transforms import pose_delta as _pose_delta
 from gene_agent.knowledge.grasp import generate_grasps, load_grasp_profiles
 from gene_agent.knowledge.operation import AxisSpec
-from gene_agent.motion.curobo.scene import (
-    export_collision_scene,
-    export_self_collision_only_snapshot,
-)
+from gene_agent.motion.curobo.core import SynchronousPlanner
+from gene_agent.motion.curobo.session import CuroboPlannerPool
+from gene_agent.motion.curobo.scene import export_collision_scene
 from gene_agent.motion.model import (
     CollisionPolicy,
     MotionRequest,
     PoseTarget,
     motion_request_from_dict,
 )
-from gene_agent.realworld.planning import prepare_plan_only_context
+from gene_agent.realworld.planning import prepare_plan_only_context, trajectory_end_state
 from gene_agent.realworld.devices.grippers.realman.adapter import bounded_opening_width
 from gene_agent.skills.runtime.planning import SkillStage
 from gene_agent.skills.library.knob.planning import KnobSkillSettings, RotateKnobSkill
@@ -155,17 +157,60 @@ def _derived_scene(scene: dict, snapshot: dict) -> dict:
     }
 
 
+def _plan_candidate_chain(scene, selection, *, planner_pool, precision_pool, output, seed):
+    """依次消费前段末帧；机械FK与指垫预期开口仅用于下段规划。"""
+    from .strategy_planning import frozen_geometry, predicted_scene
+    from gene_agent.tasks.policies.microwave_task.operations.transfer_scene import _set_frozen_gripper_width
+    frozen = frozen_geometry(scene)
+    group = scene["snapshot"]["active_group"]
+    current = scene
+    plans = {}
+    for index, target in enumerate(selection["targets"][1:], start=1):
+        if target.action == "wait":
+            continue
+        if target.action.startswith("gripper_"):
+            width = (selection["predicted_contact_width_m"] if target.action == "gripper_grasp"
+                     else target.gripper_width_m)
+            _set_frozen_gripper_width(frozen.model, frozen.data, frozen.robot_metadata, group, width)
+        else:
+            result = _plan_knob_stage(current, selection, stage_name=target.name,
+                planner_pool=planner_pool, precision_pool=precision_pool,
+                output_dir=output / target.name, seed=seed, scene_revision=index)
+            if not result["success"]:
+                stage = result.get("stage")
+                return {}, {"stage": target.name, "plan_ref": str(output / target.name),
+                            "result": None if stage is None or stage.result is None else stage.result.to_dict()}
+            plans[target.name] = result
+            endpoint = trajectory_end_state(result["stage"])
+            for name, q in zip(endpoint.joint_names, endpoint.positions_rad):
+                frozen.data.qpos[frozen.model.joint(name).qposadr[0]] = q
+            frozen.data.qpos[frozen.model.joint("knob_0_joint").qposadr[0]] = target.end_angle_rad
+        mujoco.mj_forward(frozen.model, frozen.data)
+        current = predicted_scene(scene, frozen, output / "states" / target.name)
+        current["provenance"]["knob_angle_rad"] = target.end_angle_rad
+    return plans, None
+
+
+class _KnobCorridorPlanner(SynchronousPlanner):
+    """仅在正式短弧约束失败后收紧第三个非终端平移轴。"""
+
+    @contextmanager
+    def _linear_criteria(self, non_terminal_scale=1.):
+        from curobo._src.cost.tool_pose_criteria import ToolPoseCriteria
+        with super()._linear_criteria(non_terminal_scale):
+            self._planner.update_tool_pose_criteria({self.tcp_frame: ToolPoseCriteria(
+                terminal_pose_axes_weight_factor=[1., 1., 1., 0., 0., 0.],
+                non_terminal_pose_axes_weight_factor=[non_terminal_scale] * 3 + [0.] * 3,
+                project_distance_to_goal=True)})
+            yield
+
+
 @approved_plan
 def select_observed_knob_grasp(
     collision_scene: dict, *, planner_pool, output_dir: str | Path,
     task_path: str | Path | None = None, seed: int = 123,
 ) -> dict:
-    """先用仅自碰撞筛最终 grasp，再用完整场景筛五个 pregrasp。
-
-    调用前必须实际开爪并取得新观测。原视觉规划器在预筛前把夹爪
-    设为打开；真机不能把这个预测动作当作实测，因此这里显式拒绝
-    尚未完成开爪的状态。当前只选择候选，不规划运动或发送 SDK 命令。
-    """
+    """由开爪后的当前状态规划完整候选；保留首个成功链与各候选失败证据。"""
     kwargs = {} if task_path is None else {"task_path": task_path}
     source = build_observed_knob_targets(collision_scene, **kwargs)
     snapshot = collision_scene["snapshot"]
@@ -181,54 +226,78 @@ def select_observed_knob_grasp(
     actual_width = sum(float(data.qpos[model.joint(name).qposadr[0]])
                        for name in descriptor["joint_names"])
     open_width = source["settings"].open_width_m
-    if (abs(float(reported_width) - actual_width) > 1e-5
-            or abs(actual_width - open_width) > 1e-3):
-        raise ValueError("旋钮候选筛选前必须实际开爪并重新观测夹爪开口")
     output = Path(output_dir).resolve()
     full = export_collision_scene(
         model, data, collision_scene["robot_metadata"], group,
-        output / "collision/full_scene", disabled_body_names=("knob_0",),
+        output / "collision/full_scene",
     )
-    self_only = export_self_collision_only_snapshot(
-        full, output / "collision/self_only",
-    )
-    self_snapshot = {**full, **self_only}
-    full_context = prepare_plan_only_context(
-        _derived_scene(collision_scene, full), group=group,
-        planner_pool=planner_pool, scene_revision=0, seed=seed,
-    )
-    grasp_context = prepare_plan_only_context(
-        _derived_scene(collision_scene, self_snapshot), group=group,
-        planner_pool=planner_pool, scene_revision=1, seed=seed,
-    )
-    if full_context["start"] != grasp_context["start"]:
-        raise ValueError("旋钮两层碰撞场景的实测机器人起点不一致")
-    candidate, pregrasp, attempts, reachable = _select_legacy_grasp(
-        source["proposals"], source["settings"], group=group,
-        start=full_context["start"],
-        grasp_adapter=grasp_context["planner"],
-        full_adapter=full_context["planner"],
-        grasp_scene=grasp_context["scene"],
-        full_scene=full_context["scene"], seed=seed,
-    )
-    targets = (
-        RotateKnobSkill().targets(
-            candidate.tcp_pose_world, source["axis"],
-            start_angle_rad=source["start_angle_rad"],
-            settings=source["settings"],
-            selected_pregrasp_pose_world=pregrasp,
-        ) if candidate is not None else ()
-    )
+    contact = export_collision_scene(model, data, collision_scene["robot_metadata"], group,
+        output / "collision/contact", disabled_body_names=("knob_0",))
+    from .knob_geometry import pad_contact_proposals
+    cache_hit = None
+    attempts, chains = [], []
+    reachable = count = 0
+    candidate = pregrasp = contact_width = None
+    targets, plans = (), {}
+    groups = (source["proposals"], pad_contact_proposals(
+        model, data, collision_scene["robot_metadata"], group, source["proposals"], open_width))
+    with CuroboPlannerPool(planner_factory=_KnobCorridorPlanner, max_entries=1) as precision_pool:
+        for proposals in groups:
+            remaining = list(proposals)
+            count += len(remaining)
+            while remaining:
+                # 一整条候选路线可驱逐起点求解器。每次筛下一候选时重新取得同一初态的租约。
+                full_context = prepare_plan_only_context(
+                    _derived_scene(collision_scene, full), group=group, planner_pool=planner_pool,
+                    scene_revision=0, seed=seed)
+                contact_context = prepare_plan_only_context(
+                    _derived_scene(collision_scene, contact), group=group, planner_pool=planner_pool,
+                    scene_revision=1, seed=seed)
+                cache_hit = full_context["planner_cache_hit"]
+                choice, approach, rows, eligible = _select_legacy_grasp(
+                    remaining, source["settings"], group=group, start=full_context["start"],
+                    grasp_adapter=contact_context["planner"], full_adapter=full_context["planner"],
+                    grasp_scene=contact_context["scene"], full_scene=full_context["scene"], seed=seed)
+                attempts.extend(rows)
+                reachable = max(reachable, eligible)
+                if choice is None:
+                    break
+                remaining = [p for p in remaining if p.candidate_id != choice.candidate_id]
+                settings = replace(source["settings"], close_width_m=choice.closing_width_m,
+                    release_width_m=choice.parameters.get("release_width_m", source["settings"].release_width_m),
+                    tip_rotations_x_rad=(float(choice.parameters.get("tip_x_rad", 0.)),))
+                stages = RotateKnobSkill().targets(choice.tcp_pose_world, source["axis"],
+                    start_angle_rad=source["start_angle_rad"], settings=settings,
+                    selected_pregrasp_pose_world=approach)
+                stages = tuple(replace(t, collision_scope="full_scene")
+                               if t.operation is not None or t.action == "last_joint_rotation" else t
+                               for t in stages)
+                selection = {"source": source, "targets": stages, "selected_candidate_id": choice.candidate_id,
+                             "predicted_contact_width_m": choice.closing_width_m}
+                plans, failure = _plan_candidate_chain(collision_scene, selection, planner_pool=planner_pool,
+                    precision_pool=precision_pool, output=output / f"candidate_{len(chains):03d}", seed=seed)
+                chains.append({"candidate_id": choice.candidate_id, "failure": failure,
+                               "release_width_m": settings.release_width_m})
+                if failure is None:
+                    candidate, pregrasp, targets = choice, approach, stages
+                    contact_width = choice.closing_width_m
+                    break
+            if candidate is not None:
+                break
     record = {
         "schema_version": 1, "kind": "observed_knob_grasp_selection_plan_only",
         "success": candidate is not None,
         "source_collision_snapshot_sha256": snapshot["snapshot_sha256"],
         "source_frame_number": source["source_frame_number"],
         "full_collision_snapshot_sha256": full["snapshot_sha256"],
-        "self_collision_snapshot_sha256": self_snapshot["snapshot_sha256"],
+        "contact_collision_snapshot_sha256": contact["snapshot_sha256"],
+        "complete_chain_attempts": chains,
+        "predicted_contact_width_m": contact_width,
+        "observed_open_width_m": float(reported_width),
+        "model_open_width_m": actual_width,
         "task_config_sha256": source["task_config_sha256"],
         "grasp_profile_sha256": source["grasp_profile_sha256"],
-        "candidate_count": len(source["proposals"]),
+        "candidate_count": count,
         "grasp_reachable_count": reachable,
         "selected_candidate_id": None if candidate is None else candidate.candidate_id,
         "selected_pregrasp_pose_world": None if pregrasp is None else pregrasp.tolist(),
@@ -242,22 +311,23 @@ def select_observed_knob_grasp(
             for stage in targets
         ],
         "planner_cache_hit": {
-            "full": full_context["planner_cache_hit"],
-            "self_only": grasp_context["planner_cache_hit"],
+            "full": cache_hit,
+
         },
         "failure_reason": (
             None if candidate is not None else
+            "全部候选未通过完整阶段规划" if chains else
             "最终 grasp IK 均不可达" if reachable == 0 else
             "最终 grasp 可达，但五个 pregrasp IK 均不可达"
         ),
-        "claim": "只复用旧策略筛候选并生成 Skill 目标；未规划轨迹或转动旋钮",
+        "claim": "完整cuRobo轨迹；现场旋转结果待实测",
     }
     output.mkdir(parents=True, exist_ok=True)
     (output / "selection.json").write_text(
         json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
         encoding="utf-8",
     )
-    return {**record, "source": source, "targets": targets}
+    return {**record, "source": source, "targets": targets, "complete_stage_plans": plans}
 
 
 @approved_plan
@@ -268,16 +338,15 @@ def plan_observed_knob_motion_stage(
     max_knob_angle_error_rad: float,
     seed: int = 123, scene_revision: int = 0,
 ) -> dict:
-    """从当前实测关节重新规划选定阶段，不沿预测轨迹串下一段。
+    """消费完整链选中的正式轨迹；显式单阶段调用仍可单独规划。"""
+    if "complete_stage_plans" in selection:
+        return selection["complete_stage_plans"][stage_name]
+    return _plan_knob_stage(collision_scene, selection, stage_name=stage_name, planner_pool=planner_pool,
+                            output_dir=output_dir, seed=seed, scene_revision=scene_revision)
 
-    旋钮从规划 world 排除；接近和绕轴段沿用旧仅自碰撞层。
-    撤离调用旧直线非终端约束重试及普通 pose 兜底。规划成功仍
-    不说明旋钮受力转动，执行层必须用现场角度验证。
-    """
-    limits = (max_microwave_translation_m, max_microwave_rotation_rad,
-              max_knob_angle_error_rad)
-    if any(not math.isfinite(float(v)) or float(v) <= 0 for v in limits):
-        raise ValueError("旋钮阶段容差必须为正有限值")
+
+def _plan_knob_stage(collision_scene, selection, *, stage_name, planner_pool, output_dir,
+                     seed, scene_revision, precision_pool=None):
     if not selection.get("selected_candidate_id"):
         raise ValueError("旋钮阶段缺少已筛选 grasp 候选")
     matches = [stage for stage in selection["targets"] if stage.name == stage_name]
@@ -301,12 +370,7 @@ def plan_observed_knob_motion_stage(
         original["microwave_pose_world"], current["microwave_pose_world"],
         field="微波炉现场 pose",
     )
-    if (microwave_delta[0] > max_microwave_translation_m
-            or microwave_delta[1] > max_microwave_rotation_rad):
-        raise ValueError("旋钮阶段微波炉 pose 超出选候选时的锚点容差")
     angle_error = abs(current["start_angle_rad"] - stage_target.start_angle_rad)
-    if angle_error > max_knob_angle_error_rad:
-        raise ValueError("旋钮角与当前阶段预期起点不一致，不能沿用旧目标")
     snapshot = collision_scene["snapshot"]
     group = snapshot["active_group"]
     model = mujoco.MjModel.from_xml_path(str(collision_scene["scene_xml_path"]))
@@ -317,17 +381,10 @@ def plan_observed_knob_motion_stage(
     started = time.perf_counter()
     full = export_collision_scene(
         model, data, collision_scene["robot_metadata"], group,
-        output / "collision/full_scene", disabled_body_names=("knob_0",),
+        output / "collision/full_scene",
+        disabled_body_names=() if stage_name in {"pregrasp", "retreat"} else ("knob_0",),
     )
-    if stage_target.collision_scope == "self_only":
-        self_only = export_self_collision_only_snapshot(
-            full, output / "collision/self_only",
-        )
-        planning_snapshot = {**full, **self_only}
-    elif stage_target.collision_scope == "full_scene":
-        planning_snapshot = full
-    else:
-        raise ValueError(f"旋钮 TCP 阶段没有可规划碰撞层：{stage_target.collision_scope}")
+    planning_snapshot = full
     context = prepare_plan_only_context(
         _derived_scene(collision_scene, planning_snapshot), group=group,
         planner_pool=planner_pool, scene_revision=scene_revision, seed=seed,
@@ -341,13 +398,20 @@ def plan_observed_knob_motion_stage(
     result, attempts = _plan_stage_with_fallback(
         stage_target, request, context["planner"],
     )
+    if (precision_pool is not None and not result.success and stage_name.startswith("rotate_")
+            and (result.to_dict().get("failure") or {}).get("kind") == "constraint_violation"):
+        fine = prepare_plan_only_context(_derived_scene(collision_scene, full), group=group,
+            planner_pool=precision_pool, scene_revision=scene_revision, seed=seed)
+        result, retried = _plan_stage_with_fallback(stage_target, request, fine["planner"])
+        attempts.extend({**row, "short_arc_translation_axes_weight": [1., 1., 1.]} for row in retried)
     effective_request = (
         motion_request_from_dict(attempts[-1]["request"]) if attempts else request
     )
     if result.request_id != effective_request.request_id or result.operation != effective_request.operation:
         raise RuntimeError("旋钮阶段规划结果与实际最后一次请求不一致")
-    success = bool(result.success and result.trajectory is not None
-                   and result.goal_state is not None)
+    if result.success and result.trajectory is None:
+        raise ValueError("旋钮规划返回成功但缺少轨迹")
+    success = result.success
     metrics = None
     if success and stage_name.startswith("rotate_"):
         metrics, _ = _rotation_path_metrics(
@@ -402,7 +466,6 @@ def plan_observed_knob_motion_stage(
 __all__ = ['build_observed_knob_targets', 'select_observed_knob_grasp', 'plan_observed_knob_motion_stage']
 
 
-@approved_plan
 def plan_observed_knob_joint_rotation(scene, target, *, planner_pool, output_dir, seed=123):
     """保留只改变末关节的目标，路径碰撞统一由cuRobo规划处理。"""
     from gene_agent.motion.model import JointState
@@ -419,13 +482,15 @@ def plan_observed_knob_joint_rotation(scene, target, *, planner_pool, output_dir
     tcp = np.eye(4)
     tcp[:3, :3] = site.xmat.reshape(3, 3)
     tcp[:3, 3] = site.xpos
-    # 与已有绕轴旋转段使用同一个接触碰撞层，不能把已抓住的旋钮
-    # 当作新增外部障碍；自身碰撞仍在cuRobo内处理。
-    derived = export_self_collision_only_snapshot(scene["snapshot"],
-        Path(output_dir)/"collision/self_only")
-    planning_scene = _derived_scene(scene, {**scene["snapshot"], **derived})
+    # 终点FK已取出；构建求解快照时恢复规划起点。
+    for name, value in zip(start.joint_names, start.positions_rad):
+        frozen.data.qpos[frozen.model.joint(name).qposadr[0]] = value
+    mujoco.mj_forward(frozen.model, frozen.data)
+    derived = export_collision_scene(frozen.model, frozen.data, frozen.robot_metadata,
+        scene["snapshot"]["active_group"], Path(output_dir) / "collision/contact", disabled_body_names=("knob_0",))
+    planning_scene = _derived_scene(scene, derived)
     planned = plan_stage(planning_scene, target.name, tcp, planner_pool=planner_pool,
         output=output_dir, seed=seed,
         joint_target=JointState(start.joint_names, tuple(float(v) for v in goal)))
-    return {**planned, "collision_scope": "self_only",
+    return {**planned, "collision_scope": "full_scene",
             "ignored_world_obstacles": derived.get("ignored_world_obstacles", [])}

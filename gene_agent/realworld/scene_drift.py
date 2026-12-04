@@ -1,8 +1,9 @@
-"""发真机命令前对照重新观测的规划条件。
+"""现场差异的离线诊断，以及阶段观察/执行事件的兼容接线。
 
 同一物体的 FoundationPose 结果会有毫米级抖动，因此不能直接要求
 两个碰撞快照 hash 相等。这里先要求资产、碰撞名单和来源一致，再用
 调用方显式给出的误差界比较两臂、夹爪、门、旋钮和物体 pose。
+这些比较不自动成为真机发令前的新帧或状态一致性拒止。
 """
 
 from __future__ import annotations
@@ -196,22 +197,16 @@ def bind_live_scene_guard(
     observe_collision_scene: Callable[[], dict],
     make_runtime: Callable[[str], RealWorldRuntime], *, limits: SceneDriftLimits,
 ) -> tuple[Callable[[], dict], Callable[[str], RealWorldRuntime]]:
-    """让现有同步子任务的两个注入接口共用一份规划现场。
+    """保留旧入口名，转发阶段观察和交互事件，不安装逐指令感知 guard。
 
-    子任务仍按原顺序调用 ``observe_collision_scene()`` 和
-    ``make_runtime(stage_hash)``。工厂只保存当前阶段的真实物理现场；
-    阶段 hash 可以是允许接触/附着后的派生碰撞快照。执行前从原始观察器
-    另取新帧，比较物理现场，同时 Runtime 仍核对真正规划阶段的 hash。
-    这不会改变 Knowledge、运动请求或旧 Viser/MuJoCo 的行为。
+    感知刷新由 OperationPerception 的大阶段关键帧事件决定；运行时原有
+    SDK读取/执行检查保持。compare_scene_drift 仅供显式诊断调用。
     """
     if not isinstance(limits, SceneDriftLimits):
         raise TypeError("limits 必须是 SceneDriftLimits")
     last_scene: dict | None = None
-    operation_state_reuse = False
 
     def use_operation_state():
-        nonlocal operation_state_reuse
-        operation_state_reuse = True
         callback = getattr(observe_collision_scene, "use_operation_state", None)
         if callback is not None:
             callback()
@@ -233,35 +228,7 @@ def bind_live_scene_guard(
         runtime = make_runtime(stage_snapshot_sha256)
         if not isinstance(runtime, RealWorldRuntime):
             raise TypeError("现场复核只能接入 RealWorldRuntime")
-        if runtime.pre_execute_scene_check is not None:
-            raise ValueError("Runtime 已有现场复核，不能悄悄覆盖")
-        planned_scene = last_scene
-        runtime.preview_scene = planned_scene
-
-        def recheck() -> CheckResult:
-            current_scene = observe_collision_scene()
-            result = compare_scene_drift(planned_scene, current_scene, limits=limits)
-            provenance = current_scene["provenance"]
-            group = runtime.robot.group
-            live = provenance.get("live_state") or {}
-            stamps = live.get("robot_sample_times", {}).get(group)
-            sample = None if not stamps else {
-                "group": group, **stamps,
-                "joint_positions_rad": provenance["joint_positions_by_group_rad"][group],
-                "width_m": provenance["gripper_widths_m"][group],
-                "width_source": live.get("gripper_width_sources", {}).get(group)}
-            return CheckResult(
-                result.status, result.source,
-                {**result.evidence,
-                 "planned_stage_snapshot_sha256": stage_snapshot_sha256,
-                 "robot_sample": sample},
-                result.reason,
-            )
-
-        recheck.provides_robot_sample = True
-        # retreat后的操作只消费当前阶段现场；SDK发令前起点读取仍由runtime负责。
-        if not operation_state_reuse:
-            runtime.pre_execute_scene_check = recheck
+        runtime.preview_scene = last_scene
         callback = getattr(observe_collision_scene, "before_interaction", None)
         if callback is not None:
             if runtime.before_interaction is not None and runtime.before_interaction != callback:

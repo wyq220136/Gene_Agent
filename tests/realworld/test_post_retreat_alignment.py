@@ -16,7 +16,7 @@ from gene_agent.realworld.microwave.door_planning import _prepare_push_open_phas
 from gene_agent.skills.library.door.sequence import DoorPhase
 
 
-def test_command_recheck_is_kept_before_retreat_and_absent_after_switch():
+def test_command_recheck_is_not_restored_before_or_after_retreat_switch():
     reads = []
     def observe():
         reads.append('capture')
@@ -28,7 +28,7 @@ def test_command_recheck_is_kept_before_retreat_and_absent_after_switch():
     observer, runtime = bind_live_scene_guard(observe, factory,
         limits=SceneDriftLimits(.02, .2, .02, .005, .1))
     observer()
-    assert runtime('planned').pre_execute_scene_check is not None
+    assert runtime('planned').pre_execute_scene_check is None
     use_operation_observations(observer)
     assert runtime('planned').pre_execute_scene_check is None
     assert reads == ['capture']
@@ -156,6 +156,13 @@ def test_last_joint_goal_keeps_other_joints_and_uses_typed_planning(tmp_path, mo
         'robot_metadata': {'joint_groups': {'right': ['j1', 'j2']}, 'tcp_sites': {'right': 'tcp'}},
         'provenance': {'joint_positions_by_group_rad': {'right': [.1, .2]}}}
     original = deepcopy(scene)
+    def contact_scene(model,data,metadata,group,output_dir,**kwargs):
+        assert group=='right' and kwargs['disabled_body_names']==('knob_0',)
+        # 本测试只验证末关节目标与发给正式规划器的场景接线；微型机器人
+        # 不包含真实微波炉资产，实际场景导出另由scene_shadow覆盖。
+        np.testing.assert_allclose(data.qpos,[.1,.2])
+        return {**scene['snapshot'],'snapshot_sha256':'contact'}
+    monkeypatch.setattr(knob_planning,'export_collision_scene',contact_scene)
     def plan(actual, name, target, **kwargs):
         assert name == 'rotate'
         assert actual['provenance']['derived_from_collision_snapshot_sha256'] == 'actual'

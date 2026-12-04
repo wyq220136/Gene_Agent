@@ -27,7 +27,8 @@ def _reused_report(report):
     for key in ('planning_wall_s','planning_duration_s'):
         if key in result:
             result['original_'+key]=result[key];result[key]=0.
-    for key in ('stage','lift_stage','preplace_stage','held_turn_stage','pre_extract_1_stage'):
+    for key in ('stage','lift_stage','preplace_stage','insert_stage','place_stage','held_turn_stage',
+                'pre_extract_1_stage','pre_extract_2_stage','grasp_stage'):
         if key in result and hasattr(result[key],'request'):result[key]=_reused_stage(result[key])
     return result
 

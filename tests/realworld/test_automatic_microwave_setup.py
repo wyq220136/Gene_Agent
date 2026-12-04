@@ -144,7 +144,9 @@ def test_handle_orientation_change_at_same_center_is_not_cabinet_motion(
 def test_handle_center_off_orbit_still_rejected_with_numeric_evidence(prepared_no_knob, radial, axial):
     _, record = prepared_no_knob
     reader = LiveArticulationReader(record)
-    reader(observed(record))
+    initial = observed(record)
+    reader(initial)
+    initial_anchor = reader.anchor(initial)
     frame = observed(record, frame=2, door=math.radians(40))
     point, axis, _ = reader._joint("door")
     center = (frame.object_poses_sdk[setup.MICROWAVE] @ reader.handle_local)[:3, 3]
@@ -161,8 +163,7 @@ def test_handle_center_off_orbit_still_rejected_with_numeric_evidence(prepared_n
     assert evidence["radius_error_m"] == pytest.approx(radial)
     assert evidence["axial_error_m"] == pytest.approx(axial)
     assert evidence["max_translation_m"] == .025
-    with pytest.raises(ValueError, match="尚未通过当前帧几何核对"):
-        reader.anchor(frame)
+    assert reader.anchor(frame) == initial_anchor
 
 
 def test_orbit_check_does_not_depend_on_mesh_coordinate_origin(prepared_no_knob):
@@ -215,14 +216,13 @@ def test_handle_orbit_change_does_not_disable_knob_orientation_check(prepared):
         reader(frame)
 
 
-def test_rejects_repeated_frames_missing_knob_and_cabinet_motion(prepared):
+def test_accepts_reused_frame_and_checks_enabled_parts_and_handle_orbit(prepared):
     _, record = prepared
     reader = LiveArticulationReader(record, include_knob=True)
     frame = observed(record)
-    reader(frame)
-    with pytest.raises(ValueError, match="同一新帧"):
-        reader(frame)
-    with pytest.raises(ValueError, match="同一新帧"):
+    first = reader(frame)
+    assert reader(frame) == first
+    with pytest.raises(ValueError, match="启用对象"):
         reader(collision_objects(observed(record, frame=2)))
     moved = observed(record, frame=2)
     moved.object_poses_sdk[setup.MICROWAVE][2, 3] += .1
@@ -281,13 +281,12 @@ def test_rotate_knob_is_blocked_before_devices(prepared_no_knob, monkeypatch, tm
     assert not (tmp_path / "disabled").exists()
 
 
-def test_no_knob_reader_still_rejects_reused_frame_and_moved_handle(prepared_no_knob):
+def test_no_knob_reader_accepts_reused_frame_and_checks_handle_orbit(prepared_no_knob):
     _, record = prepared_no_knob
     reader = LiveArticulationReader(record)
     frame = observed(record)
-    reader(frame)
-    with pytest.raises(ValueError, match="同一新帧"):
-        reader(frame)
+    first = reader(frame)
+    assert reader(frame) == first
     moved = observed(record, frame=2)
     moved.object_poses_sdk[setup.MICROWAVE][2, 3] += .1
     with pytest.raises(ValueError, match="柜体可能移动"):
@@ -640,9 +639,9 @@ def test_pick_refreshes_bowl_without_handle_orbit_and_keeps_original_times(prepa
         refresh = value.perception_refresh
         assert refresh["refreshed_object_ids"] == sorted(keys)
         assert setup.MICROWAVE in refresh["retained_object_ids"]
-        assert refresh["object_observations"][setup.MICROWAVE]["observed_at_unix_ms"] == 0.
-        assert angles["door"]["observed_at_unix_ms"] == 0.
-        assert anchor["verified_at_unix_ms"] == 0.
+        assert refresh["object_observations"][setup.MICROWAVE]["observed_at_unix_ms"] is None
+        assert angles["door"]["observed_at_unix_ms"] is None
+        assert anchor["verified_at_unix_ms"] is None
         assert refresh["retained_cabinet_anchor"] is True
 
 
@@ -697,7 +696,8 @@ def test_knob_scope_does_not_refresh_handle_or_bowl(prepared):
     assert set(scope.selected_sessions(record["sessions"])) == {setup.KNOB}
     _, angles, anchor = scope.consume(_partial_observation(record, {setup.KNOB}, knob=.4))
     assert angles["knob"]["angle_rad"] == pytest.approx(.4)
-    assert angles["door"]["observed_at_unix_ms"] == anchor["verified_at_unix_ms"] == 0.
+    assert angles["door"]["observed_at_unix_ms"] is None
+    assert anchor["verified_at_unix_ms"] is None
 
 
 def test_transition_runs_no_object_estimation_and_rejects_unknown_scope(prepared_no_knob):
@@ -774,7 +774,10 @@ def test_scoped_observer_exports_real_scene_with_retained_microwave(prepared_no_
         assert provenance["pose_source_modes"][setup.MICROWAVE] == "verified_stationary_anchor"
         assert any(row["body_name"].startswith("microwave") for row in value["snapshot"]["records"])
         assert any(row["body_name"]=="bowl" for row in value["snapshot"]["records"])
-    assert second["provenance"]["source_frame_number"] > first["provenance"]["source_frame_number"]
+    assert ticks == [1]
+    assert second["provenance"]["source_frame_number"] == first["provenance"]["source_frame_number"]
+    assert second["provenance"]["source_timestamp_ms"] == first["provenance"]["source_timestamp_ms"]
+    assert second["provenance"]["perception_refresh"]["camera_sample_mode"] == "retained"
 
     from gene_agent.realworld.scene_drift import compare_scene_drift, SceneDriftLimits
     checked = compare_scene_drift(first, second, limits=SceneDriftLimits(.005,.15,.02,.005,.05))
@@ -862,7 +865,7 @@ def test_full_task_routes_first_operation_through_guard(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("bad", ["duplicate", "unverified", "extrinsic", "old_time"])
-def test_bowl_only_scope_preserves_new_frame_and_calibration_checks(prepared_no_knob, bad):
+def test_bowl_keyframe_records_returned_frame_and_verifies_source(prepared_no_knob, bad):
     from dataclasses import replace
     from gene_agent.realworld.microwave.operation_perception import OperationPerception
     _, record=prepared_no_knob
@@ -870,6 +873,7 @@ def test_bowl_only_scope_preserves_new_frame_and_calibration_checks(prepared_no_
     scope.begin_operation("pick_bowl")
     first=_partial_observation(record,{setup.BOWL},frame=1)
     scope.consume(first)
+    scope.after_interaction("lift", "motion")
     current=_partial_observation(record,{setup.BOWL},frame=2)
     if bad=="duplicate": current=first
     elif bad=="unverified": current=replace(current,pose_frame_verified=False)
@@ -877,8 +881,13 @@ def test_bowl_only_scope_preserves_new_frame_and_calibration_checks(prepared_no_
     else:
         transform=np.eye(4);transform[0,3]=.1
         current=replace(current,T_sdk_camera=transform)
-    with pytest.raises(ValueError,match="新帧|外参"):
-        scope.consume(current)
+    if bad in {"duplicate", "old_time"}:
+        result, _, _ = scope.consume(current)
+        assert result.frame_number == current.frame_number
+        assert result.timestamp_ms == current.timestamp_ms
+    else:
+        with pytest.raises(ValueError,match="来源|外参"):
+            scope.consume(current)
 
 
 def test_post_contact_wait_happens_before_next_capture_once(prepared_no_knob):

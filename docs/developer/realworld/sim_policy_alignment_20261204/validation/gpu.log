@@ -1,0 +1,4 @@
+{"case": "nearby_pose", "success": true, "backend": "curobo", "wall_s": 14.325409811921418}
+{"case": "nearby_linear", "success": true, "backend": "curobo", "wall_s": 0.5412631670478731}
+{"case": "unreachable_target", "success": false, "backend": "curobo", "wall_s": 20.01141806389205}
+GPU integration positive/negative controls completed

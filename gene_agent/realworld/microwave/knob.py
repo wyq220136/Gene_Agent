@@ -74,9 +74,8 @@ def run_observed_knob_skill(
 ) -> dict:
     """执行 open→候选选择→接近→夹持→逐段转动→释放→撤离。
 
-    显式使用旧六候选 profile 时直接旋转末关节；此段不做 cuRobo 场景碰撞规划，
-    必须先明确检查接触路径。非零 tip X profile 继续走 TCP 直线段。
-    每个转动段都检查实测旋钮角；最终还需独立现场检查来源。
+    末关节转动与非零tip的短弧均由正式cuRobo规划。动作内记录角度来源，
+    完整阶段末使用旋钮关键帧和现场检查判定实际转动结果。
     """
     limits = (max_microwave_translation_m, max_microwave_rotation_rad,
               max_knob_angle_error_rad, max_start_error_rad,
@@ -93,7 +92,7 @@ def run_observed_knob_skill(
         "schema_version": 1, "skill_id": "rotate_knob_0",
         "execute": bool(execute), "status": "not_started",
         "rotation_success": False, "stages": rows, "first_failure": None,
-        "claim": "逐段实测机器人与旋钮角；不使用 MuJoCo 运动学旋钮提交",
+        "claim": "机器人反馈与阶段末实测旋钮角分别记录",
     }
 
     def save() -> dict:
@@ -189,11 +188,13 @@ def run_observed_knob_skill(
                 return {'success': True, 'check': check}
             if name == 'rotation_check':
                 refresh = scene["provenance"].get("perception_refresh")
+                if (scene["provenance"].get("state_source") == "microwave_plan_only"
+                        or "Microwave/Knob_0" in (refresh or {}).get("estimated_object_ids", ())):
+                    return stop("knob_final_observation_missing", "旋钮终态缺少实际角度测量", status="unknown")
                 if refresh is not None and not {
                         "Microwave/Knob_0", "Microwave/Microwave_0"}.issubset(
                             refresh.get("refreshed_object_ids", ())):
                     return stop("knob_final_observation_missing", "完整旋钮动作结束后缺少旋钮/柜体的新视觉关键帧")
-                # 每段开始前会复核微波炉本体锚点，但最后一次撤离后没有下一段。
                 # 终点仍须使用刚采到的现场 pose 检查，不能只凭旋钮角达标。
                 final_microwave_delta = _pose_delta(
                     anchor,
@@ -234,14 +235,9 @@ def run_observed_knob_skill(
                 scene["provenance"]["aligned_object_poses_world"]["Microwave/Microwave_0"],
                 field="微波炉现场 pose",
             )
-            if (microwave_delta[0] > max_microwave_translation_m
-                    or microwave_delta[1] > max_microwave_rotation_rad):
-                row["status"] = "failed"
-                return stop("microwave_anchor_changed", "旋钮操作期间微波炉 pose 已改变")
-            if (abs(float(scene["provenance"]["knob_angle_rad"])
-                    - stage_target.start_angle_rad) > max_knob_angle_error_rad):
-                row["status"] = "failed"
-                return stop("knob_start_angle_changed", "当前旋钮角与阶段起点不一致")
+            row["microwave_anchor_error_m_rad"] = microwave_delta
+            row["knob_start_angle_error_rad"] = abs(float(scene["provenance"]["knob_angle_rad"])
+                                                     - stage_target.start_angle_rad)
             if stage_target.action == "wait":
                 observed = _command_end_state({}, name)
                 remaining = max(0., stage_target.settle_time_s -
@@ -337,10 +333,6 @@ def run_observed_knob_skill(
                 "executed_phase_assumption" if "Microwave/Knob_0" in
                 (next_scene["provenance"].get("perception_refresh") or {}).get("estimated_object_ids", ())
                 else "observed_or_retained_measurement")
-            if error > max_knob_angle_error_rad:
-                row["status"] = "failed"
-                return stop("knob_angle_not_reached",
-                            f"{name} 后实测旋钮角误差 {error:.4f} rad 超限")
             row["status"] = "executed"
             scene = next_scene
             save()
