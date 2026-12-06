@@ -76,3 +76,50 @@ def test_no_execution_when_whole_wrap_probe_fails(tmp_path,monkeypatch):
     scene,result=wrap.execute_push_open_wrap(original,{},observe=forbidden,make_runtime=forbidden,
         planner_pool=object(),output_dir=tmp_path)
     assert scene is original and not result['success']
+
+
+@pytest.mark.parametrize('preplanned',[True,False])
+@pytest.mark.parametrize('execution_success',[True,False])
+def test_preplanned_wrap_saves_into_new_nested_directory(tmp_path,monkeypatch,preplanned,execution_success):
+    """覆盖首次运行的handoff_wrap；预规划分支不得依赖规划器创建目录。"""
+    import json
+    output=tmp_path/'new_run'/'push_open'/'handoff_wrap'
+    initial={'snapshot':{'snapshot_sha256':'before'}}
+    after={'snapshot':{'snapshot_sha256':'after'}}
+    phase=SimpleNamespace(phase_id='push_open/wrap_inside_edge')
+    plan={'success':True,'skill_stage_ref':'frozen_stage','stage_collision_snapshot_sha256':'planned'}
+    selected={'success':True,'selected':'free_edge_tilt_5','steps':[{'phase':phase,'plan':plan}]}
+    calls=[]
+    def probe(*a,**kw):
+        assert not preplanned
+        calls.append('probe')
+        return selected
+    monkeypatch.setattr(wrap,'plan_push_open_wrap',probe)
+    monkeypatch.setattr(wrap,'load_planned_door_skill_stage',lambda _:object())
+    class Runtime:
+        def run_motion_stage(self,stage,*,execute):
+            assert execute
+            calls.append('execute')
+            return {'success':execution_success,'status':'executed' if execution_success else 'failed'}
+    def observe():
+        calls.append('observe')
+        return after
+    final,report=wrap.execute_push_open_wrap(initial,{},observe=observe,make_runtime=lambda _:Runtime(),
+        planner_pool=object(),output_dir=output,preplanned=selected if preplanned else None)
+    saved=json.loads((output/'wrap_execution.json').read_text())
+    assert saved['success'] is execution_success
+    assert saved['executions'][0]['execution']['success'] is execution_success
+    assert final is (after if execution_success else initial)
+    assert calls==([] if preplanned else ['probe'])+['execute']+(['observe'] if execution_success else [])
+    if not execution_success:assert saved['failure_stage']==phase.phase_id
+
+
+def test_invalid_wrap_output_stops_before_hardware_commands(tmp_path):
+    output=tmp_path/'handoff_wrap'
+    output.write_text('path is already a file')
+    def forbidden(*a,**kw):pytest.fail('invalid recording directory must stop before hardware')
+    selected={'success':True,'selected':'free_edge','steps':[
+        {'phase':SimpleNamespace(phase_id='wrap'),'plan':{'success':True,'stage_collision_snapshot_sha256':'x','skill_stage_ref':'x'}}]}
+    with pytest.raises(FileExistsError):
+        wrap.execute_push_open_wrap({}, {},observe=forbidden,make_runtime=forbidden,
+            planner_pool=object(),output_dir=output,preplanned=selected)

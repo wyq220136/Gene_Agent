@@ -450,7 +450,7 @@ def test_push_width_command_precedes_precontact_and_scene_uses_actual_width(tmp_
     options=_options(tmp_path,observe,lambda _:Runtime(),execute=True)
     options.update(skill_id='push_open')
     from gene_agent.realworld.microwave import door_wrap
-    monkeypatch.setattr(door_wrap,'execute_push_open_wrap',lambda scene,current,**kw:(scene,{'success':True,'selected':'free_edge_tilt_5'}))
+    monkeypatch.setattr(door_wrap,'execute_push_open_wrap',lambda scene,current,**kw:(scene,{'success':True,'selected':'free_edge_tilt_5','precontact_plan':plan(scene,current)}))
     report=door_skill.run_observed_door_skill(**options)
     assert report['success'] is gripper_success,report.get('first_failure')
     assert events==(['prepare_20mm','select_inner','plan_inner','execute_inner']

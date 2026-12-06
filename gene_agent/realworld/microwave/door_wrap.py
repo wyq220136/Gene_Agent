@@ -180,6 +180,8 @@ def execute_push_open_wrap(scene, targets, *, observe, make_runtime, planner_poo
                           seed=123, planner_mode=None, preplanned=None):
     """正式执行逐段消费SDK实测起点；中途不调用物体重新感知。"""
     output=Path(output_dir)
+    # 预规划分支不会调用规划器建目录；在任何真实动作前准备记录路径。
+    output.mkdir(parents=True, exist_ok=True)
     selected=preplanned if preplanned is not None else plan_push_open_wrap(
         scene,targets,planner_pool=planner_pool,output_dir=output/'probe',seed=seed,planner_mode=planner_mode)
     report={k:v for k,v in selected.items() if k!='steps'};report['executions']=[]
