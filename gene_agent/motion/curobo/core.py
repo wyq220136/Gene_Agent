@@ -585,6 +585,10 @@ class SynchronousPlanner:
             from ..collision import MountingCollisionValidator
             self._validator = MountingCollisionValidator(self.kinematics, self.scene_model, self.mounting_contact_policy)
         self._ik = self._planner = None
+        # 位姿目标和显式关节目标各自捕获图，不在同一solver内切换目标结构。
+        self._motion_planners = {}
+        self._active_motion_mode = None
+        self._gpu_failure = None
         self._ik_batches = {}
         self._collision_checker = None
         # 一个规划实例绑定固定场景；40 个抓取候选共用同一起始关节状态。
@@ -603,6 +607,7 @@ class SynchronousPlanner:
         self._update_runtime_geometry(robot_config,gripper_snapshot,held_object)
 
     def _update_runtime_geometry(self, robot_config, gripper_snapshot, held_object):
+        self._check_gpu_state()
         from .session import _geometry_reuse_settings
         old = _geometry_reuse_settings({"robot_config": self._source_robot_config,
                                       "gripper_snapshot": self._gripper_snapshot,"held_object":self.held_object})
@@ -621,7 +626,7 @@ class SynchronousPlanner:
                 finger_links=held_object['finger_links'],spheres_link=held_object['spheres_link'])
         from curobo.kinematics import KinematicsCfg
         fresh = KinematicsCfg.from_robot_yaml_file(copy.deepcopy(config))
-        solvers = [self._planner, self._ik, *self._ik_batches.values(), self._collision_checker]
+        solvers = [*self._motion_solver_instances(), self._ik, *self._ik_batches.values(), self._collision_checker]
         models = [self.kinematics] + [solver.kinematics for solver in solvers if solver is not None]
         # MotionPlanner 内的 IK/trajopt/graph 共享 KinematicsParams；这里同时
         # 包含独立 batch IK 和碰撞复核器，先逐一核对，再做原位 copy。
@@ -654,7 +659,8 @@ class SynchronousPlanner:
 
     def reset_seed(self) -> None:
         """重置求解采样而不销毁已捕获的 CUDA Graph。"""
-        for solver in (self._planner, self._ik, *self._ik_batches.values()):
+        self._check_gpu_state()
+        for solver in (*self._motion_solver_instances(), self._ik, *self._ik_batches.values()):
             if solver is not None:
                 solver.reset_seed()
 
@@ -682,6 +688,7 @@ class SynchronousPlanner:
         兼容。任一 backend 更新异常时本实例可能处于混合状态，调用方必须
         丢弃整个实例，不能继续使用。
         """
+        self._check_gpu_state()
         if not scene_scope or scene_model is None:
             raise ValueError("scene update 必须提供明确场景和 scope")
         if scene_collision_cache(scene_model) != self.collision_cache:
@@ -698,7 +705,7 @@ class SynchronousPlanner:
             from .batch_world import apply_batch
             names = {name for objects in scene_model.values() for name in objects}
             worlds = []
-            for solver in (self._planner, self._ik, *self._ik_batches.values()):
+            for solver in (*self._motion_solver_instances(), self._ik, *self._ik_batches.values()):
                 if solver is not None:
                     worlds.append((solver.scene_collision_checker, names))
             if self._collision_checker is not None:
@@ -711,7 +718,7 @@ class SynchronousPlanner:
         else:
             from curobo._src.geom.types import SceneCfg
             scene_cfg = SceneCfg.create(copy.deepcopy(scene_model))
-            for solver in (self._planner, self._ik, *self._ik_batches.values(), self._collision_checker):
+            for solver in (*self._motion_solver_instances(), self._ik, *self._ik_batches.values(), self._collision_checker):
                 if solver is not None:
                     solver.update_world(scene_cfg)
         self.scene_model = copy.deepcopy(scene_model)
@@ -752,7 +759,7 @@ class SynchronousPlanner:
         原来的规划或场景更新异常。
         """
         released: set[int] = set()
-        solvers = [self._planner, self._ik, *self._ik_batches.values()]
+        solvers = [*self._motion_solver_instances(), self._ik, *self._ik_batches.values()]
         for solver in solvers:
             if solver is None or id(solver) in released:
                 continue
@@ -764,13 +771,62 @@ class SynchronousPlanner:
                 except Exception:
                     pass
         self._planner = None
+        getattr(self, "_motion_planners", {}).clear()
+        self._active_motion_mode = None
         self._ik = None
         self._ik_batches.clear()
         self._collision_checker = None
         self._validator = None
         self._start_validation_cache.clear()
 
+    def _motion_solver_instances(self):
+        """包含非活动模式的solver，确保场景/夹爪同步和释放不遗漏。"""
+        unique = {}
+        for solver in [self._planner, *getattr(self, "_motion_planners", {}).values()]:
+            if solver is not None:
+                unique[id(solver)] = solver
+        return tuple(unique.values())
+
+    def _check_gpu_state(self):
+        error = getattr(self, "_gpu_failure", None)
+        if error is not None:
+            raise error
+
+    def _raise_gpu_failure(self, error):
+        from .gpu_failure import is_gpu_state_error, gpu_state_error
+        if is_gpu_state_error(error):
+            if getattr(self, "_gpu_failure", None) is None:
+                self._gpu_failure = gpu_state_error(error)
+            if self._gpu_failure is error:
+                raise error
+            raise self._gpu_failure from error
+
+    def _select_motion_planner(self, mode):
+        self._check_gpu_state()
+        cache = getattr(self, "_motion_planners", None)
+        if cache is None:
+            # 未调用构造器的离线注入实例按其首次请求绑定模式。
+            cache = self._motion_planners = {}
+            if self._planner is not None:
+                cache[mode] = self._planner
+        hit = mode in cache
+        if not hit:
+            from curobo.motion_planner import MotionPlanner, MotionPlannerCfg
+            config = MotionPlannerCfg.create(robot=copy.deepcopy(self.robot_config), scene_model=self.scene_model,
+                collision_cache=self.collision_cache,
+                optimizer_collision_activation_distance=self.optimizer_collision_activation_distance,
+                self_collision_check=True, num_ik_seeds=16, num_trajopt_seeds=4,
+                store_debug=(self.diagnostic_output_dir is not None and self.planner_mode is PlannerMode.DEVELOPMENT),
+                **self.runtime_options)
+            config.trajopt_solver_config.interpolation_dt = 0.025
+            cache[mode] = MotionPlanner(config)
+        self._planner = cache[mode]
+        self._active_motion_mode = mode
+        self.gripper_metadata.update(motion_solver_mode=mode, motion_solver_cache_hit=hit)
+        return self._planner
+
     def _state(self, names, positions):
+        self._check_gpu_state()
         from curobo.types import JointState
         ordered = ordered_positions(names, positions, self.joint_names)
         tensor = self.torch.as_tensor(ordered, device="cuda", dtype=self.torch.float32).unsqueeze(0)
@@ -1629,19 +1685,8 @@ class SynchronousPlanner:
                 with optimizer_mounting_mask(self._ik.kinematics, self.mounting_contact_policy) if self._validator else nullcontext():
                     raw = self._ik.solve_pose(goal, current_state=start)
             else:
-                if self._planner is None:
-                    from curobo.motion_planner import MotionPlanner, MotionPlannerCfg
-                    planner_config = MotionPlannerCfg.create(robot=copy.deepcopy(self.robot_config), scene_model=self.scene_model,
-                        collision_cache=self.collision_cache,
-                        optimizer_collision_activation_distance=self.optimizer_collision_activation_distance,
-                        self_collision_check=True, num_ik_seeds=16, num_trajopt_seeds=4,
-                        store_debug=(self.diagnostic_output_dir is not None
-                                     and self.planner_mode is PlannerMode.DEVELOPMENT),
-                        **self.runtime_options)
-                    # 新旧 create 签名不同；两版都在 TrajOpt 配置中消费此字段。
-                    # 在创建 solver 前显式设置，保持原有 25 ms 采样语义。
-                    planner_config.trajopt_solver_config.interpolation_dt = 0.025
-                    self._planner = MotionPlanner(planner_config)
+                mode = "cspace" if getattr(self, "_cspace_goal_positions", None) is not None else "pose"
+                self._select_motion_planner(mode)
                 phase_timing["solver_initialization_s"] = time.perf_counter()-initialization_started
                 from gene_agent.feedback.runtime_timing import record_runtime_duration
                 record_runtime_duration("curobo_initialization", "single_solver_initialization",
@@ -2013,6 +2058,7 @@ class SynchronousPlanner:
                         random_seed=self.random_seed, start_state_check=start_check,
                         duration_s=time.perf_counter()-started, timing=phase_timing)
         except Exception as error:
+            self._raise_gpu_failure(error)
             return dict(success=False, **self.gripper_metadata, status=type(error).__name__, operation=operation, raw_error=traceback.format_exc(),
                         message=str(error), failure_category="input_validation_error" if isinstance(error, ValueError) else "backend_exception",
                         joint_names=self.joint_names, scene_scope=self.scene_scope,
@@ -2330,6 +2376,7 @@ class SynchronousPlanner:
                 item.update(duration_s=elapsed/count, batch_total_duration_s=elapsed)
             return tuple(rows)
         except Exception as error:
+            self._raise_gpu_failure(error)
             elapsed = time.perf_counter() - started
             return tuple(dict(common, success=False, status=type(error).__name__,
                               message=str(error), raw_error=traceback.format_exc(),

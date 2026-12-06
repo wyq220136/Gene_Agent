@@ -182,7 +182,7 @@ class _Entry:
 
 
 class CuroboPlannerPool:
-    """小型 LRU；结构相同只更新 world，任何更新异常都丢弃旧实例。"""
+    """小型LRU；常规更新异常丢弃旧实例，CUDA状态失效则隔离整个pool。"""
 
     def __init__(self, *, planner_factory: Callable[..., Any], max_entries: int = 4,
                  reuse_gripper_geometry: bool = True, reuse_contact_policy: bool = True):
@@ -195,6 +195,7 @@ class CuroboPlannerPool:
         self._entries: OrderedDict[str, _Entry] = OrderedDict()
         self._stage_owner = None
         self._optimization_owner = None
+        self._gpu_failure = None
 
     def __enter__(self):
         return self
@@ -219,9 +220,19 @@ class CuroboPlannerPool:
         from gene_agent.feedback.runtime_timing import record_runtime_duration
         started = time.perf_counter()
         lease = None
+        if self._gpu_failure is not None:
+            raise self._gpu_failure
         try:
             lease = self._acquire(settings, snapshot, **planner_options)
             return lease
+        except Exception as error:
+            from .gpu_failure import is_gpu_state_error, gpu_state_error
+            if is_gpu_state_error(error):
+                self._gpu_failure = gpu_state_error(error)
+                if self._gpu_failure is error:
+                    raise
+                raise self._gpu_failure from error
+            raise
         finally:
             record_runtime_duration(
                 "curobo_setup", "planner_pool_acquire", time.perf_counter() - started,
@@ -275,7 +286,11 @@ class CuroboPlannerPool:
                     # 同一 seed 的冷 solver 从采样序列开头求解。复用图和
                     # buffer 时重置采样，避免执行路径因缓存历史发生漂移。
                     entry.planner.reset_seed()
-                except Exception:
+                except Exception as error:
+                    from .gpu_failure import is_gpu_state_error
+                    if is_gpu_state_error(error):
+                        # CUDA上下文/图已失效，不能在同一进程里重建然后继续。
+                        raise
                     self._entries.pop(key, None)
                     self._dispose(entry.planner)
                     planner = self._create(settings, snapshot, planner_options)
@@ -290,7 +305,11 @@ class CuroboPlannerPool:
                 try:
                     entry.planner.update_contact_policy(policy)
                     entry.planner.reset_seed()
-                except Exception:
+                except Exception as error:
+                    from .gpu_failure import is_gpu_state_error
+                    if is_gpu_state_error(error):
+                        # CUDA上下文/图已失效，不能在同一进程里重建然后继续。
+                        raise
                     self._entries.pop(key, None)
                     self._dispose(entry.planner)
                     planner = self._create(settings, snapshot, planner_options)
@@ -308,7 +327,11 @@ class CuroboPlannerPool:
                         mounting_contact_policy=snapshot.get("mounting_contact_policy"),
                         gripper_snapshot=settings.get("gripper_snapshot"),
                     )
-                except Exception:
+                except Exception as error:
+                    from .gpu_failure import is_gpu_state_error
+                    if is_gpu_state_error(error):
+                        # CUDA上下文/图已失效，不能在同一进程里重建然后继续。
+                        raise
                     # update_world 可能已经修改部分 solver；整个 wrapper 必须作废。
                     self._entries.pop(key, None)
                     self._dispose(entry.planner)

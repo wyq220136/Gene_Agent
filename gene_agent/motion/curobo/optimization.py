@@ -37,6 +37,8 @@ class ReuseOwner:
         self.active = None
         self.closed = False
         self.poisoned = False
+        self.first_gpu_error = None
+        self.motion_solver_modes = []
         self.thread_id = threading.get_ident()
         self.activations = 0
         self.created = 0
@@ -71,8 +73,14 @@ class ReuseOwner:
                 else:
                     self.engine.activate(handle.settings)
                 self.engine.reset_seed()
-            except BaseException:
+            except BaseException as error:
                 self.poisoned = True
+                from .gpu_failure import is_gpu_state_error, gpu_state_error
+                if is_gpu_state_error(error):
+                    self.first_gpu_error = self.first_gpu_error or str(error)
+                    failure = gpu_state_error(error)
+                    if failure is not error:
+                        raise failure from error
                 raise
             self.active = marker
             self.activations += 1
@@ -96,6 +104,7 @@ class ReuseOwner:
             self.active = None
             try:
                 if self.engine is not None:
+                    self.motion_solver_modes = list(getattr(self.engine, "_motion_planners", {}))
                     self.engine.close()
             finally:
                 self.mesh_cache.clear()
@@ -109,6 +118,9 @@ class ReuseOwner:
             activations=self.activations,
             closed=self.closed,
             poisoned=self.poisoned,
+            first_gpu_error=self.first_gpu_error,
+            motion_solver_modes=(list(getattr(self.engine, "_motion_planners", {}))
+                                 if self.engine is not None else self.motion_solver_modes),
             mesh_cache_hits=self.mesh_hits,
             mesh_cache_misses=self.mesh_misses,
             world_sync_requests=self.world_sync_requests,
@@ -144,7 +156,27 @@ class PlannerHandle:
             engine = self.owner.ensure(self)
             started = time.perf_counter()
             try:
-                return getattr(engine, name)(*args, **kwargs)
+                result = getattr(engine, name)(*args, **kwargs)
+                # 兼容返回错误字典的后端；基础设施故障不能伪装成候选失败。
+                from .gpu_failure import is_gpu_state_error, gpu_state_error
+                rows = result if isinstance(result, (tuple, list)) else (result,)
+                for row in rows:
+                    if isinstance(row, dict) and row.get("success") is False:
+                        message = row.get("message") or row.get("raw_error") or ""
+                        if is_gpu_state_error(message):
+                            raise gpu_state_error(message)
+                return result
+            except Exception as error:
+                from .gpu_failure import is_gpu_state_error, gpu_state_error
+                if is_gpu_state_error(error):
+                    self.owner.poisoned = True
+                    self.owner.first_gpu_error = self.owner.first_gpu_error or str(error)
+                    self.owner.active = None
+                    failure = gpu_state_error(error)
+                    if failure is error:
+                        raise
+                    raise failure from error
+                raise
             finally:
                 if name in (
                     "plan",

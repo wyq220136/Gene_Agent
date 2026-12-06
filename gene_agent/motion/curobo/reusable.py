@@ -152,7 +152,7 @@ class ReusablePlanner(SynchronousPlanner):
         return [self.kinematics] + [
             x.kinematics
             for x in [
-                self._planner,
+                *self._motion_solver_instances(),
                 self._ik,
                 *self._ik_batches.values(),
                 self._collision_checker,
@@ -168,7 +168,7 @@ class ReusablePlanner(SynchronousPlanner):
             c = model.get_self_collision_config()
             out[(id(c), "pairs")] = c.collision_pairs.data_ptr()
         for solver in [
-            self._planner,
+            *self._motion_solver_instances(),
             self._ik,
             *self._ik_batches.values(),
             self._collision_checker,
@@ -187,6 +187,7 @@ class ReusablePlanner(SynchronousPlanner):
         return out
 
     def activate(self, s):
+        self._check_gpu_state()
         validate_settings(s)
         from ..path_metrics import resolve_linear_path_limits
         # 纯CPU后验规则逐句柄完整替换，不改变CUDA Graph缓冲区，也不跨阶段遗留。
@@ -275,7 +276,7 @@ class ReusablePlanner(SynchronousPlanner):
             solvers = [
                 x
                 for x in [
-                    self._planner,
+                    *self._motion_solver_instances(),
                     self._ik,
                     *self._ik_batches.values(),
                     self._collision_checker,
