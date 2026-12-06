@@ -1096,7 +1096,7 @@ def test_contact_reanchor_is_bounded_against_original_reference(prepared_no_knob
     np.testing.assert_allclose(reader.root, root)
 
 
-def test_each_open_push_requests_a_measured_keyframe(prepared_no_knob):
+def test_only_complete_push_chain_requests_a_measured_keyframe(prepared_no_knob):
     from types import SimpleNamespace
     from gene_agent.realworld.microwave.operation_perception import OperationPerception
     _,record=prepared_no_knob;scope=OperationPerception(record)
@@ -1105,5 +1105,9 @@ def test_each_open_push_requests_a_measured_keyframe(prepared_no_knob):
     scope.set_door_final_phase('push_open/last_push')
     phase=SimpleNamespace(skill_id='push_open',name='push_01',phase_id='push_open/first_push',door_angle_rad=.8)
     scope.after_door_phase(phase)
+    assert scope.selected_sessions(record['sessions'])=={}
+    assert scope.pending_settle_s==0.
+    final=SimpleNamespace(skill_id='push_open',name='push_last',phase_id='push_open/last_push',door_angle_rad=1.4)
+    scope.after_door_phase(final)
     assert set(scope.selected_sessions(record['sessions']))=={setup.MICROWAVE}
     assert scope.pending_settle_s==2.0

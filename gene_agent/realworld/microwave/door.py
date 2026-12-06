@@ -23,7 +23,7 @@ from gene_agent.realworld.microwave.door_planning import (
 from gene_agent.realworld.checks import has_realworld_success_evidence
 from gene_agent.skills.contracts import CheckResult
 from gene_agent.skills.library.door.sequence import (
-    door_angle_check, door_skill_sequence, door_observation_freshness,
+    door_angle_check, door_skill_sequence,
 )
 
 
@@ -48,28 +48,6 @@ def _scene_state_summary(scene: dict) -> dict:
     }
 
 
-
-
-def push_open_feedback(previous, current, *, target_rad, tolerance_rad):
-    """每段推门之后只消费新实测角；已足够打开时不再推动下一段。"""
-    refresh = current.get("perception_refresh")
-    fresh = door_observation_freshness(
-        previous_frame=previous.get("source_frame_number"), previous_time=previous.get("source_timestamp_ms"),
-        current_frame=current.get("source_frame_number"), current_time=current.get("source_timestamp_ms"),
-        source="push_open_feedback")
-    measured = refresh is None or ("Microwave/Microwave_0" in refresh.get("refreshed_object_ids", ())
-        and "Microwave/Microwave_0" not in refresh.get("estimated_object_ids", ()))
-    check = door_angle_check(current.get("door_angle_rad"), target_rad=target_rad,
-        tolerance_rad=tolerance_rad, source="observed_door_angle", predicted=not measured)
-    if not fresh.passed or check.status == "unknown":
-        action = "stop_unknown"
-    elif check.passed:
-        action = "stop_reached"
-    elif check.evidence["signed_error_rad"] > 0:
-        action = "stop_over_target"
-    else:
-        action = "continue"
-    return {"action": action, "freshness": fresh.to_dict(), "angle_check": check.to_dict()}
 
 
 def run_observed_door_skill(
@@ -97,6 +75,7 @@ def run_observed_door_skill(
     门角构成的同帧场景。`make_runtime` 只接受本阶段碰撞快照 hash；
     真实 SDK 连接、速度及安全阈值由调用方显式提供。把手拉门与推门
     是两个独立 Skill：调用方须在把手结束后重新观测，再生成推门目标。
+    push_open的推门弧段先全部规划，再拼成单条轨迹一次执行，结束后统一测角。
     """
     limits = (max_start_error_rad, max_gripper_width_error_m,
               max_door_angle_error_rad)
@@ -177,7 +156,10 @@ def run_observed_door_skill(
                      for p in targets['phases']]))
         approval = getattr(observe_collision_scene, "approve_macro", None) if execute else None
         approved_macro = None
+        consumed_push_ids = set()
         for index in range(len(targets["phases"])):
+            if targets["phases"][index].phase_id in consumed_push_ids:
+                continue
             from .door_reposition import refresh_profile_reposition
             if approval is None:
                 targets = refresh_profile_reposition(scene, targets, index)
@@ -204,6 +186,58 @@ def run_observed_door_skill(
                 phase = targets["phases"][index]
                 if approved_macro.get("clearance") is not None:
                     report["retreat_clearance"] = approved_macro["clearance"]
+            if skill_id == "push_open" and phase.name.startswith("push_"):
+                # 全部弧段已规划/审批成功后，拼成单条流式轨迹一次执行。
+                from .door_push_chain import prepare_push_chain
+                macro, chain_stage = prepare_push_chain(scene, targets, index,
+                    planner_pool=planner_pool, output_dir=destination/"continuous_push",
+                    seed=seed, planner_mode=planner_mode, preplanned=approved_macro)
+                if not macro["success"]:
+                    report.update(status="failed", first_failure={
+                        "phase_id":macro.get("failure_phase",phase.phase_id),
+                        "code":macro.get("failure_category", "push_chain_planning_failed"),
+                        "message":macro.get("message") or "整条推门轨迹未规划成功；未执行任何推门前缀"})
+                    return save()
+                targets=macro["targets"]
+                row={"phase_id":chain_stage.name,"motion_kind":"plan","status":"started",
+                    "execution_scope":"continuous_push_chain",
+                    "source_phase_ids":[p.phase_id for p in macro["chain_phases"]],
+                    "plan":{"success":True,"skill_stage_ref":macro["continuous_stage_ref"],
+                            "stage_collision_snapshot_sha256":chain_stage.request.scene.snapshot_sha256},
+                    "scene_snapshot_sha256":scene["snapshot"]["snapshot_sha256"]}
+                rows.append(row);save()
+                emit_lazy("phase_start",lambda:dict(phase=chain_stage.name,operation="continuous_push_chain",
+                    source_phases=row["source_phase_ids"],door_target_rad=targets["phases"][-1].door_angle_rad))
+                runtime=make_runtime(chain_stage.request.scene.snapshot_sha256)
+                execution=runtime.run_motion_stage(chain_stage,execute=execute)
+                row["execution"]=execution;row["status"]=execution.get("status","failed")
+                if not execution.get("success"):
+                    report.update(status="failed",first_failure={"phase_id":chain_stage.name,
+                        **execution.get("failure",{"code":"execution_failed","message":"连续推门执行失败"})})
+                    if execute:
+                        try:
+                            from .operation_perception import after_door_observation_phase
+                            after_door_observation_phase(observe_collision_scene,"failure")
+                            row["observed_after_failure"]=_scene_state_summary(observe_collision_scene())
+                        except Exception as error:
+                            row["recovery_observation_error"]=f"{type(error).__name__}: {error}"
+                    return save()
+                if not execute:
+                    report.update(status="validated_prefix",first_failure={"phase_id":chain_stage.name,
+                        "code":"not_executed","message":"整条推门轨迹仅预检，未执行"})
+                    return save()
+                from .operation_perception import after_door_observation_phase
+                last_phase=macro["chain_phases"][-1]
+                set_final=getattr(observe_collision_scene,"set_door_final_phase",None)
+                if set_final is not None:set_final(last_phase.phase_id)
+                after_door_observation_phase(observe_collision_scene,last_phase)
+                scene=observe_collision_scene()
+                row["observed_after"]=_scene_state_summary(scene)
+                row["door_angle_evidence_mode"]="final_observation_after_continuous_push"
+                report["push_execution_mode"]="plan_once_execute_once_observe_at_end"
+                consumed_push_ids.update(row["source_phase_ids"])
+                save()
+                continue
             if execute and approval is not None and skill_id == "handle_pull" and phase.name == "retreat":
                 from .operation_perception import use_operation_observations
                 use_operation_observations(observe_collision_scene)
@@ -357,7 +391,6 @@ def run_observed_door_skill(
                 })
                 return save()
             from .operation_perception import after_door_observation_phase
-            before_observation_source = scene["provenance"]
             set_final = getattr(observe_collision_scene, "set_door_final_phase", None)
             if set_final is not None:
                 set_final(targets["phases"][-1].phase_id)
@@ -385,25 +418,6 @@ def run_observed_door_skill(
                 (current_source.get("perception_refresh") or {}).get("estimated_object_ids", ())
                 else "vision_or_retained_measurement")
             save()
-            if skill_id == "push_open" and phase.name.startswith("push_"):
-                feedback = push_open_feedback(before_observation_source, current_source,
-                    target_rad=targets["phases"][-1].door_angle_rad,
-                    tolerance_rad=max_door_angle_error_rad)
-                row["open_angle_feedback"] = feedback
-                emit_lazy("door_open_feedback", lambda:dict(phase=phase.phase_id,
-                    action=feedback["action"], **feedback["angle_check"]["evidence"]))
-                save()
-                if feedback["action"] == "stop_unknown":
-                    report.update(status="unknown", first_failure={
-                        "phase_id":phase.phase_id, "code":"door_open_feedback_missing",
-                        "message":"推门后没有新的实测门角；停止后续推动，不能按命令角度继续"})
-                    return save()
-                if feedback["action"].startswith("stop_"):
-                    report["open_angle_stop"] = {"phase_id":phase.phase_id, **feedback}
-                    # 沿用原始最终目标验收；超开仍失败，绝不伪装成达标。
-                    break
-                # 实测场景已更新；下一个推门宏须从实际状态重新规划。
-                approved_macro = None
         # 每段开始前都会检查柜体锚点，但最后一段执行后的新现场没有
         # 下一段来触发该检查。终点也必须复核，防止门角达标时柜体本身
         # 已被推走，却把这个门 Skill 误报为成功。

@@ -120,8 +120,14 @@ def test_32_degree_handle_handoff_builds_and_plans_push_from_same_measured_scene
         assert targets['collision_snapshot_sha256']==measured['snapshot']['snapshot_sha256']
         events.append('plan_push_from_measured_32')
         return {'success':True,'stage_collision_snapshot_sha256':'push','skill_stage_ref':'push'}
-    monkeypatch.setattr(door_skill,'plan_observed_door_stage',plan)
-    monkeypatch.setattr(door_skill,'load_planned_door_skill_stage',lambda _:SimpleNamespace(name='push'))
+    from gene_agent.realworld.microwave import door_push_chain
+    def prepare(actual_scene,targets,index,**kwargs):
+        planned=plan(actual_scene,targets)
+        combined=SimpleNamespace(name='push_open/continuous_push',request=SimpleNamespace(
+            scene=SimpleNamespace(snapshot_sha256=planned['stage_collision_snapshot_sha256'])))
+        return {'success':True,'targets':targets,'continuous_stage_ref':'push',
+                'chain_phases':targets['phases']},combined
+    monkeypatch.setattr(door_push_chain,'prepare_push_chain',prepare)
     class Runtime:
         def run_gripper_stage(self,*a,**k):
             return {'source_format':'realworld_gripper_stage','success':True,'status':'executed',
