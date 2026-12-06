@@ -6,7 +6,7 @@
   "planner_mode": "cuda_graph_benchmark",
   "reuse_gripper_geometry": true,
   "pull_angle_deg": 25.0,
-  "push_angle_deg": 90.0,
+  "push_angle_deg": 85.0,
   "knowledge_states": {
     "push_close": "data/task_1/simulation/door_push_close_physical_tuner_state.json"
   },
