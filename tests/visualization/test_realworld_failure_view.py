@@ -9,7 +9,8 @@ def test_failed_target_fk_error_line_and_candidate_are_consistent(monkeypatch):
     model=mujoco.MjModel.from_xml_string('<mujoco><worldbody><body><joint name="q" type="hinge"/><geom size=".01" mass="1"/></body></worldbody></mujoco>')
     data=mujoco.MjData(model)
     frames=[];lines=[];updates=[]
-    scene=SimpleNamespace(add_frame=lambda path,**kw:frames.append((path,kw)) or SimpleNamespace(remove=lambda:None))
+    scene=SimpleNamespace(add_frame=lambda path,**kw:frames.append((path,kw)) or SimpleNamespace(remove=lambda:None),
+        add_label=lambda *a,**kw:SimpleNamespace(remove=lambda:None))
     monkeypatch.setattr(module,'_add_line_segments_compat',lambda server,path,**kw:lines.append(kw) or SimpleNamespace(remove=lambda:None))
     app=module.RealworldDashboard.__new__(module.RealworldDashboard)
     target=np.eye(4);target[:3,3]=[.3,.2,.1]

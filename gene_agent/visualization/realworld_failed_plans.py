@@ -103,7 +103,8 @@ def failed_plan_entries(root, failures):
                 pass
         common = dict(target_tcp_pose_world=target, target_source=source, source=source,
             error_id=failure.get('error_id'),
-            joint_names=names, failure_summary=summary,
+            joint_names=names, failure_summary=summary, raw_motion_result=raw,
+            phase_id=failure.get("phase_id"), target_kinematics=failure.get("target_kinematics"),
             base_qpos_snapshot=phase_qpos,
             start_positions_rad=failure.get('start_joint_positions_rad') or (),
             failure_annotations=[], failed=True)
@@ -210,4 +211,101 @@ def failure_info(row):
     errors = row.get('candidate_errors')
     if errors:
         annotations += '\n\n候选误差/约束：`'+json.dumps(errors, ensure_ascii=False)+'`'
-    return '\n\n**失败记录，未执行**：'+row.get('failure_note', '')+'\n\n'+annotations
+    return '\n\n**失败记录，未执行**：'+row.get('failure_note', '')+'\n\n'+detailed_failure_markdown(row)+'\n\n'+annotations
+
+
+def primary_failure_index(root, rows):
+    """优先实际终止请求，不把恢复过程中淘汰的候选当作最终失败。"""
+    if root is not None:
+        from gene_agent.feedback.failure_archive import read_json
+        primary = read_json(Path(root)/'failure_index.json').get('primary_error_id')
+        if primary:
+            match = next((i for i, row in enumerate(rows) if row.get('error_id') == primary), None)
+            if match is not None:
+                return match
+    return next((i for i, row in enumerate(rows) if row.get('terminal') is True), 0)
+
+
+def _finite(value):
+    import math
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def failure_reason_label(row):
+    """3D目标旁的短原因；精确位姿伸展界与带容差可行性分别陈述。"""
+    raw = row.get('raw_motion_result') or {}
+    summary = row.get('summary') or row.get('failure_summary') or {}
+    kin = row.get('target_kinematics') or raw.get('target_kinematics') or {}
+    reach = kin.get('reach_envelope') or {}
+    excess = reach.get('exact_target_excess_m')
+    if reach.get('exact_target_outside_envelope') is True and _finite(excess):
+        return f'精确目标超出模型伸展界 {excess*1000:.2f} mm；容差内可行性未证明'
+    detail = raw.get('failure_detail') or {}
+    return str(detail.get('human_summary') or summary.get('conclusion') or
+               raw.get('message') or '未记录具体原因；不能推断碰撞或不可达')
+
+
+def detailed_failure_markdown(row):
+    """只格式化已保存数值；不求解，不把后端标志解释成已确认碰撞。"""
+    raw = row.get('raw_motion_result') or {}
+    summary = row.get('summary') or row.get('failure_summary') or {}
+    evidence = raw.get('failure_evidence') or {}
+    goal = evidence.get('goal') or {}
+    ik = raw.get('ik_diagnostic') or goal.get('ik') or {}
+    detail = raw.get('failure_detail') or {}
+    kin = row.get('target_kinematics') or raw.get('target_kinematics') or {}
+    reach = kin.get('reach_envelope') or {}
+    lines = ['### 具体失败原因', '**'+str(row.get('phase_id', '未记录阶段'))+'**', failure_reason_label(row)]
+    code = detail.get('reason_code') or summary.get('detailed_reason_code')
+    if code: lines.append('原因码：`'+str(code)+'`')
+    count = ik.get('seed_count', summary.get('ik_seed_count'))
+    accepted = ik.get('successful_seed_count', summary.get('ik_success_count'))
+    if count is not None and accepted is not None:
+        lines.append(f'后端接受的 IK 候选：**{accepted}/{count}**；接受标志不等同于独立 TCP 误差。')
+    if ik.get('seeds'):
+        passed = [str(s.get('index')) for s in ik['seeds'] if s.get('tcp_pose_converged') is True]
+        if passed:
+            lines.append('独立 TCP FK 已进入位姿容差的候选：**'+', '.join(passed)+'**；'
+                '仍须核对后端接受及严格约束检查，不能当作可执行解。')
+    seed = ik.get('selected_seed_index', summary.get('selected_seed_index'))
+    chosen = next((s for s in ik.get('seeds', []) if s.get('index') == seed), {})
+    pos = chosen.get('position_error_m', summary.get('best_position_error_m'))
+    rot = chosen.get('rotation_error_rad', summary.get('best_rotation_error_rad'))
+    ptol = ik.get('position_tolerance_m', summary.get('position_tolerance_m'))
+    rtol = ik.get('rotation_tolerance_rad', summary.get('rotation_tolerance_rad'))
+    if _finite(pos):
+        text = f'选中候选 {seed} 的独立 TCP 位置误差：**{pos*1000:.3f} mm**'
+        if _finite(ptol): text += f'；阈值 **{ptol*1000:.3f} mm**'
+        lines.append(text+'。这不是所有候选的最小误差。')
+    if _finite(rot):
+        text = f'选中候选姿态误差：{rot*180/np.pi:.3f}°'
+        if _finite(rtol): text += f'；阈值 {rtol*180/np.pi:.3f}°'
+        lines.append(text+'。')
+    required, maximum = reach.get('required_shoulder_wrist_m'), reach.get('max_shoulder_wrist_m')
+    if _finite(required) and _finite(maximum):
+        lines.append(f'精确目标肩—腕距离 **{required*1000:.3f} mm**；模型最大 **{maximum*1000:.3f} mm**。')
+        bound = reach.get('tolerance_target_outside_envelope')
+        if bound is False: lines.append('带容差目标未被这一必要边界排除；不能据此证明全局不可达。')
+        elif bound is True: lines.append('保存的带容差必要边界也被违反；仅适用于记录的模型和容差。')
+        else: lines.append('带容差伸展边界未记录；可行性未知。')
+    start = evidence.get('start') or {}
+    if start.get('checked'):
+        def flag(k): return '是' if start.get(k) is True else '否' if start.get(k) is False else '未记录'
+        lines.append('失败起点检查：场景碰撞='+flag('scene_collision')+'，自碰撞='+flag('self_collision')+'，越限='+flag('joint_limit_violation')+'。')
+    probe = goal.get('world_obstruction_probe') or {}
+    if probe.get('world_collision_disabled_for_probe') is True:
+        lines.append('关闭世界障碍的 IK 对照：'+('成功' if probe.get('relaxed_ik_success') is True else
+            '仍失败' if probe.get('relaxed_ik_success') is False else '未记录结果')+'；保留自碰撞和关节限位。')
+    reason, _ = collision_reason(summary)
+    if reason: lines.append('已记录约束归属：'+reason)
+    elif raw or summary: lines.append('目标/路径碰撞：未记录已确认的碰撞归属，不能把 IK 失败直接写成碰撞。')
+    for fact in summary.get('diagnostic_facts') or evidence.get('facts') or []:
+        lines.append('- '+str(fact))
+    skipped = (evidence.get('budget') or {}).get('skipped') or []
+    if skipped: lines.append('尚未完成的诊断：`'+', '.join(map(str, skipped))+'`。')
+    if evidence.get('collection_status'): lines.append('证据采集状态：`'+str(evidence['collection_status'])+'`。')
+    unknowns = summary.get('unknowns') or row.get('missing_evidence') or []
+    if unknowns: lines.append('证据边界：'+'；'.join(map(str, unknowns)))
+    reference = row.get('plan_ref') or row.get('result_ref') or row.get('source')
+    if reference: lines.append('原始证据：`'+str(reference)+'`')
+    return '\n\n'.join(lines)

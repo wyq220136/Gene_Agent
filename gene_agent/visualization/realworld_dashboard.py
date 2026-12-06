@@ -13,7 +13,7 @@ from gene_agent.visualization.pick_bowl.scene import PickBowlScene
 from gene_agent.visualization.realworld_scene import RealworldSceneApp
 from gene_agent.visualization.realworld_pick_debug import _add_line_segments_compat
 from gene_agent.visualization.realworld_timeline import apply_observed_robot, bbox_segments
-from gene_agent.visualization.realworld_failed_plans import failed_plan_entries, viewer_failures, show_failure_annotations, failure_info
+from gene_agent.visualization.realworld_failed_plans import failed_plan_entries, viewer_failures, show_failure_annotations, failure_info, detailed_failure_markdown, failure_reason_label, primary_failure_index
 
 PANELS = ("1 · 初始标定 / 点云对齐", "2 · 规划轨迹", "3 · 感知点云逐帧",
           "4 · 点云 + 夹爪状态", "5 · 点云 + 物体 axis / bbox", "6 · 点云 + 夹爪 + 物体",
@@ -39,7 +39,7 @@ def scoped_server(server, prefix):
 
 class RealworldDashboard:
     def __init__(self, server, scene, model, data, rgbd, warning, timeline, *, follow=False, capture_output=None,
-                 auto_capture_failures=False):
+                 auto_capture_failures=False, comparison_placement=None):
         self.server, self.scene, self.model, self.data = server, scene, model, data
         self.timeline, self.follow = timeline, follow
         self.capture_output = (Path(capture_output).resolve() if capture_output else
@@ -67,6 +67,13 @@ class RealworldDashboard:
                 button.on_click(lambda _, i=index: self.select_panel(i))
                 self.panel_buttons.append(button)
         self.title = server.gui.add_markdown("")
+        self.pose_overlay = None
+        if comparison_placement is not None:
+            from gene_agent.visualization.realworld_pose_overlay import add_pose_overlay
+            self.pose_overlay, self.pose_comparison = add_pose_overlay(server, scene, model, data, comparison_placement)
+        primary = primary_failure_index(timeline.root, self.failures)
+        self.stop_info = server.gui.add_markdown(detailed_failure_markdown(self.failures[primary])
+            if self.failures else "未保存规划失败证据。")
         self.static_root = server.scene.add_frame("/unified/static", show_axes=False)
         with server.gui.add_folder("初始现场与对齐图层") as self.static_folder:
             self.static = RealworldSceneApp(scoped_server(server, "/unified/static"),
@@ -135,7 +142,7 @@ class RealworldDashboard:
             self.failure_capture_button.on_click(self.capture_failure_views)
         with server.gui.add_folder('失败阶段证据') as self.failure_folder:
             options = tuple(f'{i:03d} · {r["phase_id"]}' for i,r in enumerate(self.failures)) or ('无失败规划',)
-            self.failure_select = server.gui.add_dropdown('失败阶段', options=options, initial_value=options[0], disabled=not self.failures)
+            self.failure_select = server.gui.add_dropdown('失败阶段', options=options, initial_value=options[primary], disabled=not self.failures)
             self.failure_candidate = server.gui.add_checkbox('显示选中失败 IK 候选（未执行）', initial_value=True)
             self.failure_info = server.gui.add_markdown('目标坐标轴、选中候选 FK 与红色误差线。候选不是实际终态。')
             self.failure_select.on_update(lambda _: self.invalidate())
@@ -549,6 +556,9 @@ class RealworldDashboard:
             self.dynamic_handles.append(_add_line_segments_compat(self.server.scene, '/unified/perception/failure/error',
                 points=np.array([[np.asarray(fk)[:3,3],np.asarray(target)[:3,3]]]),
                 colors=(255,40,40), thickness=.004, thickness_units='world'))
+        if target is not None:
+            self.dynamic_handles.append(self.server.scene.add_label('/unified/perception/failure/reason',
+                failure_reason_label(row), position=np.asarray(target)[:3,3]+[0.,0.,.10]))
         show_candidate = bool(self.failure_candidate.value and row.get('selected_joint_positions_rad') is not None)
         values = row.get('selected_joint_positions_rad') if show_candidate else row.get('start_joint_positions_rad')
         self.robot_root.visible = False
@@ -572,8 +582,8 @@ class RealworldDashboard:
             + ('\n\n同帧点云 frame='+str(frame) if match is not None else '\n\n该阶段同帧点云缺失，未替换成其他帧。')
             + ('\n\n机器人使用该请求的完整qpos快照，保留当时夹爪/非活动关节状态。' if self._failure_qpos_snapshot_used
                else '\n\n完整阶段qpos快照缺失：夹爪和非活动关节仅沿用保存现场，不能据此确认阶段碰撞。')
-            + '\n\n'+str(summary.get('conclusion'))
-            + '\n\n选中候选 FK 误差：'+str(summary.get('best_position_error_m'))+' m / '+str(summary.get('best_rotation_error_rad'))+' rad'
+            + '\n\n'+detailed_failure_markdown(row)
+
             + '\n\n证据：`'+row['result_ref']+'` / `'+str(row.get('plan_ref'))+'`'
             + '\n\n运动学证据：\n```json\n'+json.dumps(row.get('target_kinematics'),ensure_ascii=False,indent=2)+'\n```'
             + '\n\n缺失：'+'；'.join(row.get('missing_evidence',[])))
@@ -614,6 +624,8 @@ class RealworldDashboard:
             failures = viewer_failures(self.timeline.root, stage_failure_evidence(self.timeline.root))
             if failures != self.failures:
                 self.failures = failures
+                primary = primary_failure_index(self.timeline.root, failures)
+                self.stop_info.content = detailed_failure_markdown(failures[primary]) if failures else "未保存规划失败证据。"
                 self._refresh_plan_options()
                 self.failure_select.options = tuple(f'{i:03d} · {r["phase_id"]}' for i,r in enumerate(failures)) or ('无失败规划',)
                 self.failure_select.disabled = not failures

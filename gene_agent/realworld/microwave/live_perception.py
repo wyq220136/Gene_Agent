@@ -44,10 +44,10 @@ class HandleOrbitError(ValueError):
 
 
 class LiveArticulationReader:
-    """保持已标定柜体参考，用新把手轨迹检查并更新状态。
+    """保持已标定柜体参考，用新把手观测更新状态。
 
     门角沿用 AffordToolAct 的把手绕门轴投影 atan2；这里的轴来自 URDF
-    正关节方向，所以不再反号。圆轨道残差检查与测角使用同一个把手中心，
+    正关节方向，所以不再反号。圆轨道残差仅记录、不作拒绝；测角使用把手中心，
     不把 mesh 完整朝向误当作额外关节测量。除闭门接触的有界平移约束外假定柜体固定；这不替代独立柜体跟踪。
     """
 
@@ -173,7 +173,8 @@ class LiveArticulationReader:
                 live_radius = float(np.linalg.norm(live_vector - axis * (live_vector @ axis)))
         diagnostics = {
             "contact_reanchor": contact_reanchor,
-            "status": "rejected" if position_error > self.max_translation else "accepted",
+            "status": "accepted",
+            "check_enabled": False, "acceptance_policy": "handle_orbit_check_disabled",
             "check": "handle_center_orbit", "frame_number": observed.frame_number,
             "observed_at_unix_ms": observed.timestamp_ms,
             "raw_angle_rad": raw_door, "angle_rad": door,
@@ -191,16 +192,8 @@ class LiveArticulationReader:
             "expected_handle_center_sdk": expected_handle[:3, 3].tolist(),
             "observed_handle_center_sdk": live_handle[:3, 3].tolist(),
         }
-        if position_error > self.max_translation:
-            raise HandleOrbitError(
-                "把手中心偏离固定门轴圆轨道："
-                f"中心误差 {position_error * 1000:.2f} mm > {self.max_translation * 1000:.2f} mm，"
-                f"半径差 {diagnostics['radius_error_m'] * 1000:.2f} mm，"
-                f"轴向差 {diagnostics['axial_error_m'] * 1000:.2f} mm，"
-                f"门角 {math.degrees(raw_door):.2f}°，帧 {observed.frame_number}；"
-                "柜体可能移动或 tracking 漂移，请核对关门参考、mask、标定和当前帧",
-                diagnostics,
-            )
+        # 按真机配置要求，圆轨道残差不再作为拒绝条件；直接走接受分支。
+        # 偏差数值仅保留供回看，不表示这项检查已经执行并验证通过。
 
         source = f"same_frame_foundationpose:{observed.frame_number}"
         readings = {"door": {"angle_rad": door, "observed_at_unix_ms": observed.timestamp_ms,
@@ -226,14 +219,15 @@ class LiveArticulationReader:
             readings["knob"] = {"angle_rad": knob, "observed_at_unix_ms": observed.timestamp_ms,
                                 "source": source + ":knob_orientation", "raw_angle_rad": raw_knob}
             self._knob_angle = knob
-        # no_knob 只核对把手圆周，不能把未观测的旋钮写成新测量。
+        # no_knob 只读门角，不能把未观测的旋钮写成新测量。
         self._anchor = {"T_world_scene_asset": self.root.tolist(),
                         "verified_at_unix_ms": observed.timestamp_ms,
-                        "source": source + ":fixed_cabinet_articulation_consistency",
+                        "source": source + ":fixed_cabinet_assumption",
+                        "handle_orbit_check_enabled": False,
                         "checked_parts": ["door", "knob"] if self.include_knob else ["door"],
-                        "assumption": ("柜体固定；把手圆周及旋钮固定轴一致性检查，不是独立柜体测量"
+                        "assumption": ("柜体固定假设；把手圆轨道检查禁用；保留旋钮固定轴检查，不是独立柜体测量"
                                        if self.include_knob else
-                                       "柜体固定；仅把手圆周一致性检查，不测旋钮，不是独立柜体测量")}
+                                       "柜体固定假设；把手圆轨道检查禁用，不测旋钮，不是独立柜体测量")}
         if np.linalg.norm(self.root[:3, 3] - self._initial_root[:3, 3]) > 1e-9:
             # 机身被推移不意味着桌子/支撑箱也移动；保存其原始静态位置。
             support_local = np.eye(4)

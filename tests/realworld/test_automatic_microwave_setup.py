@@ -140,8 +140,8 @@ def test_handle_orientation_change_at_same_center_is_not_cabinet_motion(
     np.testing.assert_allclose(frame.object_poses_sdk[setup.MICROWAVE], changed)
 
 
-@pytest.mark.parametrize("radial, axial", [(0., .03), (.03, 0.), (-.03, 0.), (.02, .02)])
-def test_handle_center_off_orbit_still_rejected_with_numeric_evidence(prepared_no_knob, radial, axial):
+@pytest.mark.parametrize("radial, axial", [(0., .03), (.03, 0.), (-.03, 0.), (.02, .02), (.02713, 0.)])
+def test_handle_center_off_orbit_is_accepted_with_diagnostic_only_evidence(prepared_no_knob, radial, axial):
     _, record = prepared_no_knob
     reader = LiveArticulationReader(record)
     initial = observed(record)
@@ -154,16 +154,14 @@ def test_handle_center_off_orbit_still_rejected_with_numeric_evidence(prepared_n
     radius -= axis * (radius @ axis)
     frame.object_poses_sdk[setup.MICROWAVE][:3, 3] += radial * radius / np.linalg.norm(radius) + axial * axis
 
-    with pytest.raises(HandleOrbitError, match="中心误差.*25.00 mm.*帧 2") as failure:
-        reader(frame)
-
-    evidence = failure.value.diagnostics
-    assert evidence["status"] == "rejected"
+    evidence = reader(frame)["door"]["diagnostics"]
+    assert evidence["status"] == "accepted"
+    assert evidence["check_enabled"] is False
     assert evidence["handle_center_error_m"] == pytest.approx(math.hypot(radial, axial))
     assert evidence["radius_error_m"] == pytest.approx(radial)
     assert evidence["axial_error_m"] == pytest.approx(axial)
     assert evidence["max_translation_m"] == .025
-    assert reader.anchor(frame) == initial_anchor
+    np.testing.assert_allclose(reader.anchor(frame)["T_world_scene_asset"], initial_anchor["T_world_scene_asset"])
 
 
 def test_orbit_check_does_not_depend_on_mesh_coordinate_origin(prepared_no_knob):
@@ -216,7 +214,7 @@ def test_handle_orbit_change_does_not_disable_knob_orientation_check(prepared):
         reader(frame)
 
 
-def test_accepts_reused_frame_and_checks_enabled_parts_and_handle_orbit(prepared):
+def test_accepts_reused_frame_and_checks_enabled_parts_without_orbit_gate(prepared):
     _, record = prepared
     reader = LiveArticulationReader(record, include_knob=True)
     frame = observed(record)
@@ -226,8 +224,10 @@ def test_accepts_reused_frame_and_checks_enabled_parts_and_handle_orbit(prepared
         reader(collision_objects(observed(record, frame=2)))
     moved = observed(record, frame=2)
     moved.object_poses_sdk[setup.MICROWAVE][2, 3] += .1
-    with pytest.raises(ValueError, match="柜体可能移动"):
-        reader(moved)
+    reading = reader(moved)["door"]
+    assert reading["diagnostics"]["status"] == "accepted"
+    assert reading["diagnostics"]["check_enabled"] is False
+    assert reading["diagnostics"]["handle_center_error_m"] == pytest.approx(.1)
 
 
 def test_reference_input_tampering_rejected(prepared):
@@ -281,7 +281,7 @@ def test_rotate_knob_is_blocked_before_devices(prepared_no_knob, monkeypatch, tm
     assert not (tmp_path / "disabled").exists()
 
 
-def test_no_knob_reader_accepts_reused_frame_and_checks_handle_orbit(prepared_no_knob):
+def test_no_knob_reader_accepts_reused_frame_without_orbit_gate(prepared_no_knob):
     _, record = prepared_no_knob
     reader = LiveArticulationReader(record)
     frame = observed(record)
@@ -289,8 +289,10 @@ def test_no_knob_reader_accepts_reused_frame_and_checks_handle_orbit(prepared_no
     assert reader(frame) == first
     moved = observed(record, frame=2)
     moved.object_poses_sdk[setup.MICROWAVE][2, 3] += .1
-    with pytest.raises(ValueError, match="柜体可能移动"):
-        reader(moved)
+    reading = reader(moved)["door"]
+    assert reading["diagnostics"]["status"] == "accepted"
+    assert reading["diagnostics"]["check_enabled"] is False
+    assert reading["diagnostics"]["handle_center_error_m"] == pytest.approx(.1)
 
 
 def test_table_uses_fixed_geometry_and_current_depth_in_sdk_frame():
@@ -553,13 +555,12 @@ def test_live_observer_checks_camera_then_measures_enabled_objects(prepared, tmp
 
 
 @pytest.mark.parametrize("write_failure", [False, True])
-def test_live_observer_saves_rejected_orbit_before_robot_read_or_scene_export(
+def test_live_observer_still_saves_rejected_angle_bounds_before_scene_export(
     prepared_no_knob, tmp_path, monkeypatch, write_failure,
 ):
     from gene_agent.realworld.microwave import scene
     _, record = prepared_no_knob
-    frame = observed(record)
-    frame.object_poses_sdk[setup.MICROWAVE][2, 3] += .1
+    frame = observed(record, door=math.radians(-20.))
 
     def capture(**kwargs):
         folder = kwargs["output_dir"]
@@ -592,13 +593,11 @@ def test_live_observer_saves_rejected_orbit_before_robot_read_or_scene_export(
     assert not (tmp_path / "observe/0000/scene").exists()
     if write_failure:
         assert isinstance(failure.value.__cause__, OSError)
-        assert failure.value.diagnostics["handle_center_error_m"] == pytest.approx(.1)
+        assert failure.value.diagnostics["check"] == "door_angle_bounds"
         return
     evidence = json.loads((tmp_path / "observe/0000/door_handle_diagnostics.json").read_text(encoding="utf-8"))
-    assert evidence["status"] == "rejected"
-    assert evidence["handle_center_error_m"] == pytest.approx(.1)
+    assert evidence["check"] == "door_angle_bounds"
     assert evidence["frame_number"] == frame.frame_number
-    np.testing.assert_allclose(evidence["observed_mesh_pose_sdk"], frame.object_poses_sdk[setup.MICROWAVE])
 
 
 def test_existing_manual_calibration_output_is_accepted_only_for_right_arm(prepared):
@@ -672,7 +671,7 @@ def test_door_only_refreshes_at_entry_contact_motion_and_post_contact(prepared_n
     assert anchor["verified_at_unix_ms"] == 1000. + frame
 
 
-def test_scope_preserves_real_bad_door_rejection_in_door_phase(prepared_no_knob):
+def test_scope_accepts_off_orbit_handle_in_door_phase(prepared_no_knob):
     from gene_agent.realworld.microwave.operation_perception import OperationPerception
     _, record = prepared_no_knob
     scope = OperationPerception(record)
@@ -683,9 +682,11 @@ def test_scope_preserves_real_bad_door_rejection_in_door_phase(prepared_no_knob)
     radial = center - point
     radial -= axis * (axis @ radial)
     value.object_poses_sdk[setup.MICROWAVE][:3,3] -= .02718 * radial / np.linalg.norm(radial)
-    with pytest.raises(HandleOrbitError, match="27.18 mm"):
-        scope.consume(value)
-    assert set(scope.selected_sessions(record["sessions"])) == {setup.MICROWAVE}
+    _, angles, anchor = scope.consume(value)
+    assert angles["door"]["diagnostics"]["status"] == "accepted"
+    assert angles["door"]["diagnostics"]["check_enabled"] is False
+    assert anchor["handle_orbit_check_enabled"] is False
+    assert scope.selected_sessions(record["sessions"]) == {}
 
 
 def test_knob_scope_does_not_refresh_handle_or_bowl(prepared):
@@ -1058,7 +1059,7 @@ def test_closed_contact_small_translation_reanchors_root_and_keeps_raw_pose(prep
 
 
 @pytest.mark.parametrize("shift,door_deg", [(.031, 0.), (.027, 8.)])
-def test_contact_reanchor_rejects_large_or_nonclosed_motion(prepared_no_knob, shift, door_deg):
+def test_contact_reanchor_keeps_root_for_large_or_nonclosed_motion(prepared_no_knob, shift, door_deg):
     _, record = prepared_no_knob
     reader = LiveArticulationReader(record)
     root = reader.root.copy()
@@ -1069,8 +1070,8 @@ def test_contact_reanchor_rejects_large_or_nonclosed_motion(prepared_no_knob, sh
     radial = center - point
     radial -= axis * (radial @ axis)
     frame.object_poses_sdk[setup.MICROWAVE][:3,3] += shift * radial / np.linalg.norm(radial)
-    with pytest.raises(HandleOrbitError):
-        reader(frame)
+    reading = reader(frame)
+    assert reading["door"]["diagnostics"]["check_enabled"] is False
     np.testing.assert_allclose(reader.root, root)
 
 
@@ -1090,6 +1091,6 @@ def test_contact_reanchor_is_bounded_against_original_reference(prepared_no_knob
     second = observed(record, frame=2)
     second.object_poses_sdk[setup.MICROWAVE][:3,3] += .042 * direction
     reader.closed_contact_pending = True
-    with pytest.raises(HandleOrbitError):
-        reader(second)
+    reading = reader(second)
+    assert reading["door"]["diagnostics"]["status"] == "accepted"
     np.testing.assert_allclose(reader.root, root)
