@@ -75,7 +75,7 @@ def run_observed_door_skill(
     门角构成的同帧场景。`make_runtime` 只接受本阶段碰撞快照 hash；
     真实 SDK 连接、速度及安全阈值由调用方显式提供。把手拉门与推门
     是两个独立 Skill：调用方须在把手结束后重新观测，再生成推门目标。
-    push_open弧段全部规划后连续执行；配置启用时实时视觉停推，结束后独立测角。
+    push_open按固定检查点分两段；段内连续执行，段间停下实测，运动中不读视觉。
     """
     limits = (max_start_error_rad, max_gripper_width_error_m,
               max_door_angle_error_rad)
@@ -168,7 +168,7 @@ def run_observed_door_skill(
                 from .door_macro import macro_name, plan_door_macro
                 if approved_macro is None or approved_macro["macro"] != macro_name(phase):
                     approved_macro = plan_door_macro(scene, targets, index, planner_pool=planner_pool,
-                        output_dir=destination/"macro_plans"/macro_name(phase), seed=seed,
+                        output_dir=destination/"macro_plans"/macro_name(phase)/f"from_{index:02d}", seed=seed,
                         planner_mode=planner_mode)
                     if not approved_macro["success"]:
                         report.update(status="failed", first_failure={
@@ -187,10 +187,11 @@ def run_observed_door_skill(
                 if approved_macro.get("clearance") is not None:
                     report["retreat_clearance"] = approved_macro["clearance"]
             if skill_id == "push_open" and phase.name.startswith("push_"):
-                # 全部弧段已规划/审批成功后，拼成单条流式轨迹一次执行。
+                # 只合并到当前固定检查点；下一段从检查后的现场状态重新规划。
                 from .door_push_chain import prepare_push_chain
+                chain_output=destination/"continuous_push"/f"segment_{len(consumed_push_ids):02d}"
                 macro, chain_stage = prepare_push_chain(scene, targets, index,
-                    planner_pool=planner_pool, output_dir=destination/"continuous_push",
+                    planner_pool=planner_pool, output_dir=chain_output,
                     seed=seed, planner_mode=planner_mode, preplanned=approved_macro)
                 if not macro["success"]:
                     report.update(status="failed", first_failure={
@@ -209,15 +210,8 @@ def run_observed_door_skill(
                 emit_lazy("phase_start",lambda:dict(phase=chain_stage.name,operation="continuous_push_chain",
                     source_phases=row["source_phase_ids"],door_target_rad=targets["phases"][-1].door_angle_rad))
                 runtime=make_runtime(chain_stage.request.scene.snapshot_sha256)
-                from .push_feedback import run_push_with_feedback
-                execution, feedback = run_push_with_feedback(runtime, chain_stage,
-                    observer=observe_collision_scene,
-                    target_rad=macro["chain_phases"][-1].door_angle_rad,
-                    tolerance_rad=max_door_angle_error_rad,
-                    settings=targets.get("resolved_config", {}).get("push_visual_feedback", {}),
-                    output_dir=destination/"continuous_push"/"visual_feedback", execute=execute)
-                if feedback is not None:
-                    row["visual_feedback"] = feedback
+                before_push_scene=scene
+                execution=runtime.run_motion_stage(chain_stage,execute=execute)
                 row["execution"]=execution;row["status"]=execution.get("status","failed")
                 if not execution.get("success"):
                     report.update(status="failed",first_failure={"phase_id":chain_stage.name,
@@ -241,10 +235,42 @@ def run_observed_door_skill(
                 after_door_observation_phase(observe_collision_scene,last_phase)
                 scene=observe_collision_scene()
                 row["observed_after"]=_scene_state_summary(scene)
-                row["door_angle_evidence_mode"]="final_observation_after_continuous_push"
-                report["push_execution_mode"]=("plan_once_continuous_with_visual_stop" if feedback is not None
-                    else "plan_once_execute_once_observe_at_end")
+                row["door_angle_evidence_mode"]="independent_observation_after_push_segment"
+                row["segment_target_rad"]=last_phase.door_angle_rad
                 consumed_push_ids.update(row["source_phase_ids"])
+                remaining=[p for p in targets["phases"] if p.name.startswith("push_")
+                           and p.phase_id not in consumed_push_ids]
+                checkpoint_enabled=targets.get("resolved_config", {}).get("push_open_checkpoint_deg") is not None
+                report["push_execution_mode"]=("two_segments_with_fixed_checkpoint" if checkpoint_enabled
+                    else "plan_once_execute_once_observe_at_end")
+                if remaining:
+                    from gene_agent.skills.library.door.sequence import door_observation_freshness
+                    old_source,new_source=before_push_scene["provenance"],scene["provenance"]
+                    freshness=door_observation_freshness(
+                        previous_frame=old_source.get("source_frame_number"),
+                        previous_time=old_source.get("source_timestamp_ms"),
+                        current_frame=new_source.get("source_frame_number"),
+                        current_time=new_source.get("source_timestamp_ms"),source="push_checkpoint_frame")
+                    refresh=new_source.get("perception_refresh")
+                    measured=(refresh is None or "Microwave/Microwave_0" in refresh.get("refreshed_object_ids", ()))
+                    row["checkpoint_freshness"]=freshness.to_dict()
+                    if not freshness.passed or not measured:
+                        report.update(status="failed",first_failure={"phase_id":last_phase.phase_id,
+                            "code":"door_checkpoint_observation_missing","message":"固定检查点缺少新的实测门角；第二段未执行"})
+                        return save()
+                    check=door_angle_check(float(new_source["door_angle_rad"]),
+                        target_rad=last_phase.door_angle_rad,tolerance_rad=max_door_angle_error_rad,
+                        source="observed_door_checkpoint")
+                    row["checkpoint"]=check.to_dict()
+                    if not check.passed:
+                        report.update(status="failed",first_failure={"phase_id":last_phase.phase_id,
+                            "code":"door_checkpoint_failed","message":check.reason})
+                        return save()
+                    targets=rebase_observed_door_skill_targets(targets,scene,
+                        max_microwave_translation_m=max_microwave_translation_m,
+                        max_microwave_rotation_rad=max_microwave_rotation_rad)
+                    # 第二段不得复用检查点之前的预测起点或旧审批轨迹。
+                    approved_macro=None
                 save()
                 continue
             if execute and approval is not None and skill_id == "handle_pull" and phase.name == "retreat":

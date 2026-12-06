@@ -60,8 +60,7 @@ def test_whole_push_plans_once_executes_once_observes_once_at_end(tmp_path,monke
     observe.after_door_phase=lambda phase:events.append('measure_after:'+phase.phase_id)
     if visual_feedback:
         import time
-        observe.make_push_angle_reader=lambda _:lambda:dict(angle_rad=math.radians(78),
-            frame_number=3,observed_at_unix_ms=time.time()*1000,predicted=False)
+        observe.make_push_angle_reader=lambda _:pytest.fail("实时视觉反馈已禁用")
     if approved:
         def approve(*a):events.append('approve');return True
         observe.approve_macro=approve
@@ -86,10 +85,7 @@ def test_whole_push_plans_once_executes_once_observes_once_at_end(tmp_path,monke
             assert execute and combined.name=='push_open/continuous_push'
             assert len(combined.details['source_phase_ids'])==3
             events.append('execute_chain')
-            if visual_feedback:
-                from gene_agent.realworld.motion_feedback import MotionFeedbackStop
-                with pytest.raises(MotionFeedbackStop):self.execution_guard()
-                return {'success':True,'status':'feedback_stopped','planned_endpoint_reached':False}
+            assert self.execution_guard is None
             return {'success':True,'status':'executed'}
     result=door.run_observed_door_skill(skill_id='push_open',observe_collision_scene=observe,
         make_runtime=lambda _:Runtime(),planner_pool=object(),output_dir=tmp_path,config_path='unused',execute=True,
@@ -101,11 +97,8 @@ def test_whole_push_plans_once_executes_once_observes_once_at_end(tmp_path,monke
     assert [e for e in events if e.startswith('measure_after:')]==['measure_after:push_open/push_3']
     assert events.index('planned:push_open/push_3')<events.index('execute_chain')
     assert len(result['stages'])==1
-    assert result['push_execution_mode']==('plan_once_continuous_with_visual_stop' if visual_feedback
-        else 'plan_once_execute_once_observe_at_end')
-    if visual_feedback:
-        assert result['stages'][0]['execution']['planned_endpoint_reached'] is False
-        assert result['stages'][0]['visual_feedback']['stop_evidence']
+    assert result['push_execution_mode']=='plan_once_execute_once_observe_at_end'
+    assert 'visual_feedback' not in result['stages'][0]
     if not success:assert '超过' in result['first_failure']['message']
 
 

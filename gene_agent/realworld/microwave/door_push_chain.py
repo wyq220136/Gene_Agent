@@ -57,6 +57,24 @@ def combine_push_stages(stages, *, join_tolerance_rad=1e-5):
             'source_phase_ids':[s.name for s in stages],'segments':segments})
 
 
+def push_checkpoint_phase(targets, start_index):
+    """返回剩余路径中的固定中间点；检查点已执行则返回None。"""
+    checkpoint = targets.get("resolved_config", {}).get("push_open_checkpoint_deg")
+    if checkpoint is None:
+        return None
+    checkpoint = np.deg2rad(float(checkpoint))
+    for phase in targets["phases"][start_index:]:
+        if (phase.skill_id == "push_open" and phase.name.startswith("push_")
+                and np.isclose(phase.door_angle_rad, checkpoint, atol=1e-9, rtol=0)):
+            return phase
+    # 起点在检查点之前时不能默默退化成一口气执行到终点。
+    moving = [phase for phase in targets["phases"][start_index:]
+              if phase.skill_id == "push_open" and phase.name.startswith("push_")]
+    if moving and moving[0].door_angle_rad < checkpoint < moving[-1].door_angle_rad:
+        raise ValueError("推门路径缺少固定检查角的精确边界")
+    return None
+
+
 def prepare_push_chain(scene, targets, start_index, *, planner_pool, output_dir,
                        seed=123, planner_mode=None, preplanned=None):
     """整条链规划完成或复用已审批结果；任何失败都不允许消费部分前缀。"""
@@ -67,6 +85,7 @@ def prepare_push_chain(scene, targets, start_index, *, planner_pool, output_dir,
     if not macro['success']:
         return macro,None
     targets=macro['targets'];phases=[];stages=[]
+    checkpoint=push_checkpoint_phase(targets,start_index)
     for phase in targets['phases'][start_index:]:
         if phase.skill_id!='push_open' or not phase.name.startswith('push_'):
             break
@@ -74,6 +93,10 @@ def prepare_push_chain(scene, targets, start_index, *, planner_pool, output_dir,
         if planned is None or not planned.get('success'):
             raise ValueError('连续推门缺少成功规划：'+phase.phase_id)
         phases.append(phase);stages.append(load_planned_door_skill_stage(planned['skill_stage_ref']))
+        if checkpoint is not None and phase.phase_id == checkpoint.phase_id:
+            break
     combined=combine_push_stages(stages)
+    if targets.get('resolved_config',{}).get('push_open_checkpoint_deg') is not None:
+        combined=replace(combined,name=f"push_open/continuous_push_to_{np.rad2deg(phases[-1].door_angle_rad):g}")
     path=output/'continuous_push_stage.json';path.write_text(json.dumps(combined.to_dict(),ensure_ascii=False,indent=2),encoding='utf-8')
     return {**macro,'chain_phases':phases,'continuous_stage_ref':str(path)},combined

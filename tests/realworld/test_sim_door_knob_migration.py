@@ -76,15 +76,25 @@ def test_observed_open_routes(angle, expected):
         {"pull_angle_deg": 25., "push_angle_deg": 90.}, final_tolerance_rad=np.deg2rad(3)) == expected
 
 
-def test_open_measured_already_satisfied_without_motion(scene, tmp_path):
+@pytest.mark.parametrize("predicted", [False, True])
+def test_open_measured_already_satisfied_without_motion(scene, tmp_path, predicted):
     from gene_agent.realworld.microwave.door import run_observed_door_subtask
-    source = {**scene["provenance"], "door_angle_rad": np.pi / 2}
-    result = run_observed_door_subtask(part="open", observe_collision_scene=lambda: {**scene, "provenance": source},
+    import json
+    target_deg=json.loads(door._DEFAULT_CONFIG.read_text())["push_angle_deg"]
+    actual = door_at(scene,target_deg,tmp_path/"satisfied_state")
+    # 明确区分替身相机测量和FK预测；不能把预测开度当成真机成功。
+    if not predicted:
+        actual["provenance"]["state_source"] = "offline_camera_test_double"
+        actual["provenance"]["perception_refresh"] = {
+            "refreshed_object_ids":["Microwave/Microwave_0"], "estimated_object_ids":[]}
+    source = actual["provenance"]
+    result = run_observed_door_subtask(part="open", observe_collision_scene=lambda: actual,
         make_runtime=None, planner_pool=None, output_dir=tmp_path / "open", config_path=door._DEFAULT_CONFIG,
         execute=True, max_microwave_translation_m=.01, max_microwave_rotation_rad=.05, max_start_error_rad=.02,
         max_gripper_width_error_m=.003, max_door_angle_error_rad=np.deg2rad(3))
     assert not result["skills"]
-    assert result["success"] and result["status"] == "already_satisfied", result
+    assert result["success"] is (not predicted), result
+    assert result["status"] == ("unknown" if predicted else "already_satisfied"), result
     assert result["initial_postcondition"]["evidence"]["source_frame_number"] == source["source_frame_number"]
 
 @pytest.mark.parametrize("mode", ["panel_top", "pad_top", "finite_top"])
@@ -166,3 +176,20 @@ def test_wrap_plans_next_segment_from_displayed_trajectory(scene, tmp_path, monk
     result = wrap.plan_push_open_wrap(state, targets, planner_pool=None, output_dir=tmp_path / "wrap")
     assert result["success"] and len(starts) > 1
     np.testing.assert_allclose(starts[1:], ends[:-1])
+
+
+@pytest.mark.parametrize("start_deg", [25.,26.404,32.,46.])
+def test_real_geometry_push_targets_contain_fixed_checkpoint_and_85_goal(scene,tmp_path,start_deg):
+    from gene_agent.realworld.microwave.door_push_chain import push_checkpoint_phase
+    actual=door_at(scene,start_deg,tmp_path/f"start_{start_deg}")
+    targets=door.build_observed_door_skill_targets(actual,skill_id="push_open")
+    moving=[p for p in targets["phases"] if p.name.startswith("push_")]
+    assert np.degrees(moving[-1].door_angle_rad)==pytest.approx(85.)
+    assert targets["resolved_config"]["push_visual_feedback"]=={"enabled":False}
+    checkpoint=push_checkpoint_phase(targets,0)
+    if start_deg<45:
+        assert checkpoint is not None
+        assert np.degrees(checkpoint.door_angle_rad)==pytest.approx(45.)
+        index=targets["phases"].index(checkpoint)
+        assert push_checkpoint_phase(targets,index+1) is None
+    else:assert checkpoint is None

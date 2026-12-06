@@ -138,6 +138,22 @@ def _load_tuning(root: Path, config: dict) -> dict[str, dict]:
     return states
 
 
+def push_step_with_checkpoint(start_deg, target_deg, max_step_deg, checkpoint_deg):
+    """保持弧段不大于原步长，使固定检查角恰好成为一个路径边界。"""
+    values = (start_deg, target_deg, max_step_deg)
+    if not all(math.isfinite(float(v)) for v in values) or max_step_deg <= 0:
+        raise ValueError("推门角度须有限，路径步长须为正")
+    if checkpoint_deg is None:
+        return float(max_step_deg)
+    checkpoint = float(checkpoint_deg)
+    if not math.isfinite(checkpoint):
+        raise ValueError("固定检查角须有限")
+    if start_deg < checkpoint < target_deg:
+        delta = checkpoint - start_deg
+        return delta / max(1, math.ceil(delta / max_step_deg - 1e-12))
+    return float(max_step_deg)
+
+
 def _prepare_push_open_phases(phases):
     """仅真机适配仿真显式推头准备；原 Knowledge 目标和阶段ID不变。"""
     phases = tuple(replace(phase, gripper_width_m=.02) for phase in phases)
@@ -277,8 +293,9 @@ def build_observed_door_skill_targets(
     config_source = Path(config_path).expanduser().resolve()
     config_bytes = config_source.read_bytes()
     config = json.loads(config_bytes)
-    # 旧现场策略文件也默认启用反馈，避免升级代码后仍因缺字段而盲推。
-    config.setdefault("push_visual_feedback", {"enabled": True})
+    # 推门改为固定检查点两段执行，不启动运动中的视觉测角线程。
+    config["push_visual_feedback"] = {"enabled": False}
+    config.setdefault("push_open_checkpoint_deg", 45.)
     if config.get("schema_version") != 1:
         raise ValueError("门 Skill 配置版本必须为 1")
     if skill_id == "handle_pull" and observed_angle >= math.radians(config["pull_angle_deg"]):
@@ -307,6 +324,10 @@ def build_observed_door_skill_targets(
         start_deg, target_deg = float(np.rad2deg(observed_angle)), float(config["pull_angle_deg"])
     else:
         start_deg, target_deg = door_skill_angle_range(skill_id, config, observed_angle)
+    if skill_id == "push_open":
+        config = {**config, "push_open_step_deg": push_step_with_checkpoint(
+            start_deg, target_deg, config.get("push_open_step_deg", 5.),
+            config.get("push_open_checkpoint_deg"))}
     knowledge = build_door_knowledge(
         _ROOT, case, config, tuning, kind=skill_id,
         start_deg=float(start_deg), target_deg=float(target_deg),

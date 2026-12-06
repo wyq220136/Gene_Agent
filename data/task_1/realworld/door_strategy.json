@@ -6,14 +6,10 @@
   "planner_mode": "cuda_graph_benchmark",
   "reuse_gripper_geometry": true,
   "pull_angle_deg": 25.0,
-  "push_angle_deg": 80.0,
+  "push_angle_deg": 85.0,
   "push_open_step_deg": 5.0,
   "push_visual_feedback": {
-    "enabled": true,
-    "stop_margin_deg": 3.0,
-    "poll_interval_s": 0.2,
-    "max_sample_age_s": 1.0,
-    "braking_time_s": 0.15
+    "enabled": false
   },
   "knowledge_states": {
     "push_close": "data/task_1/simulation/door_push_close_physical_tuner_state.json"
@@ -161,5 +157,6 @@
       "max_rotation_error_rad": 0.17453292519943295
     }
   },
-  "strategy_source": "Gene_Agent_new/data/task_1/simulation/door_physical_open.json"
+  "strategy_source": "Gene_Agent_new/data/task_1/simulation/door_physical_open.json",
+  "push_open_checkpoint_deg": 45.0
 }

@@ -45,6 +45,8 @@ def plan_door_macro(scene,targets,start_index,*,planner_pool,output_dir,seed=123
 def _plan_door_candidate(scene,targets,start_index,*,planner_pool,output_dir,seed=123,planner_mode=None):
     output=Path(output_dir);output.mkdir(parents=True,exist_ok=True)
     label=macro_name(targets['phases'][start_index]);current=scene
+    from .door_push_chain import push_checkpoint_phase
+    checkpoint=push_checkpoint_phase(targets,start_index)
     frozen=frozen_geometry(scene);model,data=frozen.model,frozen.data
     group=scene['snapshot']['active_group'];samples=[{'qpos':data.qpos.tolist(),'group':group}]
     plans={};wrap=None;clearance=None;selection={}
@@ -109,6 +111,8 @@ def _plan_door_candidate(scene,targets,start_index,*,planner_pool,output_dir,see
             return {'success':False,'failure_phase':phase.phase_id,'failure_category':planned.get('failure_category'),
                 'message':planned.get('message'),'plan':planned}
         plans[phase.phase_id]=planned;advance(phase,planned)
+        if checkpoint is not None and phase.phase_id==checkpoint.phase_id:
+            break
     manifest={'macro':label,'success':True,'motion_phases':list(plans),'samples':samples,
         'prediction_only':True,'physics_stepped':False,'grasp_contact_not_predicted':True}
     (output/'macro_preview.json').write_text(json.dumps(manifest,indent=2),encoding='utf-8')
