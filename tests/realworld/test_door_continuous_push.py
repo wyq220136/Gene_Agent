@@ -48,10 +48,11 @@ def scene(frame,angle,q):
             'perception_refresh':{'refreshed_object_ids':['Microwave/Microwave_0'],'estimated_object_ids':[]}}}
 
 
+@pytest.mark.parametrize('task_wrapped',[True,False])
 @pytest.mark.parametrize('visual_feedback',[True,False])
 @pytest.mark.parametrize('approved',[True,False])
 @pytest.mark.parametrize('final_angle,success',[(79.,True),(90.,False)])
-def test_whole_push_plans_once_executes_once_observes_once_at_end(tmp_path,monkeypatch,approved,final_angle,success,visual_feedback):
+def test_whole_push_plans_once_executes_once_observes_once_at_end(tmp_path,monkeypatch,approved,final_angle,success,visual_feedback,task_wrapped):
     events=[];phases=tuple(DoorPhase(f'push_open/push_{i}','push_open',f'push_{i}',np.eye(4),math.radians(a),.02,'linear_tcp','door_contact') for i,a in enumerate([45.,65.,80.],1))
     targets={'phases':phases,'resolved_config':{'push_visual_feedback':{'enabled':visual_feedback}}};sources={p.phase_id:stage(i, .1*(i-1),.1*i) for i,p in enumerate(phases,1)}
     observations=[scene(1,26.,0.),scene(2,final_angle,.3)]
@@ -64,6 +65,10 @@ def test_whole_push_plans_once_executes_once_observes_once_at_end(tmp_path,monke
     if approved:
         def approve(*a):events.append('approve');return True
         observe.approve_macro=approve
+    if task_wrapped:
+        from gene_agent.realworld.scene_drift import bind_live_scene_guard, SceneDriftLimits
+        observe,_=bind_live_scene_guard(observe,lambda _:None,
+            limits=SceneDriftLimits(.01,.05,.02,.005,.03))
     monkeypatch.setattr(door,'build_observed_door_skill_targets',lambda *a,**kw:targets)
     monkeypatch.setattr(door,'rebase_observed_door_skill_targets',lambda *a,**kw:{**targets,'target_rebase':{}})
     def macro(actual,current,index,**kw):

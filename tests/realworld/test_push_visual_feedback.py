@@ -104,3 +104,63 @@ def test_wrapper_restores_original_guard_on_failure(tmp_path):
             tolerance_rad=math.radians(5),settings={'enabled':True},output_dir=tmp_path,execute=True)
     assert calls==['original_guard'] and runtime.execution_guard is original
     assert (tmp_path/'feedback_summary.json').exists()
+
+
+@pytest.mark.parametrize("tracking_fails", [False, True])
+def test_live_reader_survives_actual_diagnostics_and_task_wrappers_during_stream(
+        tmp_path, monkeypatch, tracking_fails):
+    """真实包装器/Runtime/RealMan适配器，只有相机读数与SDK使用替身。"""
+    from gene_agent.feedback.realworld_diagnostics import RealworldRunDiagnostics
+    from gene_agent.realworld.scene_drift import bind_live_scene_guard, SceneDriftLimits
+    from gene_agent.realworld.runtime import RealWorldRuntime
+    from tests.realworld.test_robot import FakeSdk, _adapter
+    from tests.realworld.test_runtime import _stage
+
+    sdk = FakeSdk()
+    adapter = _adapter(sdk)
+    clear_calls, observations, events = [], [], []
+    sdk.rm_set_arm_delete_trajectory = lambda: clear_calls.append("clear") or 0
+    monkeypatch.setattr(adapter, "prepare_trajectory_for_execution", lambda trajectory, **kw: trajectory)
+    reads = [0]
+    def reader():
+        reads[0] += 1
+        if sdk.commands and tracking_fails:
+            raise RuntimeError("tracking lost")
+        return dict(angle_rad=math.radians(78 if sdk.commands else 26),
+            frame_number=reads[0], observed_at_unix_ms=time.time()*1000, predicted=False)
+    def observe():
+        observations.append("observe")
+        return {"snapshot": {"snapshot_sha256": "current"}}
+    observe.make_push_angle_reader = lambda _: reader
+    observe.before_interaction = lambda *args: events.append("before")
+    observe.after_interaction = lambda *args: events.append("after")
+    diagnostics = SimpleNamespace(capture_initial=lambda scene:None,
+        progress=lambda *args, **kwargs:None, record_error=lambda *args:None)
+    recorded = RealworldRunDiagnostics.wrap_observer(diagnostics, observe)
+    recorded.approve_macro = approval = lambda *args:True
+    wrapped, make_runtime = bind_live_scene_guard(recorded,
+        lambda h:RealWorldRuntime(adapter, scene_snapshot_sha256=h, max_start_error_rad=.02,
+            tcp_height_fn=lambda q:.3, min_tcp_z_m=.1),
+        limits=SceneDriftLimits(.01,.05,.02,.005,.03))
+    wrapped()
+    runtime = make_runtime("current")
+    # 第一点发送后给后台读取下一帧；若接口被丢失，会在发令之前复现原报错。
+    original_send = sdk.rm_movej_canfd
+    def send(*args):
+        result = original_send(*args)
+        time.sleep(.03)
+        return result
+    sdk.rm_movej_canfd = send
+    execution, feedback = run_push_with_feedback(runtime, _stage(), observer=wrapped,
+        target_rad=math.radians(80), tolerance_rad=math.radians(5),
+        settings={"enabled":True,"poll_interval_s":.001}, output_dir=tmp_path, execute=True)
+    assert wrapped.approve_macro is approval
+    assert observations == ["observe"]  # 发令期间不调用全量关键帧观察器。
+    assert len(sdk.commands)==1 and sdk.stops==1 and clear_calls==["clear"]
+    if tracking_fails:
+        assert not execution["success"] and "tracking lost" in execution["failure"]["message"]
+        assert events==["before"] and feedback["error"]
+    else:
+        assert execution["success"] and execution["status"]=="feedback_stopped"
+        assert execution["planned_endpoint_reached"] is False
+        assert events==["before","after"] and feedback["stop_evidence"]
