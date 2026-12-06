@@ -198,7 +198,9 @@ class OperationPerception:
         self.door_phase = phase.name
         if phase.name.startswith(("pull_", "swing_", "push_")):
             self.estimated_door_angle = float(phase.door_angle_rad)
-        if getattr(self, "final_door_phase_id", None) == phase.phase_id:
+        if (getattr(self, "final_door_phase_id", None) == phase.phase_id
+                or (phase.skill_id == "push_open" and phase.name.startswith("push_"))):
+            # 推开门逐段实测，下一段不能继续拿命令角度假设当作实际开度。
             self._request_keyframe({MICROWAVE}, f"post_action:{self.operation}/{phase.phase_id}")
             self.pending_settle_s = 2.0
 

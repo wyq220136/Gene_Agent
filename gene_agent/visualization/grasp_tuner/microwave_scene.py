@@ -111,6 +111,7 @@ def build_microwave_knowledge(
     door_push_waypoint_profile: dict | None = None,
     door_target_angle_rad: float | None = None, knob_target_angle_rad: float | None = None,
     door_start_angle_rad: float | None = None,
+    door_step_rad: float | None = None,
     door_push_mode: str | None = None,
     handle_pull_target_angle_rad: float | None = None,
     handle_pull_open_width_m: float = .08,
@@ -214,7 +215,9 @@ def build_microwave_knowledge(
                          "world", f"urdf:{settings['door_joint']}")
     knob_axis = knob_axis_from_concept(knob, source="calibrated_urdf:knob_0")
     step = float(settings["waypoint_step_rad"])
-    door_step = float(settings.get("door_step_rad", step))
+    door_step = float(settings.get("door_step_rad", step) if door_step_rad is None else door_step_rad)
+    if not np.isfinite(door_step) or door_step <= 0:
+        raise ValueError("推门角度步长必须为正有限数")
     door_start = float(settings.get("door_start_angle_rad", 0.) if door_start_angle_rad is None else door_start_angle_rad)
     door_target = float(settings["door_target_angle_rad"] if door_target_angle_rad is None else door_target_angle_rad)
     knob_target = float(settings["knob_target_angle_rad"] if knob_target_angle_rad is None else knob_target_angle_rad)

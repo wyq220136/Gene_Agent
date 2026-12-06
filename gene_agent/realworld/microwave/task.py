@@ -464,10 +464,16 @@ def run_observed_microwave_task1(
                 # 使用实际现场观测；不要求真机提供 MuJoCo 内部证据。
                 actual = observe_collision_scene()
                 angle = actual.get('provenance', {}).get('door_angle_rad')
-                if not check_bowl_access(angle, target_angle_rad=np.pi/2).passed:
+                # 独立抓放碗使用同一开门目标，不能在站点收回终点后仍硬编码90度。
+                from .door_planning import _DEFAULT_CONFIG
+                door_config = Path(subtask_options.get("door", {}).get("config_path") or _DEFAULT_CONFIG)
+                open_target_deg = float(json.loads(door_config.read_text(encoding="utf-8"))["push_angle_deg"])
+                access_check = check_bowl_access(angle, target_angle_rad=math.radians(open_target_deg))
+                row["door_access_check"] = access_check.to_dict()
+                if not access_check.passed:
                     report.update(status='failed', first_failure={
                         'step_id': step_id, 'code': 'precondition_failed',
-                        'message': '门角未知或未达到已打开范围（90±5°）；请先独立开门并完成必要过渡'})
+                        'message': f'门角未知或不在配置的已打开范围（{open_target_deg:g}±5°）；请先独立开门并完成必要过渡'})
                     row.update(status='failed', success=False)
                     return finish(step_id, {}, False)
             options = dict(subtask_options.get(

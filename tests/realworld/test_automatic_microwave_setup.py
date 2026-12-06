@@ -1094,3 +1094,16 @@ def test_contact_reanchor_is_bounded_against_original_reference(prepared_no_knob
     reading = reader(second)
     assert reading["door"]["diagnostics"]["status"] == "accepted"
     np.testing.assert_allclose(reader.root, root)
+
+
+def test_each_open_push_requests_a_measured_keyframe(prepared_no_knob):
+    from types import SimpleNamespace
+    from gene_agent.realworld.microwave.operation_perception import OperationPerception
+    _,record=prepared_no_knob;scope=OperationPerception(record)
+    scope.begin_operation('open_door')
+    scope.consume(_partial_observation(record,{setup.MICROWAVE},door=.4))
+    scope.set_door_final_phase('push_open/last_push')
+    phase=SimpleNamespace(skill_id='push_open',name='push_01',phase_id='push_open/first_push',door_angle_rad=.8)
+    scope.after_door_phase(phase)
+    assert set(scope.selected_sessions(record['sessions']))=={setup.MICROWAVE}
+    assert scope.pending_settle_s==2.0

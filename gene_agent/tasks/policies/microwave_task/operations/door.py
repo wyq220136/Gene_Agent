@@ -63,6 +63,8 @@ def build_door_knowledge(
         ),
         door_push_mode="right_close" if kind == "push_close" else "right_open",
         door_start_angle_rad=np.deg2rad(start_deg),
+        door_step_rad=(np.deg2rad(float(config["push_open_step_deg"]))
+                       if kind == "push_open" and "push_open_step_deg" in config else None),
         door_target_angle_rad=np.deg2rad(target_deg),
         # Task1 已验证的默认 pre-contact 沿选中门面法向退出 50 mm。
         # 仅显式逐角 profile 或用户调参状态可以覆盖这个距离。

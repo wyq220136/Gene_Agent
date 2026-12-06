@@ -159,3 +159,14 @@ def test_invalid_observation_metadata_is_unknown_and_can_be_saved():
     )
     assert check.status == "unknown"
     json.dumps(check.to_dict(), allow_nan=False)
+
+
+@pytest.mark.parametrize('actual,target,expected',[(101.875747,85.,'over_target'),(70.,85.,'under_target'),(80.,80.,'within_tolerance')])
+def test_angle_endpoint_reports_direction_without_relaxing_acceptance(actual,target,expected):
+    result=door_angle_check(np.deg2rad(actual),target_rad=np.deg2rad(target),
+        tolerance_rad=np.deg2rad(5.),source='observed_door_angle')
+    assert result.evidence['error_direction']==expected
+    assert result.passed is (expected=='within_tolerance')
+    if expected=='over_target':
+        assert '超过' in result.reason and '101.88' in result.reason and '85.00' in result.reason
+    if expected=='under_target':assert '小于' in result.reason

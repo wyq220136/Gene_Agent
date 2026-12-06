@@ -14,11 +14,13 @@ _ORDER = (
 
 
 def _options(tmp_path, execute=True):
+    door_config=tmp_path/'door_config.json'
+    door_config.write_text(json.dumps({'push_angle_deg':90.}))
     return dict(
         observe_collision_scene=lambda: {"observed": True},
         make_runtime=lambda snapshot: object(), planner_pool=object(),
         output_dir=tmp_path / "task1", execute=execute,
-        subtask_options={key: {} for key in
+        subtask_options={key: ({"config_path":str(door_config)} if key=="door" else {}) for key in
                          ("door", "pick", "insert", "knob", "extract", "table")},
     )
 
@@ -439,3 +441,18 @@ def test_unload_combo_hands_actual_grasp_to_table_and_stops_on_unknown(tmp_path,
     assert not result['success']
     assert result['first_failure']['step_id'] == 'place_bowl_on_table'
     assert result['first_failure']['code'] == 'unconfirmed_support'
+
+
+def test_standalone_bowl_access_reads_reduced_open_target(tmp_path,monkeypatch):
+    import math
+    args=_options(tmp_path)
+    config=tmp_path/'reduced_door.json';config.write_text(json.dumps({'push_angle_deg':80.}))
+    args['subtask_options']['door']['config_path']=str(config)
+    args['observe_collision_scene']=lambda:{'provenance':{'door_angle_rad':math.radians(80.)}}
+    calls=[]
+    monkeypatch.setattr(module,'run_observed_bowl_pick',lambda **kw:calls.append('pick') or
+        {'status':'executed','pick_success':True,'postcondition':_passed()})
+    monkeypatch.setattr(module,'run_observed_bowl_insert',lambda **kw:calls.append('insert') or
+        {'status':'executed','insert_success':True,'postcondition':_passed()})
+    result=module.run_observed_microwave_subtask(name='load_bowl',options=args.pop('subtask_options'),**args)
+    assert calls==['pick','insert'] and result['success'] is True

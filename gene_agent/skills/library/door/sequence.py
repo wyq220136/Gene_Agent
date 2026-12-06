@@ -61,12 +61,19 @@ def door_angle_check(
     if predicted or actual_rad is None or not math.isfinite(float(actual_rad)):
         return CheckResult("unknown", source, evidence, "缺少实际门角观测")
     actual = float(actual_rad)
-    error = abs(actual - target_rad)
-    evidence.update(actual_rad=actual, error_rad=error)
-    return CheckResult(
-        "pass" if error <= tolerance_rad else "fail", source, evidence,
-        "门角达到本 Skill 终点" if error <= tolerance_rad else "门角未达到本 Skill 终点",
-    )
+    signed_error = actual - target_rad
+    error = abs(signed_error)
+    direction = "within_tolerance" if error <= tolerance_rad else ("over_target" if signed_error > 0 else "under_target")
+    evidence.update(actual_rad=actual, error_rad=error, signed_error_rad=signed_error,
+                    error_direction=direction)
+    if direction == "within_tolerance":
+        reason = "门角达到本 Skill 终点"
+    else:
+        reason = ("门角超过本 Skill 目标范围" if direction == "over_target"
+                  else "门角小于本 Skill 目标范围")
+        reason += (f"：实测 {math.degrees(actual):.2f}°，目标 {math.degrees(target_rad):.2f}°，"
+                   f"容差 ±{math.degrees(tolerance_rad):.2f}°，偏差 {math.degrees(signed_error):+.2f}°")
+    return CheckResult("pass" if error <= tolerance_rad else "fail", source, evidence, reason)
 
 
 def door_observation_freshness(

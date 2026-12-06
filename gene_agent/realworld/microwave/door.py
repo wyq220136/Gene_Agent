@@ -23,7 +23,7 @@ from gene_agent.realworld.microwave.door_planning import (
 from gene_agent.realworld.checks import has_realworld_success_evidence
 from gene_agent.skills.contracts import CheckResult
 from gene_agent.skills.library.door.sequence import (
-    door_angle_check, door_skill_sequence,
+    door_angle_check, door_skill_sequence, door_observation_freshness,
 )
 
 
@@ -48,6 +48,28 @@ def _scene_state_summary(scene: dict) -> dict:
     }
 
 
+
+
+def push_open_feedback(previous, current, *, target_rad, tolerance_rad):
+    """每段推门之后只消费新实测角；已足够打开时不再推动下一段。"""
+    refresh = current.get("perception_refresh")
+    fresh = door_observation_freshness(
+        previous_frame=previous.get("source_frame_number"), previous_time=previous.get("source_timestamp_ms"),
+        current_frame=current.get("source_frame_number"), current_time=current.get("source_timestamp_ms"),
+        source="push_open_feedback")
+    measured = refresh is None or ("Microwave/Microwave_0" in refresh.get("refreshed_object_ids", ())
+        and "Microwave/Microwave_0" not in refresh.get("estimated_object_ids", ()))
+    check = door_angle_check(current.get("door_angle_rad"), target_rad=target_rad,
+        tolerance_rad=tolerance_rad, source="observed_door_angle", predicted=not measured)
+    if not fresh.passed or check.status == "unknown":
+        action = "stop_unknown"
+    elif check.passed:
+        action = "stop_reached"
+    elif check.evidence["signed_error_rad"] > 0:
+        action = "stop_over_target"
+    else:
+        action = "continue"
+    return {"action": action, "freshness": fresh.to_dict(), "angle_check": check.to_dict()}
 
 
 def run_observed_door_skill(
@@ -113,6 +135,19 @@ def run_observed_door_skill(
             scene, skill_id=skill_id, config_path=config_path,
             handle_close_width_m=handle_close_width_m,
         )
+        if skill_id == "push_open" and any(p.name.startswith("push_") for p in targets["phases"]):
+            goal = targets["phases"][-1].door_angle_rad
+            if initial_angle >= goal - max_door_angle_error_rad:
+                refresh = scene["provenance"].get("perception_refresh") or {}
+                check = door_angle_check(initial_angle, target_rad=goal,
+                    tolerance_rad=max_door_angle_error_rad, source="observed_door_angle",
+                    predicted="Microwave/Microwave_0" in refresh.get("estimated_object_ids", ()))
+                report.update(success=check.passed, status="executed" if check.passed else check.status,
+                    postcondition=check.to_dict(), hardware_commands=0,
+                    open_angle_stop={"action":"stop_before_push", "angle_check":check.to_dict()})
+                if not check.passed:
+                    report["first_failure"] = {"code":"door_postcondition_failed", "message":check.reason}
+                return save()
         if skill_id == "handle_pull" and "resolved_config" in targets:
             config = targets["resolved_config"]
             order = observed_door_sequence("open", initial_angle, config,
@@ -322,6 +357,7 @@ def run_observed_door_skill(
                 })
                 return save()
             from .operation_perception import after_door_observation_phase
+            before_observation_source = scene["provenance"]
             set_final = getattr(observe_collision_scene, "set_door_final_phase", None)
             if set_final is not None:
                 set_final(targets["phases"][-1].phase_id)
@@ -348,8 +384,26 @@ def run_observed_door_skill(
                 "executed_phase_assumption" if "Microwave/Microwave_0" in
                 (current_source.get("perception_refresh") or {}).get("estimated_object_ids", ())
                 else "vision_or_retained_measurement")
-            # 中间指令不以门角/新帧/二次SDK读数拒绝交接；完整Skill末帧重新测角。
             save()
+            if skill_id == "push_open" and phase.name.startswith("push_"):
+                feedback = push_open_feedback(before_observation_source, current_source,
+                    target_rad=targets["phases"][-1].door_angle_rad,
+                    tolerance_rad=max_door_angle_error_rad)
+                row["open_angle_feedback"] = feedback
+                emit_lazy("door_open_feedback", lambda:dict(phase=phase.phase_id,
+                    action=feedback["action"], **feedback["angle_check"]["evidence"]))
+                save()
+                if feedback["action"] == "stop_unknown":
+                    report.update(status="unknown", first_failure={
+                        "phase_id":phase.phase_id, "code":"door_open_feedback_missing",
+                        "message":"推门后没有新的实测门角；停止后续推动，不能按命令角度继续"})
+                    return save()
+                if feedback["action"].startswith("stop_"):
+                    report["open_angle_stop"] = {"phase_id":phase.phase_id, **feedback}
+                    # 沿用原始最终目标验收；超开仍失败，绝不伪装成达标。
+                    break
+                # 实测场景已更新；下一个推门宏须从实际状态重新规划。
+                approved_macro = None
         # 每段开始前都会检查柜体锚点，但最后一段执行后的新现场没有
         # 下一段来触发该检查。终点也必须复核，防止门角达标时柜体本身
         # 已被推走，却把这个门 Skill 误报为成功。
