@@ -51,7 +51,7 @@ def scene(frame,angle,q):
 @pytest.mark.parametrize('task_wrapped',[True,False])
 @pytest.mark.parametrize('visual_feedback',[True,False])
 @pytest.mark.parametrize('approved',[True,False])
-@pytest.mark.parametrize('final_angle,success',[(79.,True),(90.,False)])
+@pytest.mark.parametrize('final_angle,success',[(79.,True),(90.,True)])
 def test_whole_push_plans_once_executes_once_observes_once_at_end(tmp_path,monkeypatch,approved,final_angle,success,visual_feedback,task_wrapped):
     events=[];phases=tuple(DoorPhase(f'push_open/push_{i}','push_open',f'push_{i}',np.eye(4),math.radians(a),.02,'linear_tcp','door_contact') for i,a in enumerate([45.,65.,80.],1))
     targets={'phases':phases,'resolved_config':{'push_visual_feedback':{'enabled':visual_feedback}}};sources={p.phase_id:stage(i, .1*(i-1),.1*i) for i,p in enumerate(phases,1)}
@@ -99,7 +99,7 @@ def test_whole_push_plans_once_executes_once_observes_once_at_end(tmp_path,monke
     assert len(result['stages'])==1
     assert result['push_execution_mode']=='plan_once_execute_once_observe_at_end'
     assert 'visual_feedback' not in result['stages'][0]
-    if not success:assert '超过' in result['first_failure']['message']
+    assert result['door_angle_handoff']['signed_error_deg']==pytest.approx(final_angle-80.)
 
 
 def test_failed_chain_planning_sends_no_commands(tmp_path,monkeypatch):

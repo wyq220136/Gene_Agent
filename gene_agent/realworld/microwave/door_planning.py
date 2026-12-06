@@ -260,6 +260,7 @@ def build_observed_door_skill_targets(
     collision_scene: dict, *, skill_id: str,
     config_path: str | Path = _DEFAULT_CONFIG,
     handle_close_width_m: float | None = None,
+    feedback_target_deg: float | None = None,
 ) -> dict:
     """输出一个门 Skill 的原有阶段、路径类型及当前观测来源。
 
@@ -296,6 +297,11 @@ def build_observed_door_skill_targets(
     # 推门改为固定检查点两段执行，不启动运动中的视觉测角线程。
     config["push_visual_feedback"] = {"enabled": False}
     config.setdefault("push_open_checkpoint_deg", 45.)
+    if feedback_target_deg is not None:
+        if skill_id != "push_open" or not math.isfinite(float(feedback_target_deg)):
+            raise ValueError("反馈输出仅支持有限的推门目标角")
+        config["push_angle_deg"] = float(feedback_target_deg)
+        config["push_open_checkpoint_deg"] = None
     if config.get("schema_version") != 1:
         raise ValueError("门 Skill 配置版本必须为 1")
     if skill_id == "handle_pull" and observed_angle >= math.radians(config["pull_angle_deg"]):

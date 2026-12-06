@@ -32,7 +32,6 @@ from gene_agent.realworld.microwave.pick import run_observed_bowl_pick
 from gene_agent.realworld.microwave.place import run_observed_table_place
 from gene_agent.realworld.scene_drift import SceneDriftLimits, bind_live_scene_guard
 from .operation_perception import begin_observation_operation
-from gene_agent.tasks.policies.microwave_task.operations.bowl import check_bowl_access
 from gene_agent.tasks.policies.microwave_task.policy import (
     default_tcp_transition, MicrowaveTaskPolicy, microwave_task_steps,
     run_microwave_task1_flow,
@@ -408,14 +407,17 @@ def run_observed_microwave_task1(
     extract_result = None
     policy = MicrowaveTaskPolicy(include_knob=include_knob)
     specs = {step.name: step for step in microwave_task_steps(policy)}
+    latest_door_angle_handoff = None
     current = OperationState("task_start", "unavailable", {
         "reason": "尚未调用现场子任务；Task 不自行推断机器人状态"})
 
     def finish(step_id, outcome, success):
-        nonlocal current
+        nonlocal current, latest_door_angle_handoff
         # Task 交接的是下层执行报告的引用，不伪造另一份实测机器人状态。
         # 后续子任务仍重新观测并核对 SDK 实测终态与场景来源。
         outcome = outcome if isinstance(outcome, dict) else {}
+        if outcome.get("door_angle_handoff") is not None:
+            latest_door_angle_handoff = outcome["door_angle_handoff"]
         terminal = ((outcome.get("shared_flow") or {}).get("end_state")
                     or outcome.get("observed_after")
                     or outcome.get("observed_after_failure"))
@@ -427,6 +429,7 @@ def run_observed_microwave_task1(
             or terminal_values.get("predicted"))
         current = OperationState(f"report:{output / step_id}", "subtask_report", {
             "result_ref": rows[-1]["result_ref"], "terminal_state": terminal,
+            "door_angle_handoff": latest_door_angle_handoff,
             "robot_state_known": not bool(unknown),
             "physical_state_known": not bool(unknown) and
                 (rows[-1].get("postcondition") or {}).get("source") != "open_loop_object_state",
@@ -440,7 +443,8 @@ def run_observed_microwave_task1(
         return {"success": bool(success), "check": CheckResult(
             "pass" if success else "unknown", "realworld_subtask_checks",
             {"postcondition": rows[-1].get("postcondition"),
-             "result_ref": rows[-1]["result_ref"]})}
+             "result_ref": rows[-1]["result_ref"],
+             "door_angle_handoff": latest_door_angle_handoff})}
 
     stage_started = [0.]
 
@@ -453,6 +457,8 @@ def run_observed_microwave_task1(
         folder = output / step_id
         row = {"step_id": step_id, "subtask": kind, "status": "started",
                "result_ref": str(folder / result_name)}
+        if latest_door_angle_handoff is not None:
+            row["door_angle_context"] = latest_door_angle_handoff
         rows.append(row)
         save()
         try:
@@ -468,14 +474,17 @@ def run_observed_microwave_task1(
                 from .door_planning import _DEFAULT_CONFIG
                 door_config = Path(subtask_options.get("door", {}).get("config_path") or _DEFAULT_CONFIG)
                 open_target_deg = float(json.loads(door_config.read_text(encoding="utf-8"))["push_angle_deg"])
-                access_check = check_bowl_access(angle, target_angle_rad=math.radians(open_target_deg))
-                row["door_access_check"] = access_check.to_dict()
-                if not access_check.passed:
-                    report.update(status='failed', first_failure={
-                        'step_id': step_id, 'code': 'precondition_failed',
-                        'message': f'门角未知或不在配置的已打开范围（{open_target_deg:g}±5°）；请先独立开门并完成必要过渡'})
-                    row.update(status='failed', success=False)
-                    return finish(step_id, {}, False)
+                from .door_checkpoint_control import angle_deviation
+                if angle is None or not math.isfinite(float(angle)):
+                    report.update(status="unknown",first_failure={"step_id":step_id,
+                        "code":"door_angle_unknown","message":"缺少实测门角，无法构建后续场景"})
+                    return finish(step_id,{},False)
+                # 保留独立抓放入口原有的闭门前置语义；开放角偏离名义值不拦截。
+                if float(angle) <= 0.:
+                    report.update(status="failed",first_failure={"step_id":step_id,
+                        "code":"precondition_failed","message":"门仍关闭，不能开始独立抓放碗"})
+                    return finish(step_id,{},False)
+                row["door_angle_context"]=angle_deviation(angle,math.radians(open_target_deg))
             options = dict(subtask_options.get(
                 "door" if kind == "transition" else kind, {}))
             if kind == "transition":
@@ -530,6 +539,9 @@ def run_observed_microwave_task1(
         row["success"] = outcome.get(success_key) is True
         evidence, verified = _postcondition_evidence(kind, outcome)
         row["postcondition"] = evidence
+        if outcome.get("door_angle_handoff") is not None:
+            row["door_angle_handoff"]=outcome["door_angle_handoff"]
+            report.setdefault("door_angle_handoffs",{})[step_id]=outcome["door_angle_handoff"]
         if not execute:
             # 即使替身子任务误报 success，预检也没有真实状态供下一段消费。
             report.update(status="validated_prefix", first_failure={

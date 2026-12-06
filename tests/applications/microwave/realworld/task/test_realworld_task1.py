@@ -456,3 +456,35 @@ def test_standalone_bowl_access_reads_reduced_open_target(tmp_path,monkeypatch):
         {'status':'executed','insert_success':True,'postcondition':_passed()})
     result=module.run_observed_microwave_subtask(name='load_bowl',options=args.pop('subtask_options'),**args)
     assert calls==['pick','insert'] and result['success'] is True
+
+
+def test_open_angle_error_is_visible_to_following_task_steps(tmp_path,monkeypatch):
+    import math
+    from gene_agent.realworld.microwave.door_checkpoint_control import measured_angle_handoff
+    calls=[]
+    measured={'snapshot':{'snapshot_sha256':'actual'},'provenance':{
+        'door_angle_rad':math.radians(92),'source_frame_number':123}}
+    handoff=measured_angle_handoff(measured,nominal_rad=math.radians(85),tolerance_rad=math.radians(5))
+    def opened(**kw):
+        calls.append('open')
+        result=_door_completed('open')
+        result['skills'][-1]['postcondition']=handoff.to_dict()
+        result['door_angle_handoff']=handoff.evidence
+        result['observed_after']={'door_angle_rad':math.radians(92),'predicted':False}
+        return result
+    def transition(**kw):
+        calls.append(kw['output_dir'].name)
+        return {'status':'executed','success':True,'postcondition':_passed()}
+    def pick(**kw):
+        calls.append('pick')
+        return {'status':'failed','pick_success':False,'first_failure':{'code':'test_end'}}
+    monkeypatch.setattr(module,'run_observed_door_subtask',opened)
+    monkeypatch.setattr(module,'run_observed_door_return_default_tcp',transition)
+    monkeypatch.setattr(module,'run_observed_bowl_pick',pick)
+    result=module.run_observed_microwave_task1(**_options(tmp_path),include_knob=False)
+    assert calls==['open','after_open_transition','pick']
+    assert result['first_failure']['code']=='test_end'
+    assert abs(result['door_angle_handoffs']['open_door_first']['signed_error_deg']-7.)<1e-8
+    assert result['steps'][0]['door_angle_handoff']['actual_deg']==92.
+    assert abs(result['steps'][1]['door_angle_context']['signed_error_deg']-7.)<1e-8
+    assert abs(result['steps'][2]['door_angle_context']['signed_error_deg']-7.)<1e-8

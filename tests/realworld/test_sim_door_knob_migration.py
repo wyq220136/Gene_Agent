@@ -193,3 +193,13 @@ def test_real_geometry_push_targets_contain_fixed_checkpoint_and_85_goal(scene,t
         index=targets["phases"].index(checkpoint)
         assert push_checkpoint_phase(targets,index+1) is None
     else:assert checkpoint is None
+
+
+def test_feedback_rebuilds_remaining_geometry_from_measured_angle(scene,tmp_path):
+    actual=door_at(scene,50.,tmp_path/'actual_50')
+    targets=door.build_observed_door_skill_targets(actual,skill_id="push_open",feedback_target_deg=78.)
+    moving=[p for p in targets["phases"] if p.name.startswith("push_")]
+    assert targets["observed_door_angle_rad"]==pytest.approx(np.deg2rad(50))
+    assert all(np.deg2rad(50)<p.door_angle_rad<=np.deg2rad(78)+1e-9 for p in moving)
+    assert moving[-1].door_angle_rad==pytest.approx(np.deg2rad(78))
+    assert targets["resolved_config"]["push_open_checkpoint_deg"] is None

@@ -75,7 +75,7 @@ def run_observed_door_skill(
     门角构成的同帧场景。`make_runtime` 只接受本阶段碰撞快照 hash；
     真实 SDK 连接、速度及安全阈值由调用方显式提供。把手拉门与推门
     是两个独立 Skill：调用方须在把手结束后重新观测，再生成推门目标。
-    push_open按固定检查点分两段；段内连续执行，段间停下实测，运动中不读视觉。
+    push_open按45°反馈点分两段；中点实测调整输出，末点实测交接偏差，不按名义角度拒绝流程。
     """
     limits = (max_start_error_rad, max_gripper_width_error_m,
               max_door_angle_error_rad)
@@ -114,18 +114,20 @@ def run_observed_door_skill(
             scene, skill_id=skill_id, config_path=config_path,
             handle_close_width_m=handle_close_width_m,
         )
+        nominal_push_target_rad=(targets["phases"][-1].door_angle_rad
+            if skill_id == "push_open" and targets["phases"] else None)
         if skill_id == "push_open" and any(p.name.startswith("push_") for p in targets["phases"]):
             goal = targets["phases"][-1].door_angle_rad
             if initial_angle >= goal - max_door_angle_error_rad:
                 refresh = scene["provenance"].get("perception_refresh") or {}
-                check = door_angle_check(initial_angle, target_rad=goal,
-                    tolerance_rad=max_door_angle_error_rad, source="observed_door_angle",
+                from .door_checkpoint_control import measured_angle_handoff
+                check = measured_angle_handoff(scene, nominal_rad=goal,
+                    tolerance_rad=max_door_angle_error_rad,
                     predicted="Microwave/Microwave_0" in refresh.get("estimated_object_ids", ()))
                 report.update(success=check.passed, status="executed" if check.passed else check.status,
                     postcondition=check.to_dict(), hardware_commands=0,
-                    open_angle_stop={"action":"stop_before_push", "angle_check":check.to_dict()})
-                if not check.passed:
-                    report["first_failure"] = {"code":"door_postcondition_failed", "message":check.reason}
+                    observed_after=_scene_state_summary(scene), door_angle_handoff=check.evidence,
+                    open_angle_stop={"action":"handoff_without_more_push", "measured_angle":check.evidence})
                 return save()
         if skill_id == "handle_pull" and "resolved_config" in targets:
             config = targets["resolved_config"]
@@ -157,7 +159,10 @@ def run_observed_door_skill(
         approval = getattr(observe_collision_scene, "approve_macro", None) if execute else None
         approved_macro = None
         consumed_push_ids = set()
-        for index in range(len(targets["phases"])):
+        push_segment_count = 0
+        index = -1
+        while index + 1 < len(targets["phases"]):
+            index += 1
             if targets["phases"][index].phase_id in consumed_push_ids:
                 continue
             from .door_reposition import refresh_profile_reposition
@@ -189,7 +194,7 @@ def run_observed_door_skill(
             if skill_id == "push_open" and phase.name.startswith("push_"):
                 # 只合并到当前固定检查点；下一段从检查后的现场状态重新规划。
                 from .door_push_chain import prepare_push_chain
-                chain_output=destination/"continuous_push"/f"segment_{len(consumed_push_ids):02d}"
+                chain_output=destination/"continuous_push"/f"segment_{push_segment_count:02d}"
                 macro, chain_stage = prepare_push_chain(scene, targets, index,
                     planner_pool=planner_pool, output_dir=chain_output,
                     seed=seed, planner_mode=planner_mode, preplanned=approved_macro)
@@ -238,10 +243,11 @@ def run_observed_door_skill(
                 row["door_angle_evidence_mode"]="independent_observation_after_push_segment"
                 row["segment_target_rad"]=last_phase.door_angle_rad
                 consumed_push_ids.update(row["source_phase_ids"])
+                push_segment_count += 1
                 remaining=[p for p in targets["phases"] if p.name.startswith("push_")
                            and p.phase_id not in consumed_push_ids]
                 checkpoint_enabled=targets.get("resolved_config", {}).get("push_open_checkpoint_deg") is not None
-                report["push_execution_mode"]=("two_segments_with_fixed_checkpoint" if checkpoint_enabled
+                report["push_execution_mode"]=("two_segments_with_angle_feedback" if checkpoint_enabled or push_segment_count>1
                     else "plan_once_execute_once_observe_at_end")
                 if remaining:
                     from gene_agent.skills.library.door.sequence import door_observation_freshness
@@ -258,19 +264,28 @@ def run_observed_door_skill(
                         report.update(status="failed",first_failure={"phase_id":last_phase.phase_id,
                             "code":"door_checkpoint_observation_missing","message":"固定检查点缺少新的实测门角；第二段未执行"})
                         return save()
-                    check=door_angle_check(float(new_source["door_angle_rad"]),
-                        target_rad=last_phase.door_angle_rad,tolerance_rad=max_door_angle_error_rad,
-                        source="observed_door_checkpoint")
-                    row["checkpoint"]=check.to_dict()
-                    if not check.passed:
-                        report.update(status="failed",first_failure={"phase_id":last_phase.phase_id,
-                            "code":"door_checkpoint_failed","message":check.reason})
-                        return save()
+                    from .door_checkpoint_control import remaining_push_command
+                    feedback=remaining_push_command(float(old_source["door_angle_rad"]),
+                        last_phase.door_angle_rad,float(new_source["door_angle_rad"]),nominal_push_target_rad)
+                    row["checkpoint_feedback"]=feedback
+                    report["push_checkpoint_feedback"]=feedback
                     targets=rebase_observed_door_skill_targets(targets,scene,
                         max_microwave_translation_m=max_microwave_translation_m,
                         max_microwave_rotation_rad=max_microwave_rotation_rad)
-                    # 第二段不得复用检查点之前的预测起点或旧审批轨迹。
                     approved_macro=None
+                    if feedback["command_delta_rad"] > 1e-9:
+                        rebuilt=build_observed_door_skill_targets(scene,skill_id="push_open",
+                            config_path=config_path,
+                            feedback_target_deg=math.degrees(feedback["command_target_rad"]))
+                        # 已经在门上接触，不重做准备/绕门；剩余弧线从实测门角重建。
+                        moving=tuple(replace(p,phase_id="push_open/feedback_"+p.phase_id.split("/")[-1])
+                            for p in rebuilt["phases"] if p.name.startswith("push_"))
+                        targets={**rebuilt,"phases":moving}
+                        consumed_push_ids.clear()
+                        index=-1
+                    else:
+                        # 已开到或超过最终参考角，不再推；保留偏差交给后续流程。
+                        consumed_push_ids.update(p.phase_id for p in remaining)
                 save()
                 continue
             if execute and approval is not None and skill_id == "handle_pull" and phase.name == "retreat":
@@ -487,6 +502,12 @@ def run_observed_door_skill(
                 "source_frame_number": scene["provenance"].get("source_frame_number"),
                 "collision_snapshot_sha256": scene["snapshot"]["snapshot_sha256"],
             }, "拉门及撤离已执行，后续推门使用本次实测门角")
+        elif skill_id == "push_open":
+            from .door_checkpoint_control import measured_angle_handoff
+            check=measured_angle_handoff(scene,nominal_rad=nominal_push_target_rad,
+                tolerance_rad=max_door_angle_error_rad)
+            report["door_angle_handoff"]=check.evidence
+            report["observed_after"]=_scene_state_summary(scene)
         else:
             check = door_angle_check(
                 final_angle, target_rad=target_angle,
@@ -686,6 +707,9 @@ def run_observed_door_subtask(
                 "reopen_handle_close_width_m", .010)) if reopen and skill_id == "handle_pull" else None),
             select_push_handoff=bool(execute and skill_id == "push_open"),
         )
+        if skill.get("door_angle_handoff") is not None:
+            result["door_angle_handoff"]=skill["door_angle_handoff"]
+            result["observed_after"]=skill.get("observed_after")
         if skill.get("initial_angle_decision") is not None:
             result["initial_angle_decision"] = skill["initial_angle_decision"]
         if skill_id == "handle_pull" and skill.get("status") == "not_required":
@@ -702,7 +726,8 @@ def run_observed_door_subtask(
         rows.append({"skill_id": skill_id, "success": skill["success"],
                      "status": skill["status"],
                      "result_ref": str(output / skill_id / "skill_result.json"),
-                     "postcondition": skill.get("postcondition")})
+                     "postcondition": skill.get("postcondition"),
+                     "door_angle_handoff": skill.get("door_angle_handoff")})
         if not skill["success"]:
             result.update(status=skill["status"], first_failure={
                 "skill_id": skill_id,
