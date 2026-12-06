@@ -1111,3 +1111,41 @@ def test_only_complete_push_chain_requests_a_measured_keyframe(prepared_no_knob)
     scope.after_door_phase(final)
     assert set(scope.selected_sessions(record['sessions']))=={setup.MICROWAVE}
     assert scope.pending_settle_s==2.0
+
+
+def test_in_motion_reader_tracks_only_handle_without_sdk_or_mutating_final_reader(prepared_no_knob,tmp_path,monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from gene_agent.realworld.microwave import scene as module
+    from gene_agent.realworld.microwave.operation_perception import forward_observation_hooks
+    _,record=prepared_no_knob
+    main_reader=LiveArticulationReader(record)
+    main_reader.door_plane_angle=math.radians(25)
+    calls=[]
+    def capture(**kw):
+        assert 'capture_session' not in kw
+        folder=kw['output_dir'];folder.mkdir(parents=True)
+        return folder
+    def track(**kw):
+        calls.append(kw)
+        frame=observed(record,frame=99,stamp=100000.,door=math.radians(78))
+        return replace(frame,object_poses_sdk={setup.MICROWAVE:frame.object_poses_sdk[setup.MICROWAVE]})
+    monkeypatch.setattr(module,'capture_frozen_scene_frame',capture)
+    monkeypatch.setattr(module,'track_observed_scene_from_capture',track)
+    client=SimpleNamespace(timeout=30.)
+    # robots/grippers没有任何设备接口；若读取SDK将直接失败。
+    observer=module.make_live_microwave_observer(output_dir=tmp_path/'observe',
+        camera_endpoint='tcp://camera',expected_serial='camera-1',pose_client=client,
+        sessions=record['sessions'],side='right',camera_id='0',T_sdk_camera=np.eye(4),
+        robots={},grippers={},angle_reader=main_reader,scene_parameters={},max_age_s=5.,
+        microwave_pose_mesh_path=tmp_path/'unused',capture_session=object())
+    wrapped=lambda:None;forward_observation_hooks(observer,wrapped)
+    read=wrapped.make_push_angle_reader(tmp_path/'feedback')
+    result=read()
+    assert math.degrees(result['angle_rad'])==pytest.approx(78)
+    assert result['predicted'] is False and result['frame_number']==99
+    assert result['observed_object_ids']==[setup.MICROWAVE]
+    assert calls[0]['sessions']=={setup.MICROWAVE:record['sessions'][setup.MICROWAVE]}
+    assert calls[0]['fresh_estimation'] is False and 'recover_session' not in calls[0]
+    assert calls[0]['pose_client'] is not client and calls[0]['pose_client'].timeout==2.
+    assert client.timeout==30. and main_reader.door_plane_angle==math.radians(25)

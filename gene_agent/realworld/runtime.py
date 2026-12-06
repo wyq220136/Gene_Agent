@@ -242,6 +242,23 @@ class RealWorldRuntime:
                 **({"execution_guard":self.execution_guard} if self.execution_guard is not None else {}),
             )
         except Exception as error:
+            from gene_agent.realworld.motion_feedback import MotionFeedbackStop
+            if isinstance(error, MotionFeedbackStop):
+                try:
+                    # 适配器发过点时已停止并清队列；首点之前触发也显式停止。
+                    if not error.robot_stopped:
+                        self.robot.stop()
+                    measured_end = self.robot.read_joint_state()
+                except Exception as stop_error:
+                    error = RuntimeError(f"反馈停止或停止后状态读取失败：{stop_error}")
+                else:
+                    record.update(status="feedback_stopped", planned_endpoint_reached=False,
+                        measured_end=measured_end.to_dict(), feedback_stop=error.evidence,
+                        execution_duration_s=time.monotonic() - started,
+                        claim="视觉反馈触发停止并清除剩余轨迹；未宣称到达规划关节终点，物体终态须重新观测")
+                    if self.after_interaction is not None:
+                        self.after_interaction(stage.name, "motion")
+                    return record
             failure = self._failed(stage.name, "execution_failed",
                                    f"真机执行失败：{type(error).__name__}: {error}")
             if recheck is not None:

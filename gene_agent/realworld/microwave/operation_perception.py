@@ -38,7 +38,7 @@ def after_door_observation_phase(observer, phase):
 
 
 def forward_observation_hooks(source, target):
-    for name in ("begin_operation", "after_door_phase", "before_interaction", "after_interaction", "set_door_final_phase", "after_knob_phase", "accept_current_hold", "use_operation_state"):
+    for name in ("begin_operation", "after_door_phase", "before_interaction", "after_interaction", "set_door_final_phase", "after_knob_phase", "accept_current_hold", "use_operation_state", "make_push_angle_reader"):
         callback = getattr(source, name, None)
         if callback is not None:
             setattr(target, name, callback)

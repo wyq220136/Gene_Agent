@@ -344,6 +344,9 @@ class RealmanAdapter:
             if sent:
                 try:
                     self.stop()
+                    from gene_agent.realworld.motion_feedback import MotionFeedbackStop
+                    if isinstance(error, MotionFeedbackStop):
+                        error.robot_stopped = True
                 except Exception as stop_error:
                     raise RuntimeError(f"运动异常后急停失败：{stop_error}") from error
             raise

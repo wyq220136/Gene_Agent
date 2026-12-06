@@ -165,3 +165,21 @@ def test_execution_guard_failure_mid_trajectory_stops_arm(monkeypatch):
             max_start_error_rad=.02,tcp_height_fn=lambda q:.3,min_tcp_z_m=.1,execution_guard=guard)
     assert len(sdk.commands)==1
     assert sdk.stops==1
+
+
+def test_visual_stop_clears_sdk_queue_sends_no_remaining_points_and_runtime_accepts_stop(monkeypatch):
+    from gene_agent.realworld.runtime import RealWorldRuntime
+    from gene_agent.realworld.motion_feedback import MotionFeedbackStop
+    from tests.realworld.test_runtime import _stage
+    sdk=FakeSdk();adapter=_adapter(sdk);cleared=[]
+    sdk.rm_set_arm_delete_trajectory=lambda:cleared.append('clear') or 0
+    monkeypatch.setattr(adapter,'prepare_trajectory_for_execution',lambda trajectory,**kw:trajectory)
+    def guard():
+        if sdk.commands:raise MotionFeedbackStop('near target',{'decision':'visual_angle_stop'})
+    runtime=RealWorldRuntime(adapter,scene_snapshot_sha256='current',max_start_error_rad=.02,
+        tcp_height_fn=lambda q:.3,min_tcp_z_m=.1,execution_guard=guard)
+    result=runtime.run_motion_stage(_stage(),execute=True)
+    assert result['status']=='feedback_stopped' and result['success']
+    assert len(sdk.commands)==1 and sdk.stops==1 and cleared==['clear']
+    assert result['measured_end']['positions_rad']==[0.]*7
+    assert result['planned_endpoint_reached'] is False

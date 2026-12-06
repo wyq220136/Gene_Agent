@@ -48,14 +48,19 @@ def scene(frame,angle,q):
             'perception_refresh':{'refreshed_object_ids':['Microwave/Microwave_0'],'estimated_object_ids':[]}}}
 
 
+@pytest.mark.parametrize('visual_feedback',[True,False])
 @pytest.mark.parametrize('approved',[True,False])
 @pytest.mark.parametrize('final_angle,success',[(79.,True),(90.,False)])
-def test_whole_push_plans_once_executes_once_observes_once_at_end(tmp_path,monkeypatch,approved,final_angle,success):
+def test_whole_push_plans_once_executes_once_observes_once_at_end(tmp_path,monkeypatch,approved,final_angle,success,visual_feedback):
     events=[];phases=tuple(DoorPhase(f'push_open/push_{i}','push_open',f'push_{i}',np.eye(4),math.radians(a),.02,'linear_tcp','door_contact') for i,a in enumerate([45.,65.,80.],1))
-    targets={'phases':phases};sources={p.phase_id:stage(i, .1*(i-1),.1*i) for i,p in enumerate(phases,1)}
+    targets={'phases':phases,'resolved_config':{'push_visual_feedback':{'enabled':visual_feedback}}};sources={p.phase_id:stage(i, .1*(i-1),.1*i) for i,p in enumerate(phases,1)}
     observations=[scene(1,26.,0.),scene(2,final_angle,.3)]
     def observe():events.append('observe');return observations.pop(0)
     observe.after_door_phase=lambda phase:events.append('measure_after:'+phase.phase_id)
+    if visual_feedback:
+        import time
+        observe.make_push_angle_reader=lambda _:lambda:dict(angle_rad=math.radians(78),
+            frame_number=3,observed_at_unix_ms=time.time()*1000,predicted=False)
     if approved:
         def approve(*a):events.append('approve');return True
         observe.approve_macro=approve
@@ -71,10 +76,15 @@ def test_whole_push_plans_once_executes_once_observes_once_at_end(tmp_path,monke
     monkeypatch.setattr(chain,'load_planned_door_skill_stage',lambda name:sources[name])
     monkeypatch.setattr(door,'select_observed_door_phase_candidate',lambda *a,**kw:pytest.fail('no per-point selection after complete planning'))
     class Runtime:
+        execution_guard=None
         def run_motion_stage(self,combined,*,execute):
             assert execute and combined.name=='push_open/continuous_push'
             assert len(combined.details['source_phase_ids'])==3
             events.append('execute_chain')
+            if visual_feedback:
+                from gene_agent.realworld.motion_feedback import MotionFeedbackStop
+                with pytest.raises(MotionFeedbackStop):self.execution_guard()
+                return {'success':True,'status':'feedback_stopped','planned_endpoint_reached':False}
             return {'success':True,'status':'executed'}
     result=door.run_observed_door_skill(skill_id='push_open',observe_collision_scene=observe,
         make_runtime=lambda _:Runtime(),planner_pool=object(),output_dir=tmp_path,config_path='unused',execute=True,
@@ -85,7 +95,12 @@ def test_whole_push_plans_once_executes_once_observes_once_at_end(tmp_path,monke
     assert events.count('observe')==2
     assert [e for e in events if e.startswith('measure_after:')]==['measure_after:push_open/push_3']
     assert events.index('planned:push_open/push_3')<events.index('execute_chain')
-    assert len(result['stages'])==1 and result['push_execution_mode']=='plan_once_execute_once_observe_at_end'
+    assert len(result['stages'])==1
+    assert result['push_execution_mode']==('plan_once_continuous_with_visual_stop' if visual_feedback
+        else 'plan_once_execute_once_observe_at_end')
+    if visual_feedback:
+        assert result['stages'][0]['execution']['planned_endpoint_reached'] is False
+        assert result['stages'][0]['visual_feedback']['stop_evidence']
     if not success:assert '超过' in result['first_failure']['message']
 
 

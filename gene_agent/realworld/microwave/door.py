@@ -75,7 +75,7 @@ def run_observed_door_skill(
     门角构成的同帧场景。`make_runtime` 只接受本阶段碰撞快照 hash；
     真实 SDK 连接、速度及安全阈值由调用方显式提供。把手拉门与推门
     是两个独立 Skill：调用方须在把手结束后重新观测，再生成推门目标。
-    push_open的推门弧段先全部规划，再拼成单条轨迹一次执行，结束后统一测角。
+    push_open弧段全部规划后连续执行；配置启用时实时视觉停推，结束后独立测角。
     """
     limits = (max_start_error_rad, max_gripper_width_error_m,
               max_door_angle_error_rad)
@@ -209,7 +209,15 @@ def run_observed_door_skill(
                 emit_lazy("phase_start",lambda:dict(phase=chain_stage.name,operation="continuous_push_chain",
                     source_phases=row["source_phase_ids"],door_target_rad=targets["phases"][-1].door_angle_rad))
                 runtime=make_runtime(chain_stage.request.scene.snapshot_sha256)
-                execution=runtime.run_motion_stage(chain_stage,execute=execute)
+                from .push_feedback import run_push_with_feedback
+                execution, feedback = run_push_with_feedback(runtime, chain_stage,
+                    observer=observe_collision_scene,
+                    target_rad=macro["chain_phases"][-1].door_angle_rad,
+                    tolerance_rad=max_door_angle_error_rad,
+                    settings=targets.get("resolved_config", {}).get("push_visual_feedback", {}),
+                    output_dir=destination/"continuous_push"/"visual_feedback", execute=execute)
+                if feedback is not None:
+                    row["visual_feedback"] = feedback
                 row["execution"]=execution;row["status"]=execution.get("status","failed")
                 if not execution.get("success"):
                     report.update(status="failed",first_failure={"phase_id":chain_stage.name,
@@ -234,7 +242,8 @@ def run_observed_door_skill(
                 scene=observe_collision_scene()
                 row["observed_after"]=_scene_state_summary(scene)
                 row["door_angle_evidence_mode"]="final_observation_after_continuous_push"
-                report["push_execution_mode"]="plan_once_execute_once_observe_at_end"
+                report["push_execution_mode"]=("plan_once_continuous_with_visual_stop" if feedback is not None
+                    else "plan_once_execute_once_observe_at_end")
                 consumed_push_ids.update(row["source_phase_ids"])
                 save()
                 continue

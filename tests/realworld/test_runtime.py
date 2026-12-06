@@ -114,3 +114,29 @@ def test_interaction_hook_runs_only_after_validation_before_actual_sdk_even_on_p
     result = runtime.run_motion_stage(_stage(), execute=True)
     assert result["failure"]["code"] == "execution_failed"
     assert events == [("approach", "motion", 0)]
+
+
+def test_visual_stop_records_actual_state_and_does_not_claim_planned_endpoint():
+    from gene_agent.realworld.motion_feedback import MotionFeedbackStop
+    robot=FakeRobot();stops=[];events=[]
+    robot.stop=lambda:stops.append('stop')
+    def motion(*args,**kwargs):
+        robot.state=JointState(NAMES,tuple([.04]*7))
+        raise MotionFeedbackStop('visual target near',{'decision':'visual_angle_stop'})
+    robot.execute_trajectory=motion
+    runtime=_runtime(robot);runtime.after_interaction=lambda *a:events.append(a)
+    result=runtime.run_motion_stage(_stage(),execute=True)
+    assert result['success'] and result['status']=='feedback_stopped'
+    assert result['planned_endpoint_reached'] is False
+    assert result['measured_end']['positions_rad']==[.04]*7
+    assert stops==['stop'] and events==[('approach','motion')]
+
+
+def test_feedback_stop_sdk_failure_is_execution_failure():
+    from gene_agent.realworld.motion_feedback import MotionFeedbackStop
+    robot=FakeRobot()
+    def motion(*a,**kw):raise MotionFeedbackStop('visual stop',{})
+    def stop():raise RuntimeError('SDK stop failed')
+    robot.execute_trajectory=motion;robot.stop=stop
+    result=_runtime(robot).run_motion_stage(_stage(),execute=True)
+    assert not result['success'] and 'SDK stop failed' in result['failure']['message']

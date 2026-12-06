@@ -277,6 +277,8 @@ def build_observed_door_skill_targets(
     config_source = Path(config_path).expanduser().resolve()
     config_bytes = config_source.read_bytes()
     config = json.loads(config_bytes)
+    # 旧现场策略文件也默认启用反馈，避免升级代码后仍因缺字段而盲推。
+    config.setdefault("push_visual_feedback", {"enabled": True})
     if config.get("schema_version") != 1:
         raise ValueError("门 Skill 配置版本必须为 1")
     if skill_id == "handle_pull" and observed_angle >= math.radians(config["pull_angle_deg"]):

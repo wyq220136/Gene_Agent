@@ -691,6 +691,59 @@ def make_live_microwave_observer(
                     sources={k: v for k, v in camera_observation.sources.items() if k == "camera"})
             return result
 
+    def make_push_angle_reader(feedback_output_dir):
+        from copy import copy, deepcopy
+        from .live_perception import LiveArticulationReader
+        from .perception_setup import BOWL, MICROWAVE
+        current_reader = angle_reader if operation_perception is None else operation_perception.reader
+        if not isinstance(current_reader, LiveArticulationReader):
+            raise TypeError("连续推门视觉反馈需要已标定的 LiveArticulationReader")
+        reader = deepcopy(current_reader)
+        reader.include_knob = False
+        reader.objects = {BOWL, MICROWAVE}
+        reader.closed_contact_pending = False
+        # 中途没有重建门平面，不能把上一关键帧门平面当成本帧测量。
+        reader.door_plane_angle = None
+        feedback_client = copy(pose_client)
+        feedback_client.timeout = 2.0
+        feedback_base = Path(feedback_output_dir)
+        feedback_sequence = count()
+
+        def read_angle():
+            folder = feedback_base / f"{next(feedback_sequence):06d}"
+            # 不跨线程复用主观察器的 ZMQ socket；本次连接在采集结束后关闭。
+            capture = capture_frozen_scene_frame(output_dir=folder / "capture",
+                endpoint=camera_endpoint, expected_serial=expected_serial)
+            (capture / "viewer_context.json").write_text(json.dumps({
+                "schema_version": 1, "T_sdk_camera": np.asarray(T_sdk_camera).tolist(),
+                **({"T_world_sdk": np.asarray(static["T_world_sdk"]).tolist()}
+                   if "T_world_sdk" in static else {}), "expected_serial": expected_serial,
+            }, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+            if camera_calibration is not None:
+                from PIL import Image
+                from .perception_setup import check_capture_camera
+                camera_record = json.loads((capture / "camera.json").read_text(encoding="utf-8"))
+                with Image.open(capture / "depth.png") as depth:
+                    check_capture_camera(camera_record, camera_calibration, (depth.height, depth.width))
+            observed = track_observed_scene_from_capture(capture_dir=capture,
+                pose_client=feedback_client, sessions={MICROWAVE: sessions[MICROWAVE]},
+                side=side, camera_id=camera_id, T_sdk_camera=T_sdk_camera,
+                expected_serial=expected_serial, max_age_s=max_age_s,
+                output_dir=folder / "tracked", fresh_estimation=False)
+            if observed.frame_number <= reader._last_frame:
+                raise RuntimeError("反馈相机未提供比上一观测更新的帧；停止继续推门")
+            # 测角仅使用本帧把手；碗只是读数器接口的静态参考，不宣称本帧观测。
+            observed = replace(observed, object_poses_sdk={
+                BOWL: reader.reference[BOWL].copy(), **observed.object_poses_sdk},
+                perception_refresh={"observed_object_ids": [MICROWAVE],
+                                    "retained_reference_object_ids": [BOWL]})
+            reading = reader(observed)["door"]
+            return {**reading, "frame_number": observed.frame_number, "predicted": False,
+                "source": "in_motion_handle_tracking", "capture_ref": str(capture),
+                "observed_object_ids": [MICROWAVE], "retained_reference_object_ids": [BOWL]}
+        return read_angle
+
+    observe.make_push_angle_reader = make_push_angle_reader
     if operation_perception is not None:
         observe.begin_operation = operation_perception.begin_operation
         observe.after_door_phase = operation_perception.after_door_phase
