@@ -30,8 +30,9 @@ def make_session_recovery(setup):
         folder = capture / "session_recovery" / object_id
         folder.mkdir(parents=True, exist_ok=False)
         mask = folder / "mask.png"
-        status, response = segment_image(
-            spec["seg_server"], capture / "rgb.png",
+        from .handle_segmentation import segment_with_handle_fallback
+        status, response = segment_with_handle_fallback(
+            segment_image, spec["seg_server"], capture / "rgb.png",
             [{"category": spec["category"], "prompt": spec["prompt"], "mask_path": str(mask)}],
         )
         if (status != 200 or response.get("ok") is not True
@@ -51,7 +52,7 @@ def make_session_recovery(setup):
             "object_id": object_id, "session_id": session_id,
             "method": "current_frame_segmentation_then_registration",
             "camera_path": str(capture / "camera.json"), "mesh_path": str(mesh),
-            "prompt": spec["prompt"], "result": result,
+            "prompt": response.get("handle_prompt", spec["prompt"]), "result": result,
         }, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         return result
     return recover

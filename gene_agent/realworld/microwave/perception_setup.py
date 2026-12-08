@@ -225,7 +225,8 @@ def prepare_perception(*, camera_params: str | Path, output: str | Path,
     mask_names = ("bowl", "handle", "knob") if include_knob else ("bowl", "handle")
     masks = {name: folder / "masks" / f"{name}.png" for name in mask_names}
     items = [{"category": name, "prompt": prompts[name], "mask_path": str(path)} for name, path in masks.items()]
-    status, response = segment_image(seg_server, capture / "rgb.png", items)
+    from .handle_segmentation import segment_with_handle_fallback
+    status, response = segment_with_handle_fallback(segment_image, seg_server, capture / "rgb.png", items)
     if status != 200 or response.get("ok") is False:
         raise ValueError(f"SAM3 分割失败: {response}")
     preview = _preview_masks(rgb, masks, folder)

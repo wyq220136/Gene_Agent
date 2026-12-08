@@ -457,6 +457,18 @@ def load_site_config(path: str | Path, *, subtask: str, execute: bool,
             "prepared_hold_report": prepared_report}
 
 
+def _runtime_output_outside_perception(output, config, subtask):
+    """初始化感知只读；误把 OUT 放到 PERCEPTION 内时另建同级运行目录。"""
+    output = Path(output).expanduser().resolve()
+    if config.get("perception_setup") is not None:
+        initial = Path(config["source_path"]).resolve().parent
+        if output.is_relative_to(initial):
+            output = initial.parent / (f"{initial.name}-runs") / (
+                f"{subtask}-{datetime.now():%Y%m%d-%H%M%S-%f}")
+            print(f"[perception] 保留初始化目录 {initial}；后续感知和运行记录另存 {output}", flush=True)
+    return output
+
+
 def _prepare_current_held_bowl_report(scene: dict, *, output: Path,
                                       ask) -> dict:
     """把操作者对本次现场帧的持碗确认保存成可追溯的前置证据。
@@ -871,6 +883,7 @@ def _main(argv: list[str] | None = None) -> int:
               Path("runs/realworld") / (
                   f"{args.subtask}-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
               ))
+    output = _runtime_output_outside_perception(output, config, args.subtask)
     print("=" * 78, flush=True)
     print(f"[task] 开始：subtask={args.subtask} "
           f"mode={'execute' if args.execute else 'plan_only' if args.plan_only else 'preflight'}",
