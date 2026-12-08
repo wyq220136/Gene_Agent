@@ -189,6 +189,15 @@ class PlanOnlyWorld:
             failure = stage.to_dict()
             raise PlanningFailed("motion_planning_failed", name, failure)
         result, request = stage.result, stage.request
+        if result.backend == "composite":
+            from .pick_preview_compat import prepare_approach_preview
+            _, leaves = prepare_approach_preview(stage)
+            # 在移动影子状态前核对所有子段的实际场景；不能用父接触层冒充严格对齐层。
+            refs = [self.collision_ref(leaf.request.scene.snapshot_sha256) for leaf in leaves]
+            for leaf, ref in zip(leaves, refs):
+                self.motion(name+"/"+leaf.name, leaf, collision_ref=ref,
+                            articulation=articulation)
+            return
         trajectory = result.trajectory
         if trajectory is None or request is None or result.backend != "curobo":
             raise ValueError("正式预览运动必须包含真实 cuRobo 轨迹与请求")

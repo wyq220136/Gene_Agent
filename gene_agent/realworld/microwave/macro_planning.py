@@ -4,6 +4,7 @@ Future object attachment/release in the preview is an explicit prediction.
 Real execution and physical completion checks remain in the existing skill.
 """
 from contextvars import ContextVar
+from contextlib import contextmanager
 from dataclasses import dataclass,field,replace
 from functools import wraps
 from inspect import signature
@@ -14,6 +15,14 @@ import traceback
 import numpy as np
 
 _ACTIVE=ContextVar('approved_macro_planning',default=None)
+_STANDALONE_PICK=ContextVar('standalone_pick_preview',default=False)
+
+@contextmanager
+def standalone_pick_preview():
+    """只由独立 pick_bowl 入口启用，退出/取消/异常时均恢复原作用域。"""
+    token=_STANDALONE_PICK.set(True)
+    try:yield
+    finally:_STANDALONE_PICK.reset(token)
 
 def _reused_stage(stage):
     if stage.result is None:return stage
@@ -38,6 +47,7 @@ class MacroPlans:
     reports:dict=field(default_factory=dict)
     stages:dict=field(default_factory=dict)
     hits:list=field(default_factory=list)
+    standalone_pick_preview:bool=False
 
 def approved_plan(fn):
     """Capture the formal planner result; execution never re-solves it."""
@@ -56,6 +66,13 @@ def approved_plan(fn):
             active.hits.append(key)
             return _reused_report(active.reports[key])
         result=fn(*args,**kwargs)
+        if isinstance(result,dict):
+            stage=result.get('stage')
+            if (getattr(stage,'name',None)=='approach' and stage.result is not None
+                    and stage.result.success and stage.result.backend=='composite'):
+                from .pick_preview_compat import prepare_approach_preview
+                stage,_=prepare_approach_preview(stage)
+                result={**result,'stage':stage}
         active.reports[key]=result
         return result
     return call
@@ -88,7 +105,8 @@ def approved_skill(kind):
                 'table':'place_bowl_on_table','knob':'rotate_knob','before_knob':'transition'}[kind]
             begin_observation_operation(observe,operation)
             scene=observe()
-            active=MacroPlans();token=_ACTIVE.set(active)
+            active=MacroPlans(standalone_pick_preview=(kind=='pick' and _STANDALONE_PICK.get()))
+            token=_ACTIVE.set(active)
             try:
                 samples=_plan_skill(kind,scene,options,active)
             except Exception as error:
@@ -128,6 +146,11 @@ def _plan_skill(kind,scene,options,active):
     from .plan_only import TaskPreview
     class ExecutionMacroWorld(PlanOnlyWorld):
         def motion(self,name,stage,**kwargs):
+            if (stage.name=='approach' and stage.status=='planned'
+                    and stage.result is not None and stage.result.success
+                    and stage.result.backend=='composite'):
+                from .pick_preview_compat import prepare_approach_preview
+                stage,_=prepare_approach_preview(stage)
             # Keep the formal contract, not the execution-forbidden replay row.
             active.stages[stage.name]=stage
             return super().motion(name,stage,**kwargs)
@@ -158,4 +181,6 @@ def _plan_skill(kind,scene,options,active):
     finally:
         world.save_replay()
     return [{'qpos':row['qpos'],'group':row['robot_group'],'phase_id':stage['name']} for stage in world.stages
-        for row in stage.get('planned_replay_samples',())]
+        for index,row in enumerate(stage.get('planned_replay_samples',()))
+        # 与共享组合轨迹一致，只在相邻子段交界处去掉重复首帧。
+        if not (index==0 and stage.get('details',{}).get('standalone_pick_preview',{}).get('segment_index',0)>0)]

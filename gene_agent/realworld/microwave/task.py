@@ -317,6 +317,10 @@ def run_observed_microwave_subtask(
         kwargs["pick_report"] = dict(prepared_hold_report)
     elif name == "place_bowl_on_table":
         kwargs["grasp_report"] = dict(prepared_hold_report)
+    if name == 'pick_bowl':
+        from .macro_planning import standalone_pick_preview
+        with standalone_pick_preview():
+            return runners[name](**kwargs)
     return runners[name](**kwargs)
 
 

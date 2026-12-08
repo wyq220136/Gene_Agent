@@ -41,7 +41,7 @@ def plan_aligned_approach(strict_planner, contact_planner, request, strict_scene
 
     def failure(summary, *, child=None, metrics=None):
         return MotionResult(
-            request.request_id + ":composite", MotionOperation.LINEAR_TCP, False,
+            request.request_id, MotionOperation.LINEAR_TCP, False,
             "composite", request.planner_mode,
             sum(row["result"]["duration_s"] for row in details["segments"]),
             failure=(child.failure if child is not None and child.failure is not None else
@@ -135,7 +135,7 @@ def plan_aligned_approach(strict_planner, contact_planner, request, strict_scene
         names, tuple(times), tuple(tuple(q) for q in positions),
     )
     return MotionResult(
-        request.request_id + ":composite", MotionOperation.LINEAR_TCP, True,
+        request.request_id, MotionOperation.LINEAR_TCP, True,
         "composite", request.planner_mode,
         sum(row["result"]["duration_s"] for row in details["segments"]),
         goal_state=translation.goal_state, trajectory=trajectory, metrics=checks,
