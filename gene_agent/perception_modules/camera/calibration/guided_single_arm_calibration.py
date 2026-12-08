@@ -72,7 +72,7 @@ def run_guided_calibration(
         raise FileNotFoundError(f"任务相机文件不存在: {task_path}")
     print("此向导不会发送机械臂运动命令。请确认机器人静止、TCP/夹爪安装配置与实物一致。")
     _require(input_fn, "BOARD_ALIGNED",
-             "摆好标定板：物理标记的角点为原点；板 +X/+Y 对齐 SDK base +X/+Y，板 +Z 向上。"
+             "摆好标定板：物理标记的角点为原点；板 +X 沿角点列递增方向，+Y 逆角点行递增方向，+Z 朝可见上表面；三轴分别对齐 SDK base +X/+Y/+Z。"
              "板在后续采集期间不能移动；默认位置输入不要求夹爪具有特定朝向。")
 
     pose = None
@@ -115,6 +115,7 @@ def run_guided_calibration(
             square_size=square_size,
             data_dir=str(directory),
             num_frames=num_frames,
+            board_frame="surface_up",
         )
         if captured is None:
             raise RuntimeError("相机采集被取消")
@@ -125,7 +126,7 @@ def run_guided_calibration(
             raise RuntimeError("未确认相机到板标定，流程中止")
 
     board_tcp_position = _read_xyz(input_fn,
-        "用格尺测量 TCP 在板坐标系中的 x y z（米），例如 0 0 0.15：")
+        "用格尺测量 TCP 在显示的板 +X/+Y/+Z 中的有符号坐标（米）；沿角点行是负 Y，上方是正 Z，例如 0 0 0.15：")
     _require(input_fn, "BOARD_UNCHANGED",
              "核对测量值和正负号；确认从 TCP 位姿记录到相机采集期间板始终未移动。")
     if pose is None:

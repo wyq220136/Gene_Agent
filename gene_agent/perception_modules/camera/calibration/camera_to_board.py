@@ -38,6 +38,7 @@ for _path in (_REPO_ROOT, _SCRIPT_DIR):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
+from gene_agent.perception_modules.camera.calibration.board_axes import chessboard_points
 from gene_agent.perception_modules.camera import CameraClient
 from gene_agent.perception_modules.camera.calibration.rotation_average import mean_rodrigues_rotation
 
@@ -51,6 +52,7 @@ def _make_board_plane(
     pattern_size: tuple[int, int],
     square_size: float,
     alpha: float = 1.0,
+    board_frame: str = "opencv_rows_positive",
 ) -> "o3d.geometry.TriangleMesh":
     """生成棋盘格平面 mesh，和原项目 visualize_fixed_camera_board.py 一致。"""
     import open3d as o3d
@@ -58,7 +60,7 @@ def _make_board_plane(
     cols, rows = pattern_size
     size = float(square_size)
     width = (int(cols) - 1) * size
-    height = (int(rows) - 1) * size
+    height = (int(rows) - 1) * size * (-1 if board_frame == "surface_up" else 1)
     vertices = np.asarray([
         [0.0, 0.0, 0.0],
         [width, 0.0, 0.0],
@@ -88,6 +90,7 @@ def _visualize_pointcloud_and_frames(
     max_depth: float = 2.5,
     voxel_size: float = 0.003,
     axis_size: float = 0.12,
+    board_frame: str = "opencv_rows_positive",
 ) -> None:
     """用 Open3D 显示相机坐标系下的点云 + 棋盘格坐标系。
 
@@ -134,7 +137,7 @@ def _visualize_pointcloud_and_frames(
     board_axis = o3d.geometry.TriangleMesh.create_coordinate_frame(size=axis_size)
     board_axis.transform(board_frame_tf)
     # 棋盘格平面（和原项目 make_board_plane 一致）
-    board_plane = _make_board_plane(pattern_size, square_size, alpha=1.0)
+    board_plane = _make_board_plane(pattern_size, square_size, alpha=1.0, board_frame=board_frame)
     board_plane.transform(board_frame_tf)
 
     # ---- 显示顺序和原项目完全一致 ----
@@ -166,6 +169,7 @@ def calibrate_camera_to_board(
     num_frames: int = 50,
     camera_timeout_ms: int = 6000,
     headless: bool = False,
+    board_frame: str = "opencv_rows_positive",
 ) -> dict | None:
     """从 camera server 获取帧，实时显示角点，用户按 SPACE 开始采集。
 
@@ -185,11 +189,8 @@ def calibrate_camera_to_board(
     os.makedirs(data_dir, exist_ok=True)
     cols, rows = pattern_size
 
-    # 构建 3D 棋盘格点（以棋盘格左上角为原点，x right, y down, z out=right-hand）
-    objp = np.zeros((rows * cols, 3), np.float32)
-    for i in range(rows):
-        for j in range(cols):
-            objp[i * cols + j] = [j * square_size, i * square_size, 0.0]
+    # 人工路线明确采用朝向可见面的右手系；手眼等路线保留原有点序。
+    objp = chessboard_points(pattern_size, square_size, board_frame)
 
     # ---- 连接相机 ----
     client = CameraClient(camera_endpoint, timeout_ms=camera_timeout_ms)
@@ -349,6 +350,7 @@ def calibrate_camera_to_board(
         "board_to_camera": board_to_camera.tolist(),
         "pattern_size": list(pattern_size),
         "square_size": square_size,
+        "board_frame": board_frame,
         "origin_confirmed": origin_confirmed,
         "captured_at_ns": time.time_ns(),
     }
@@ -372,6 +374,7 @@ def calibrate_camera_to_board(
             board_to_camera=board_to_camera,
             pattern_size=pattern_size,
             square_size=square_size,
+            board_frame=board_frame,
         )
 
     return {
@@ -412,6 +415,8 @@ def main() -> None:
         "--headless", action="store_true",
         help="跳过所有可视化窗口（自动化模式）",
     )
+    parser.add_argument("--board-frame", choices=("opencv_rows_positive", "surface_up"),
+                        default="opencv_rows_positive", help="人工平放板标定使用 surface_up")
     args = parser.parse_args()
 
     calibrate_camera_to_board(
@@ -422,6 +427,7 @@ def main() -> None:
         num_frames=args.num_frames,
         camera_timeout_ms=args.camera_timeout_ms,
         headless=args.headless,
+        board_frame=args.board_frame,
     )
 
 

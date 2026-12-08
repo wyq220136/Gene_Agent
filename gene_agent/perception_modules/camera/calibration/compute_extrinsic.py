@@ -298,6 +298,8 @@ def compute_extrinsic(data_dir: str) -> dict:
         board_tcp_rotation=btr_data.get("board_tcp_rotation"),
         board_axes_aligned_to_sdk=btr_data.get("board_axes_aligned_to_sdk") is True,
     )
+    from .board_axes import validate_manual_up
+    validate_manual_up(camera_to_board, board_to_robot)
     # 候选微调是 SDK 中的附加平移；每次先由原始测量重建，再应用一次，避免重复叠加。
     adjustment = np.asarray(btr_data.get("translation_refinement_sdk_m", [0., 0., 0.]), dtype=float)
     if adjustment.shape != (3,) or not np.isfinite(adjustment).all() or adjustment[1] != 0:

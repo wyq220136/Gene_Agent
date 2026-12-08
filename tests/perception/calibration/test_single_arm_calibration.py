@@ -13,6 +13,12 @@ from gene_agent.perception_modules.camera.calibration import guided_single_arm_c
 from gene_agent.realworld.devices.arms.realman.connection import read_realman_tcp_pose
 
 
+def camera_above_board():
+    pose = np.eye(4)
+    pose[2, 3] = .1
+    return pose
+
+
 def test_right_arm_uses_sdk_frame_without_extra_rotation(tmp_path):
     tcp = np.eye(4)
     tcp[:3, :3] = np.diag([1, -1, -1])
@@ -83,7 +89,7 @@ def test_guided_pipeline_exports_only_after_open3d_acceptance(tmp_path, monkeypa
     def capture(**kwargs):
         directory = tmp_path
         (directory / "camera_to_board.json").write_text(json.dumps({
-            "camera_to_board": np.eye(4).tolist(),
+            "camera_to_board": camera_above_board().tolist(),
             "origin_confirmed": True,
             "captured_at_ns": 123,
         }))
@@ -108,7 +114,7 @@ def test_guided_pipeline_exports_only_after_open3d_acceptance(tmp_path, monkeypa
         tmp_path, "right", tcp_path, task_camera_parameters=task_camera,
         input_fn=lambda _: next(answers),
     )
-    assert np.allclose(result[:3, 3], [0.4, 0.15, 0.15])
+    assert np.allclose(result[:3, 3], [0.4, 0.15, 0.25])
     task = json.loads(task_camera.read_text())
     assert np.allclose(task["right_extrinsic_matrix"], result)
     assert task["frame_number"] == 8
@@ -117,7 +123,7 @@ def test_guided_pipeline_exports_only_after_open3d_acceptance(tmp_path, monkeypa
 def test_guided_pipeline_accepts_tcp_position_without_pose_file(tmp_path, monkeypatch):
     def capture(**kwargs):
         (tmp_path / "camera_to_board.json").write_text(json.dumps({
-            "camera_to_board": np.eye(4).tolist(),
+            "camera_to_board": camera_above_board().tolist(),
             "origin_confirmed": True, "captured_at_ns": 123,
         }))
         (tmp_path / "cam_param.json").write_text("{}")
@@ -131,7 +137,7 @@ def test_guided_pipeline_accepts_tcp_position_without_pose_file(tmp_path, monkey
         tmp_path, "right", sdk_tcp_position=[0.5, 0.2, 0.3],
         input_fn=lambda _: next(answers),
     )
-    assert np.allclose(result[:3, 3], [0.4, 0.15, 0.15])
+    assert np.allclose(result[:3, 3], [0.4, 0.15, 0.25])
 
 
 def test_read_realman_tcp_pose_uses_sdk_joints_fk_and_closes_connection():
@@ -182,7 +188,7 @@ def test_guided_pipeline_reads_tcp_from_robot_api_by_default(tmp_path, monkeypat
 
     def capture(**kwargs):
         (tmp_path / "camera_to_board.json").write_text(json.dumps({
-            "camera_to_board": np.eye(4).tolist(),
+            "camera_to_board": camera_above_board().tolist(),
             "origin_confirmed": True, "captured_at_ns": 123,
         }))
         (tmp_path / "cam_param.json").write_text("{}")
@@ -197,7 +203,7 @@ def test_guided_pipeline_reads_tcp_from_robot_api_by_default(tmp_path, monkeypat
         tmp_path, "right", robot_ip="169.254.128.19",
         input_fn=lambda _: next(answers),
     )
-    assert np.allclose(result[:3, 3], [0.4, 0.15, 0.15])
+    assert np.allclose(result[:3, 3], [0.4, 0.15, 0.25])
     evidence = json.loads((tmp_path / "sdk_tcp_reading.json").read_text())
     assert evidence["source"] == "realman_sdk_fk"
     assert np.allclose(evidence["tcp_pose_sdk"], pose)

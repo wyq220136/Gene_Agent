@@ -7,7 +7,7 @@
 ## 坐标和前提
 
 - 长度单位为**米**。在线向导会自动读取这只机械臂的七轴关节角，并通过 RealMan SDK FK 和当前夹爪安装配置求 SDK base 中的 TCP 位姿；用户无需抄示教器数值。不能把规划器、MuJoCo 或另一个机器人的 base 坐标当作本次标定数据。
-- 棋盘格原点是有物理标记的左上角**内角点**；板 +X 沿 SDK base +X，板 +Y 沿 SDK base +Y，板 +Z 向上。若提供完整 TCP 位姿做额外检查，其目标姿态为 +X 沿 SDK +X、+Y 沿 SDK −Y、+Z 向下，允许角度误差最多 2°。此处的 180° 翻转是**向下 TCP 对向上板轴**的关系，和旧安装的 45° 无关。
+- 棋盘格原点是有物理标记的左上角**内角点**；人工路线使用 `surface_up` 右手板坐标：+X 沿角点列递增，+Y 逆角点行递增，+Z 朝向可见上表面；这三轴分别沿 SDK base +X/+Y/+Z。旧的“X 向右、Y 沿行向下”点序的 Z 指向板背面，不能当作向上。若提供完整 TCP 位姿做额外检查，其目标姿态为 +X 沿 SDK +X、+Y 沿 SDK −Y、+Z 向下，允许角度误差最多 2°。此处的 180° 翻转是**向下 TCP 对向上板轴**的关系，和旧安装的 45° 无关。
 - 在 TCP 测量后、相机采集期间，板必须保持固定。相机窗口中确认红圈角点 0 落在物理标记上。单点代回误差为零不能证明标定准确，最后要用点云中的夹爪位置做独立检查。
 - “带字的一面朝相机、黑色方格在画面左上角”可用于摆板，但不足以唯一确定 OpenCV 的角点编号；仍要确认**带物理标记的内角点**就是红圈 0。量尺需要给出 TCP 相对板原点的 `x y z` 三个带符号分量，单个直线距离不够。
 - 这种方法由一个点确定平移、由人工对轴确定旋转。若对轴误差为 1°，离板 0.5 m 的目标可出现约 9 mm 横向误差；精度要求更高时，应增加第二个独立已知点检查，或用至少三个不共线的板点和 SDK TCP 测量来估计板姿态。
@@ -57,7 +57,7 @@ python -m gene_agent.perception_modules.camera.camera_server \
 conda activate sam3
 python -m gene_agent.perception_modules.camera.calibration.camera_to_board \
   --camera_endpoint tcp://127.0.0.1:18082 \
-  --pattern_size 11 8 --square_size 0.015 \
+  --pattern_size 11 8 --square_size 0.015 --board-frame surface_up \
   --data_dir data/calibration/runs/manual/calibration_single_right
 ```
 
@@ -97,3 +97,5 @@ python -m gene_agent.perception_modules.camera.calibration.compute_extrinsic \
 该命令会重新计算 `cam_param.json` 中的通用 `extrinsic_matrix`；如果后来修改了板上 TCP 位置，还须重新运行第 3 步来更新对应的 `right_extrinsic_matrix`。检查点云桌面、标定板和实际 TCP 是否位于正确位置；最好在第二个已知 TCP 位置重复检查。矩阵正交、行列式为 1 或同一个 TCP 点代回一致，都不足以证明实际外参准确。
 
 相机或机械臂安装、SDK TCP 定义、板位姿、相机内参改变后，需要重新标定。规划或 MuJoCo 若仍使用旧 `mounted` 的 45° `sdk_to_curobo`，也应按实际单臂安装单独核对其机器人配置；相机标定不会自动修改该配置。
+
+人工向导会自动选择 surface_up，棋盘格显示平面延伸到负 Y。必须按显示的轴重新测量有符号 TCP 板坐标；旧记录不能仅改矩阵或改字段名复用。输出前会核对相机位于板 +Z 侧。
