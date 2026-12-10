@@ -874,13 +874,45 @@ def shoulder_side_extract_targets(bowl, tcp, pad_center, inward, shoulder):
                          microwave_inward_world=axis.tolist(), shoulder_world=np.asarray(shoulder).tolist())
     return [(targets, details), (axial, axial_details)]
 
-def actual_hold_retreat_targets(tcp_world, inward_world) -> dict[str, np.ndarray]:
+def observed_hold_retreat_lift(runtime, *, vertical_clearance_m=.005,
+                               endpoint_budget_m=.005) -> tuple[float, dict]:
+    """按仿真同一支撑、炉底和端点预算计算取碗后的实际抬升量。"""
+    from gene_agent.scene.rigid_geometry import collision_geom_bounds, collision_geoms
+
+    model, data = runtime.model, runtime.data
+    bowl_bottom = min(
+        collision_geom_bounds(model, data, geom, 0)[0, 2]
+        for geom in collision_geoms(model, "bowl")
+    )
+    turntable = model.geom("microwave_turntable_collision").id
+    support_top = float(collision_geom_bounds(
+        model, data, turntable, 0)[1, 2])
+    floor = model.geom("microwave_floor_collision").id
+    floor_top = float(collision_geom_bounds(model, data, floor, 0)[1, 2])
+    required_bottom = max(
+        support_top, floor_top + float(vertical_clearance_m))
+    lift = max(
+        0., required_bottom + float(endpoint_budget_m) - float(bowl_bottom))
+    return lift, {
+        "source": "observed_bowl_support_and_microwave_floor_geometry",
+        "bowl_bottom_world_z_m": float(bowl_bottom),
+        "turntable_top_world_z_m": support_top,
+        "microwave_floor_top_world_z_m": floor_top,
+        "required_bowl_bottom_world_z_m": required_bottom,
+        "vertical_clearance_m": float(vertical_clearance_m),
+        "endpoint_budget_m": float(endpoint_budget_m),
+        "lift_m": lift,
+    }
+
+
+def actual_hold_retreat_targets(tcp_world, inward_world, *,
+                                lift_m: float = .018) -> dict[str, np.ndarray]:
     """先小幅抬离转盘，再保持实际夹持姿态完全退到炉口外。"""
     start = np.asarray(tcp_world, dtype=float)
     inward = np.array(inward_world, dtype=float, copy=True)
     inward /= np.linalg.norm(inward)
     lift = start.copy()
-    lift[2, 3] += .018
+    lift[2, 3] += float(lift_m)
     outside = lift.copy()
     outside[:3, 3] -= inward * .19
     return {"post_extract_1": lift, "post_extract_2": outside}

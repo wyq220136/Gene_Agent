@@ -7,6 +7,7 @@ import json
 import math
 import time
 import traceback
+from dataclasses import replace
 from time import perf_counter
 from pathlib import Path
 from typing import Callable, Mapping
@@ -67,6 +68,58 @@ def _home_tcp_pose(scene: dict) -> np.ndarray:
     target[:3, :3] = np.asarray(site.xmat, dtype=float).reshape(3, 3)
     target[:3, 3] = np.asarray(site.xpos, dtype=float)
     return validate_pose(target, field_name="机器人 home TCP")
+
+
+def _open_door_return_targets(scene: dict, home_tcp: np.ndarray, config: Mapping) -> tuple[np.ndarray, np.ndarray, dict]:
+    """复用仿真的门外脱离与腕相机净空目标，不增加执行准入条件。"""
+    from gene_agent.realworld.scene import observed_tcp_pose
+    from .strategy_planning import frozen_geometry
+
+    frozen = frozen_geometry(scene)
+    model, data = frozen.model, frozen.data
+    group = scene["snapshot"]["active_group"]
+    current = observed_tcp_pose(scene)
+    panel_model = model.geom("microwave_door_panel_collision")
+    panel = data.geom(panel_model.id)
+    normal = panel.xmat.reshape(3, 3)[:, 1].copy()
+    if float((current[:3, 3] - panel.xpos) @ normal) < 0.:
+        normal *= -1.
+
+    allowed = list(scene["robot_metadata"]["grippers"][group]["pad_geom_names"])
+    strategy_source = config.get("strategy_source")
+    if strategy_source:
+        source_path = Path(strategy_source)
+        source_path = source_path if source_path.is_absolute() else Path(__file__).resolve().parents[3] / source_path
+        source_config = json.loads(source_path.read_text(encoding="utf-8"))
+        allowed.extend(source_config.get("physics_push_allowed_gripper_contact_geoms", ()))
+    clearance = max(0., max(
+        float(panel_model.size[1]) + .01
+        - float((data.geom(name).xpos - panel.xpos) @ normal)
+        + float(model.geom_rbound[model.geom(name).id])
+        for name in dict.fromkeys(allowed)
+    ))
+    clearance_target = current.copy()
+    clearance_target[:3, 3] += clearance * normal
+
+    camera = model.geom(f"{group}_{group}_wrist_camera_link_collision_1")
+    actual_camera = data.geom(camera.id)
+    adjusted_home = np.asarray(home_tcp, dtype=float).copy()
+    rotation = adjusted_home[:3, :3] @ current[:3, :3].T
+    camera_center = adjusted_home[:3, 3] + rotation @ (
+        actual_camera.xpos - current[:3, 3])
+    camera_axes = rotation @ actual_camera.xmat.reshape(3, 3)
+    camera_extent = float(np.abs(normal @ camera_axes) @ camera.size)
+    home_gap = float((camera_center - panel.xpos) @ normal
+                     - camera_extent - panel_model.size[1])
+    home_adjustment = max(0., .01 - home_gap)
+    adjusted_home[:3, 3] += home_adjustment * normal
+    return clearance_target, adjusted_home, {
+        "source": "Gene_Agent_new_open_door_return_geometry",
+        "outward_world": normal.tolist(),
+        "clearance_outward_m": clearance,
+        "home_wrist_camera_gap_before_adjustment_m": home_gap,
+        "home_outward_adjustment_m": home_adjustment,
+    }
 
 
 def run_observed_door_return_default_tcp(
@@ -130,6 +183,11 @@ def run_observed_door_return_default_tcp(
         override = (config.get("task_transition_overrides_world") or {}).get(phase_id)
         target = (default_tcp if override is None else validate_pose(
             override, field_name=phase_id))
+        clearance_target = None
+        return_geometry = None
+        if phase_id == _PHASE_ID:
+            clearance_target, target, return_geometry = _open_door_return_targets(
+                scene, target, config)
         source = scene["provenance"]
         group = scene["snapshot"]["active_group"]
         phase = default_tcp_transition(
@@ -137,10 +195,14 @@ def run_observed_door_return_default_tcp(
             door_angle_rad=float(source["door_angle_rad"]),
             gripper_width_m=float(source["gripper_widths_m"][group]),
         )
+        if phase_id == _PHASE_ID:
+            phase = replace(phase, contact_policy="avoid_door")
         report["target_tcp_pose_world"] = target.tolist()
         report["target_source"] = ("robot_home_fk" if override is None
                                    else "task_transition_overrides_world")
         report["config_sha256"] = hashlib.sha256(config_bytes).hexdigest()
+        if return_geometry is not None:
+            report["open_door_return_geometry"] = return_geometry
         targets = {
             "skill_id": "task_transition", "phases": (phase,),
             "collision_snapshot_sha256": scene["snapshot"]["snapshot_sha256"],
@@ -181,6 +243,56 @@ def run_observed_door_return_default_tcp(
                 geometry_check=lambda raw: {"success": True,
                     "source": "curobo_full_world_validation"})
         else:
+            if return_geometry["clearance_outward_m"] > 0.:
+                clearance_phase = replace(
+                    phase,
+                    phase_id="task/open_to_close/clearance_outward",
+                    tcp_pose_world=clearance_target,
+                    contact_policy="door_contact",
+                )
+                clearance_targets = {
+                    **targets,
+                    "phases": (clearance_phase,),
+                }
+                clearance = plan_observed_door_stage(
+                    scene, clearance_targets,
+                    phase_id=clearance_phase.phase_id,
+                    planner_pool=planner_pool,
+                    output_dir=output / "clearance_outward",
+                    scene_revision=0, seed=seed, planner_mode=planner_mode,
+                )
+                report["clearance_outward_plan"] = (
+                    {**clearance, "stage": clearance["stage"].to_dict()}
+                    if "stage" in clearance else clearance)
+                if not clearance["success"]:
+                    return stop(
+                        clearance.get("failure_category") or "motion_planning_failed",
+                        clearance.get("message") or "开门后无法沿门板外法向脱离",
+                    )
+                clearance_runtime = make_runtime(
+                    clearance["stage_collision_snapshot_sha256"])
+                clearance_stage = (
+                    clearance["stage"] if "stage" in clearance else
+                    load_planned_door_skill_stage(clearance["skill_stage_ref"]))
+                clearance_execution = clearance_runtime.run_motion_stage(
+                    clearance_stage, execute=execute)
+                report["clearance_outward_execution"] = clearance_execution
+                if not clearance_execution.get("success"):
+                    failure = clearance_execution.get("failure") or {}
+                    return stop(
+                        failure.get("code", "motion_execution_failed"),
+                        failure.get("message", "开门后沿门板外法向脱离失败"),
+                    )
+                if not execute:
+                    return stop(
+                        "not_executed", "仅预检门板脱离，不能把预测状态用于真机回位",
+                        status="validated_prefix",
+                    )
+                scene = observe_collision_scene()
+                targets = {
+                    **targets,
+                    "collision_snapshot_sha256": scene["snapshot"]["snapshot_sha256"],
+                }
             planned = plan_observed_door_stage(
                 scene, targets, phase_id=phase_id, planner_pool=planner_pool,
                 output_dir=output / "planning", scene_revision=0,

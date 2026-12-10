@@ -354,19 +354,26 @@ def plan_observed_bowl_extract_retreat_stage(
         raise ValueError("旧取碗撤离的附着碰撞代理必须为 32 球")
 
     from .strategy_planning import plan_stage, frozen_geometry
-    from gene_agent.tasks.policies.microwave_task.operations.transfer_scene import actual_hold_retreat_targets
-    from gene_agent.tasks.policies.microwave_task.operations.transfer_scene import actual_exterior_retreat_target
+    from gene_agent.tasks.policies.microwave_task.operations.transfer_scene import (
+        actual_exterior_retreat_target,
+        actual_hold_retreat_targets,
+        observed_hold_retreat_lift,
+    )
+    frozen = frozen_geometry(collision_scene)
     current_tcp = _observed_tcp_pose(collision_scene)
     inward = np.asarray(source["aligned_object_poses_world"][_MICROWAVE])[:3,1]
     if stage_name=="post_extract_1":
+        lift_m, lift_geometry = observed_hold_retreat_lift(frozen)
         initial_targets["actual_hold_retreat_targets"] = {
-            n: p.tolist() for n,p in actual_hold_retreat_targets(current_tcp, inward).items()}
+            n: p.tolist() for n,p in actual_hold_retreat_targets(
+                current_tcp, inward, lift_m=lift_m).items()}
+        initial_targets["observed_hold_retreat_lift"] = lift_geometry
     targets = initial_targets.get("actual_hold_retreat_targets")
     if targets is None:
         raise ValueError("取碗撤离必须从闭爪后的实测持碗状态生成")
     target = np.asarray(targets[stage_name])
     if stage_name=="post_extract_2":
-        target, derivation = actual_exterior_retreat_target(frozen_geometry(collision_scene),
+        target, derivation = actual_exterior_retreat_target(frozen,
             {"robots":{"right":{"T_world_tcp": current_tcp}}, "state_id": snapshot["snapshot_sha256"]},
             target, targets["post_extract_1"], group="right", required_clearance_m=.005)
         initial_targets["exterior_target_derivation"] = derivation

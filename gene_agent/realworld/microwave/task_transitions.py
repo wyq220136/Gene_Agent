@@ -16,7 +16,8 @@ def before_knob_targets(scene):
     panel = frozen.model.geom("microwave_door_panel_collision")
     actual = frozen.data.geom(panel.id)
     retreat, geometry = closed_door_retreat(
-        observed_tcp_pose(scene), actual.xpos, actual.xmat.reshape(3, 3), panel.size)
+        observed_tcp_pose(scene), actual.xpos, actual.xmat.reshape(3, 3), panel.size,
+        lift_m=0.0)
     group = scene["snapshot"]["active_group"]
     names = tuple(scene["robot_metadata"]["joint_groups"][group])
     home = scene["robot_metadata"]["home_joint_positions"]
