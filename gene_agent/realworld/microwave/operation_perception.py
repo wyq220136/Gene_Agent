@@ -58,8 +58,6 @@ class OperationPerception:
     每个对象单独保留测量时间；估计和允许继续的开环检查均不冒充实测。
     """
     def __init__(self, setup, *, include_knob=False, sleep=None):
-        from .geometry_alignment import level_perception_setup, upright_microwave_reference
-        setup = level_perception_setup(setup)
         self.reader = LiveArticulationReader(setup, include_knob=include_knob)
         from .door_plane import DoorPlaneObserver
         self.door_plane = DoorPlaneObserver(setup["assets"])
@@ -77,7 +75,6 @@ class OperationPerception:
                 pose, self.reference_plane = self.door_plane.correct(
                     self.reader.reference[MICROWAVE], reference_capture, setup["camera"]["T_sdk_camera"])
                 if self.reference_plane["applied"]:
-                    pose = upright_microwave_reference(pose, self.reader.alignment)
                     self.reader.reference[MICROWAVE] = pose
                     self.reader.root = pose @ self.reader.alignment
                     self.reader._initial_root = self.reader.root.copy()

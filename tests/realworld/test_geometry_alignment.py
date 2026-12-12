@@ -4,7 +4,6 @@ import pytest
 from scipy.spatial.transform import Rotation
 from gene_agent.realworld.microwave.geometry_alignment import (
     fitted_table_pose, handle_halfturn, canonical_handle_pose, table_top_z_at_xy,
-    horizontal_table, upright_microwave_reference,
 )
 
 
@@ -18,41 +17,6 @@ def test_observed_plane_preserves_tilt_and_thickness_not_center_z():
     np.testing.assert_allclose((points-top)@pose[:3, 2], 0, atol=1e-10)
     assert table_top_z_at_xy(pose, .02, [.2, -.1]) == pytest.approx(.426)
     assert result["sdk_up_consistent"] is True
-
-
-def test_horizontal_prior_keeps_measured_top_center_not_tilted_box_center():
-    x, y = np.meshgrid(np.linspace(-.3, .3, 35), np.linspace(-.2, .2, 30))
-    points = np.column_stack((x.ravel(), y.ravel(), (.10*x-.06*y+.4).ravel()))
-    measured = fitted_table_pose(points, [0, 0, 1.2], [.1, -.1], [.6, .4], .02)
-    result = horizontal_table(measured)
-    pose = np.asarray(result['table_pose_world'])
-    np.testing.assert_array_equal(pose[:3, :3], np.eye(3))
-    np.testing.assert_allclose(pose[:3, 3] + [0, 0, .01], measured['top_center_world_m'])
-    assert result['table_top_z_m'] == measured['table_top_z_m']
-    assert table_top_z_at_xy(pose, .02, [.2, -.1]) == pytest.approx(measured['table_top_z_m'])
-    assert result['measured_table_pose_world'] == measured['table_pose_world']
-    assert result['table_size_xy_m'] == measured['table_size_xy_m']
-    assert horizontal_table(result) == result
-    assert measured['normal_world'] != [0., 0., 1.]  # 未覆盖原始拟合。
-
-
-@pytest.mark.parametrize('angles', [[6., -1., 90.], [-5., 3., -65.]])
-def test_upright_prior_applies_in_asset_frame_and_keeps_translation_and_heading(angles):
-    alignment = np.eye(4)
-    alignment[:3, :3] = Rotation.from_euler('xyz', [90., 0., 35.], degrees=True).as_matrix()
-    alignment[:3, 3] = [.13, -.04, .07]
-    root = np.eye(4)
-    root[:3, :3] = Rotation.from_euler('xyz', angles, degrees=True).as_matrix()
-    root[:3, 3] = [.56, .34, -.045]
-    reference = root @ np.linalg.inv(alignment)
-    corrected = upright_microwave_reference(reference, alignment)
-    actual = corrected @ alignment
-    np.testing.assert_allclose(actual[:3, 2], [0, 0, 1], atol=1e-12)
-    np.testing.assert_allclose(actual[:3, 3], root[:3, 3], atol=1e-12)
-    y = root[:3, 1].copy(); y[2] = 0.; y /= np.linalg.norm(y)
-    np.testing.assert_allclose(actual[:3, 1], y, atol=1e-12)
-    assert np.linalg.det(actual[:3, :3]) == pytest.approx(1.)
-    np.testing.assert_array_equal(upright_microwave_reference(corrected, alignment), corrected)
 
 
 def test_inverted_sdk_axis_is_recorded_not_repaired_by_rotating_robot():

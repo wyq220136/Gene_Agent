@@ -9,6 +9,7 @@ import mujoco
 import numpy as np
 from PIL import Image
 import pytest
+from scipy.spatial.transform import Rotation
 import trimesh
 
 from gene_agent.realworld.microwave.observed_geometry import (
@@ -95,9 +96,14 @@ def test_depth_surface_never_bridges_holes_or_depth_discontinuities():
     assert np.max(np.ptp(vertices[faces][:,:,2],axis=1))<.001
 
 
+@pytest.mark.parametrize('tilt_deg', [0., 6.])
 def test_rebuilt_model_uses_actual_mesh_and_table_without_changing_robot_state(
-        observed_scene,capture,tmp_path):
+        observed_scene,capture,tmp_path,tilt_deg):
     folder,setup=capture
+    rotation = Rotation.from_euler('x', tilt_deg, degrees=True).as_matrix()
+    camera_pose = np.asarray(setup['camera']['T_sdk_camera'])
+    camera_pose[:3, :3] = rotation @ camera_pose[:3, :3]
+    setup['camera']['T_sdk_camera'] = camera_pose.tolist()
     original=deepcopy(observed_scene)
     assets=asset_geometry()
     setup.update(assets=assets,meshes={
@@ -113,11 +119,12 @@ def test_rebuilt_model_uses_actual_mesh_and_table_without_changing_robot_state(
     np.testing.assert_allclose(scene["snapshot"]["qpos_snapshot"],original["snapshot"]["qpos_snapshot"])
     assert scene["provenance"]["source_frame_number"]==original["provenance"]["source_frame_number"]
     assert scene["provenance"]["table_pose_world"]!=original["provenance"]["table_pose_world"]
-    assert scene["provenance"]["observed_geometry"]["table_world_up_consistent"]
+    # 保留原有世界轴检查，不能用强制调平把 6° 的输入改成通过。
+    assert scene["provenance"]["observed_geometry"]["table_world_up_consistent"] == bool(rotation[2, 2] > .995)
     assert any(r["geom_name"]=="microwave_support_collision" for r in scene["snapshot"]["records"])
     table_record=next(r for r in scene["snapshot"]["records"] if r["geom_name"]=="scene_table")
     np.testing.assert_allclose(table_record["T_world_geom"],scene["provenance"]["table_pose_world"],atol=1e-8)
-    np.testing.assert_allclose(np.asarray(table_record['T_world_geom'])[:3, :3], np.eye(3), atol=1e-8)
+    np.testing.assert_allclose(np.asarray(table_record['T_world_geom'])[:3, 2], rotation[:, 2], atol=.002)
     assert not any(r["geom_name"]=="observed_rgbd_surface" for r in scene["snapshot"]["records"])
     model=mujoco.MjModel.from_xml_path(scene["scene_xml_path"])
     data=mujoco.MjData(model);data.qpos[:]=scene["snapshot"]["qpos_snapshot"];mujoco.mj_forward(model,data)

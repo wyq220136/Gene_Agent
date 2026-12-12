@@ -35,7 +35,6 @@ def plan_frozen_perception(perception, output_dir, *, include_knob=False,
     save_json(output / "perception_alignment.json", {
         "source": str(source), "reference_frame": setup["reference_frame"],
         "microwave_frame_reconstruction": setup["microwave_frame_reconstruction"],
-        "geometry_level_assumption": setup.get("geometry_level_assumption"),
         "closed_reference_poses_sdk": {name: pose.tolist()
                                        for name, pose in initial.poses.items()},
         "microwave_root_anchor": initial.anchor})
@@ -67,7 +66,6 @@ def plan_frozen_perception(perception, output_dir, *, include_knob=False,
     scene["provenance"].update(state_source="saved_perception_visual_initial",
         robot_state_source="configured_initial_pose",
         microwave_frame_reconstruction=setup["microwave_frame_reconstruction"],
-        geometry_level_assumption=setup.get("geometry_level_assumption"),
         claim="冻结物体感知与配置中的双臂初始姿态；仅 FK 和规划，无 SDK、无物理执行")
     if placement_world is not None:
         scene["provenance"]["source_paths"]["bowl_mask"] = str(source.parent / "masks/bowl.png")

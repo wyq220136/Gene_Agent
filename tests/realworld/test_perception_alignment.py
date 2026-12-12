@@ -13,9 +13,10 @@ from gene_agent.realworld.microwave.perception_setup import (
     MICROWAVE, resolve_closed_reference, load_perception_setup, save_json)
 
 
-def test_loading_tilted_perception_levels_shared_geometry_without_rewriting_inputs(prepared_no_knob):
+@pytest.mark.parametrize('tilt_deg', [-6., 6.])
+def test_loading_preserves_perceived_geometry_without_rewriting_inputs(prepared_no_knob, tilt_deg):
     path, setup = prepared_no_knob
-    rotation = Rotation.from_euler('xyz', [-6., -1., 90.], degrees=True).as_matrix()
+    rotation = Rotation.from_euler('xyz', [tilt_deg, -1., 90.], degrees=True).as_matrix()
     root = np.asarray(setup['closed_reference_poses_sdk'][MICROWAVE]) @ np.asarray(setup['assets']['alignment'])
     root[:3, :3] = rotation
     setup['closed_reference_poses_sdk'][MICROWAVE] = (root @ np.linalg.inv(setup['assets']['alignment'])).tolist()
@@ -34,15 +35,15 @@ def test_loading_tilted_perception_levels_shared_geometry_without_rewriting_inpu
         assert loaded[key] == original[key]
     from gene_agent.realworld.microwave.perception_setup import BOWL
     assert loaded['closed_reference_poses_sdk'][BOWL] == original['closed_reference_poses_sdk'][BOWL]
-    np.testing.assert_allclose(np.asarray(loaded['table']['table_pose_world'])[:3, 2], [0, 0, 1])
-    top = table[:3, 3] + rotation[:, 2] * setup['table']['accepted_table_thickness_m'] / 2
-    assert loaded['table']['table_top_z_m'] == pytest.approx(top[2])
+    assert loaded['table'] == original['table']
+    assert loaded['closed_reference_poses_sdk'] == original['closed_reference_poses_sdk']
+    assert loaded['microwave_pose_disambiguation'] == original['microwave_pose_disambiguation']
+    assert 'geometry_level_assumption' not in loaded
     from gene_agent.realworld.microwave.operation_perception import OperationPerception
-    # 现场和冻结预览使用同一个操作感知构造器；直接内存输入也不能重新带入倾角。
+    # 现场和冻结预览均保留同一完整感知姿态，不在初始化时压平倾角。
     for source in (loaded, original):
         runtime = OperationPerception(source)
-        np.testing.assert_allclose(runtime.reader.root[:3, 2], [0, 0, 1], atol=1e-12)
-        np.testing.assert_allclose(runtime.reader.root[:3, 3], root[:3, 3], atol=1e-12)
+        np.testing.assert_allclose(runtime.reader.root, root, atol=1e-12)
         assert runtime.reader.setup['table'] == loaded['table']
     assert resolve_closed_reference(loaded, path.parent / 'capture') == loaded
 
@@ -86,6 +87,9 @@ def test_shared_reference_repairs_old_record_without_rewriting_it(prepared_no_kn
     setup['microwave_frame_reconstruction'] = {'applied': False}
     original = deepcopy(setup)
     replacement = np.asarray(setup['closed_reference_poses_sdk'][MICROWAVE]).copy()
+    root = replacement @ np.asarray(setup['assets']['alignment'])
+    root[:3, :3] = Rotation.from_euler('xyz', [6., -2., 30.], degrees=True).as_matrix()
+    replacement = root @ np.linalg.inv(setup['assets']['alignment'])
     replacement[:3, 3] += [.001, .002, .003]
     monkeypatch.setattr(door_plane.DoorPlaneObserver, 'reconstruct_closed',
                         lambda *a: (replacement, {'applied': True, 'door_plane': {'applied': True}}))
@@ -153,9 +157,9 @@ def test_frozen_scene_and_planner_use_configured_initial_state_without_sdk(
         np.testing.assert_allclose(scene['provenance']['aligned_object_poses_world'][MICROWAVE],
                                    actual_initial.reader.root, atol=1e-12)
         assert scene['provenance']['microwave_root_anchor'] == actual_initial.anchor
-        np.testing.assert_allclose(actual_initial.reader.root[:3, 2], [0, 0, 1], atol=1e-12)
+        np.testing.assert_allclose(actual_initial.reader.root[:3, :3], rotation, atol=1e-12)
         table_record = next(row for row in scene['snapshot']['records'] if row['geom_name'] == 'scene_table')
-        np.testing.assert_allclose(np.asarray(table_record['T_world_geom'])[:3, :3], np.eye(3), atol=1e-8)
+        np.testing.assert_allclose(table_record['T_world_geom'], table, atol=1e-8)
         assert scene['provenance']['robot_state_source'] == 'configured_initial_pose'
         assert not list(capture.glob('*state*.json'))
         return {'status': 'wiring_verified_not_a_planning_success'}

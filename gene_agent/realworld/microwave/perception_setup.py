@@ -367,8 +367,6 @@ def prepare_perception(*, camera_params: str | Path, output: str | Path,
               "assets": assets, "table": table, "input_sha256": sources,
               "reference_confirmation": confirmation, "mask_confirmation": "ACCEPT"}
     # 只有完成感知和确认才写入口文件；失败目录仅保存诊断，不被运行命令接受。
-    from .geometry_alignment import level_perception_setup
-    record = level_perception_setup(record)
     path = folder / "perception_setup.json"
     save_json(path, record)
     return path
@@ -428,11 +426,10 @@ def resolve_closed_reference(record, capture):
     """真机与离线预览共用同帧初始机身拟合，只修改内存副本。"""
     from copy import deepcopy
     from .door_plane import DoorPlaneObserver
-    from .geometry_alignment import level_perception_setup
     result = deepcopy(record)
     reconstruction = result.get("microwave_frame_reconstruction", {})
     if reconstruction.get("applied"):
-        return level_perception_setup(result)
+        return result
     observer = DoorPlaneObserver(result["assets"])
     pose, diagnostic = observer.reconstruct_closed(
         result["closed_reference_poses_sdk"][MICROWAVE], capture,
@@ -440,4 +437,4 @@ def resolve_closed_reference(record, capture):
         np.asarray(result["table"]["table_pose_world"])[:3, 2])
     result["microwave_frame_reconstruction"] = diagnostic
     result["closed_reference_poses_sdk"][MICROWAVE] = pose.tolist()
-    return level_perception_setup(result)
+    return result
