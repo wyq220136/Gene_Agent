@@ -64,6 +64,17 @@ def _write_report(path: Path, report: dict) -> None:
 
 _PHASE_ID = "task/open_to_close/return_default_tcp"
 _BEFORE_REOPEN_PHASE_ID = "task/before_reopen/return_default_tcp"
+# 原 door_physical_open 配置的同一清单；来源记录不再作为运行时文件依赖。
+# 仅参与既有撤离距离计算，不修改阶段碰撞策略或允许接触范围。
+_OPEN_RETURN_GRIPPER_GEOMS = (
+    "right_r_inspire_jaw_base_link_collision_1",
+    "right_r_inspire_jaw_base_link_collision_2",
+    "right_r_inspire_jaw_base_link_collision_3",
+    "right_gripper_positive_carriage",
+    "right_gripper_negative_carriage",
+    "right_gripper_positive_shank",
+    "right_gripper_negative_shank",
+)
 
 
 def _home_tcp_pose(scene: dict) -> np.ndarray:
@@ -107,12 +118,8 @@ def _open_door_return_targets(scene: dict, home_tcp: np.ndarray, config: Mapping
         normal *= -1.
 
     allowed = list(scene["robot_metadata"]["grippers"][group]["pad_geom_names"])
-    strategy_source = config.get("strategy_source")
-    if strategy_source:
-        source_path = Path(strategy_source)
-        source_path = source_path if source_path.is_absolute() else Path(__file__).resolve().parents[3] / source_path
-        source_config = json.loads(source_path.read_text(encoding="utf-8"))
-        allowed.extend(source_config.get("physics_push_allowed_gripper_contact_geoms", ()))
+    if config.get("strategy_source"):
+        allowed.extend(_OPEN_RETURN_GRIPPER_GEOMS)
     clearance = max(0., max(
         float(panel_model.size[1]) + .01
         - float((data.geom(name).xpos - panel.xpos) @ normal)

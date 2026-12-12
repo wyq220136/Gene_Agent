@@ -1,5 +1,7 @@
 """只核对当前仿真新增的动作目标；不建立新的真机准入判断。"""
 from types import SimpleNamespace
+from pathlib import Path
+import json
 
 import mujoco
 import numpy as np
@@ -45,6 +47,57 @@ def test_open_return_uses_outward_clearance_and_camera_safe_home(tmp_path):
     np.testing.assert_allclose(clearance[:3, 3], [0., .04, 0.])
     assert evidence["home_wrist_camera_gap_before_adjustment_m"] == pytest.approx(-.025)
     assert evidence["home_outward_adjustment_m"] == pytest.approx(.035)
+    np.testing.assert_allclose(adjusted[:3, 3], [0., .035, 0.])
+
+
+@pytest.mark.parametrize("source_ref", [
+    "Gene_Agent_new/data/task_1/simulation/door_physical_open.json",
+    "/missing/deployment/Gene_Agent_new/data/task_1/simulation/door_physical_open.json",
+])
+def test_open_return_keeps_contact_geometry_without_reading_source_json(
+        monkeypatch, source_ref):
+    from gene_agent.realworld.microwave import task, strategy_planning
+
+    # 以迁移前的清单核对净空，不允许为了移除文件依赖而只保留指垫。
+    root = Path(__file__).resolve().parents[2]
+    source = json.loads((root / "data/task_1/simulation/door_physical_open.json").read_text())
+    names = source["physics_push_allowed_gripper_contact_geoms"]
+    assert task._OPEN_RETURN_GRIPPER_GEOMS == tuple(names)
+    extra_geoms = "".join(
+        f'<geom name="{name}" pos="0 {-.01-index*.001} 0" type="sphere" size=".008"/>'
+        for index, name in enumerate(names))
+    model = mujoco.MjModel.from_xml_string(f"""<mujoco><worldbody>
+      <geom name="microwave_door_panel_collision" type="box" size=".2 .01 .1"/>
+      <geom name="right_gripper_positive_pad" pos="0 .015 0" type="sphere" size=".005"/>
+      <geom name="right_right_wrist_camera_link_collision_1" pos="0 .02 0"
+            type="box" size=".01 .005 .01"/>
+      {extra_geoms}
+    </worldbody></mujoco>""")
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    current = np.eye(4)
+    current[1, 3] = .03
+    scene = {
+        "snapshot": {"active_group": "right"},
+        "robot_metadata": {"grippers": {"right": {
+            "pad_geom_names": ["right_gripper_positive_pad"],
+        }}},
+        "provenance": {"tcp_poses_world": {"right": current.tolist()}},
+    }
+    monkeypatch.setattr(strategy_planning, "frozen_geometry",
+                        lambda _: SimpleNamespace(model=model, data=data))
+
+    def reject_json_read(path, *args, **kwargs):
+        pytest.fail(f"开门归位不能读取来源 JSON：{path}")
+
+    monkeypatch.setattr(Path, "read_text", reject_json_read)
+    clearance, adjusted, evidence = task._open_door_return_targets(
+        scene, np.eye(4), {"strategy_source": source_ref})
+    expected_clearance = max(
+        .02 - data.geom(name).xpos[1] + model.geom_rbound[model.geom(name).id]
+        for name in ["right_gripper_positive_pad", *names])
+    assert evidence["clearance_outward_m"] == pytest.approx(expected_clearance)
+    np.testing.assert_allclose(clearance[:3, 3], [0., .03 + expected_clearance, 0.])
     np.testing.assert_allclose(adjusted[:3, 3], [0., .035, 0.])
 
 
