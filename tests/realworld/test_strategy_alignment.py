@@ -137,7 +137,7 @@ def test_nominal_table_target_equal_reference_before_sim_only_contact_sweep(scen
 
 
 @pytest.mark.parametrize("angles", [(2., -3., 40.), (-5., 4., -65.)])
-def test_tilted_microwave_insert_and_retreat_use_horizontal_direction(scene, monkeypatch, angles):
+def test_tilted_microwave_insertion_keeps_horizontal_direction(scene, monkeypatch, angles):
     import mujoco
     from gene_agent.realworld.scene import observed_tcp_pose
     frozen = planning.frozen_geometry(scene)
@@ -181,6 +181,10 @@ def test_geometry_adapter_has_no_execution_or_step_interface(scene):
     assert scene["provenance"]["physics_stepped"] is False
 
 def test_full_insert_screen_retries_after_retreat_planning_failure(scene,tmp_path,monkeypatch):
+    cabinet = np.asarray(scene["provenance"]["aligned_object_poses_world"][
+        "Microwave/Microwave_0"]).copy()
+    cabinet[:3, :3] = Rotation.from_euler("xyz", [3., -2., 35.], degrees=True).as_matrix()
+    scene["provenance"]["aligned_object_poses_world"]["Microwave/Microwave_0"] = cabinet.tolist()
     held = ("preplace", "insert")
     retreat = ("retreat_lift", "retreat_1", "retreat_2")
     families = [{"targets": {n: np.eye(4) for n in (*held, *retreat)}, "object_goal":np.eye(4)}
@@ -200,14 +204,20 @@ def test_full_insert_screen_retries_after_retreat_planning_failure(scene,tmp_pat
         ok = stages == held or calls.count(held) == 2
         return {"success":ok,"rows": [], "stages":{n:stage for n in stages}}
     monkeypatch.setattr(planning,"plan_sequence",sequence)
-    monkeypatch.setattr(planning,"raise_retreat_for_released_pad_clearance",
-        lambda *args,**kw:(families[0]["targets"], {"outward_fraction":kw["outward_fraction"]}))
+    directions = []
+    def clearance(model, data, metadata, targets, direction, **kwargs):
+        directions.append(np.asarray(direction).copy())
+        return families[0]["targets"], {"outward_fraction": kwargs["outward_fraction"]}
+    monkeypatch.setattr(planning,"raise_retreat_for_released_pad_clearance", clearance)
     attachment={**scene,"spheres_tool_m":[[0.,0.,0.,.01]]}
     result=planning.screen_insert(scene,attachment,families,planner_pool=object(),output=tmp_path/"screen")
     assert result["success"] and result["index"]==1
     assert calls == [held, *([retreat] * len(planning.RETREAT_FRACTIONS)), held, retreat]
     assert all(row["release_state_source"] == "insert_endpoint_fk_and_observed_attachment"
                for row in result["candidate_screen"])
+    assert len(directions) == len(planning.RETREAT_FRACTIONS) + 1
+    for direction in directions:
+        np.testing.assert_array_equal(direction, cabinet[:3, 1])
 
 
 def test_sdk_tcp_uses_same_sampled_joints_once_without_model_fk():

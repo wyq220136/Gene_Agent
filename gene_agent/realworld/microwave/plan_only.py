@@ -175,7 +175,9 @@ class TaskPreview:
             else:
                 planned = self.call(pick.plan_observed_bowl_motion_stage,
                     w.scene(), selection, folder=folder/name, kind="pick",
-                    stage_name=name, scene_revision=w.revision)
+                    stage_name=name, scene_revision=w.revision,
+                    # 纯视觉使用预测状态精确复用，不继承真机 SDK 的到位容差。
+                    max_start_error_rad=0.)
                 self.motion(spec.name+"/"+name, planned)
                 if name == "approach":
                     approach = planned["stage"]

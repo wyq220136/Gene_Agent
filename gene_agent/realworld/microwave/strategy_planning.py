@@ -15,7 +15,6 @@ from gene_agent.realworld.planning import prepare_plan_only_context, trajectory_
 from gene_agent.skills.runtime.planning import SkillStage
 from gene_agent.tasks.policies.microwave_task.operations.transfer_scene import (
     FrozenGeometry,
-    horizontal_insert_direction,
     raise_retreat_for_released_pad_clearance, released_ceiling_clearance_snapshot)
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -126,7 +125,9 @@ def plan_stage(scene, name, target, *, planner_pool, output, seed=123,
             cached.get("preferred_trajectory_validation", {}).get("source") != "replanned_by_curobo"),
         "preferred_trajectory_replanned": bool(cached and
             cached.get("preferred_trajectory_validation", {}).get("source") == "replanned_by_curobo"),
-        "failure_domain": "curobo" if not result.success else None,
+        "failure_domain": ("geometry_postcheck" if raw is not None and
+            raw.get("status")=="reconstructed_geometry_rejected" else
+            "curobo" if not result.success else None),
         "geometry_evidence": "prediction_not_measured_contact"})
     report = {"success": result.success, "stage": stage.to_dict(),
         "stage_collision_snapshot_sha256": scene["snapshot"]["snapshot_sha256"],
@@ -219,8 +220,8 @@ def screen_insert(scene, attachment, families, *, planner_pool, output, seed=123
         for fraction in RETREAT_FRACTIONS:
             targets, evidence = raise_retreat_for_released_pad_clearance(
                 released.model, released.data, released.robot_metadata,
-                family["targets"], horizontal_insert_direction(
-                    scene["provenance"]["aligned_object_poses_world"]["Microwave/Microwave_0"]),
+                family["targets"], np.asarray(scene["provenance"]["aligned_object_poses_world"][
+                    "Microwave/Microwave_0"])[:3, 1],
                 clearance_margin_m=settings["retreat_clearance_margin_m"],
                 minimum_lift_m=settings["retreat_minimum_lift_m"], outward_fraction=fraction)
             retreat = plan_sequence(release_scene, [(n, targets[n]) for n in

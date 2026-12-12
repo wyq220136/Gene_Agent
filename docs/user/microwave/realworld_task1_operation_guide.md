@@ -946,12 +946,12 @@ retreat之前的成功前缀不变。retreat及后续操作不再在每条发令
 cuRobo 子段展示（必要的腕部对齐、直线接近），回放记录保留各段规划所用的碰撞场景。整段批准后复用
 同一条拼接轨迹执行，不重新规划。该预览兼容由独立 `pick_bowl`、完整 `all` 的 Pick 宏及 `all --plan-only` 共用。
 
-抓碗候选筛选已通过的 `pregrasp` 和组合 `approach`（原位对齐＋直线接近）直接复用整条轨迹。正常到达预抓取点后，不因活动臂 qpos 改变了快照编号或 SDK 到位读数的微小偏差而重新求解。起点采用现有 `max_start_error_rad`（默认 0.02 rad），目标、规划配置及严格/接触两层实际碰撞几何仍须一致；轨迹及其原规划起点保持不变，发令前由 Runtime 按同一容差核对实测关节。障碍网格按内容比较，不受临时导出目录影响。`stage.json` 中 `selection_plan_reuse=exact_request_reused` 或 `start_tolerance_request_reused` 表示采用筛选轨迹，`request_reuse.backend_evaluated=false` 表示未再次调用求解器。
+抓碗候选筛选已通过的 `pregrasp` 和组合 `approach`（原位对齐＋直线接近）直接复用整条轨迹。正常到达预抓取点后，不因活动臂 qpos 改变了快照编号或 SDK 到位读数的微小偏差而重新求解。真机起点采用现有 `max_start_error_rad`（默认 0.02 rad），目标、规划配置及严格/接触两层实际碰撞几何仍须一致；轨迹及其原规划起点保持不变，发令前由 Runtime 按同一容差核对实测关节。Viser 纯视觉规划仍按预测起点精确匹配复用，不采用 SDK 到位容差。障碍网格按内容比较，不受临时导出目录影响。`stage.json` 中 `selection_plan_reuse=exact_request_reused` 或真机的 `start_tolerance_request_reused` 表示采用筛选轨迹，`request_reuse.backend_evaluated=false` 表示未再次调用求解器。
 
 真机与 Viser 纯视觉预览共用以下插入逻辑，运行命令不变：
 
 - `preplace → insert` 使用普通 cuRobo `PLAN`，允许中间绕行、升降和调整关节；抓取 approach 保持原有直线合同。
-- 进炉方向取感知柜体局部 Y 轴在世界 XOY 平面上的单位投影，插入目标与开爪撤离的方向计算使用同一投影；柜体姿态和 collision mesh 保留实际感知结果。
+- 进炉方向取感知柜体局部 Y 轴在世界 XOY 平面上的单位投影；开爪撤离的净空调整保持原有柜体 Y 轴方向，不额外改成水平投影。柜体姿态和 collision mesh 保留实际感知结果。
 - 规划放行和失败由 cuRobo 返回结果决定，不再执行 MuJoCo 预测接触/倾角的重复否决；已淘汰候选的失败不作为最终选中轨迹的执行错误。实际 cuRobo 规划失败仍停止，保留原始诊断。
 
 父组合结果沿用父请求 ID，旧 `:composite` 记录经子段来源核对后兼容；不改变轨迹或碰撞策略。

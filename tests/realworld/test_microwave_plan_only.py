@@ -57,6 +57,71 @@ def stage_for(world, *, offset=.001, start_offset=0., backend="curobo"):
     return SkillStage("test", "planned", request.target, request, result)
 
 
+def test_visual_pick_does_not_inherit_sdk_start_reuse_tolerance(tmp_path, monkeypatch):
+    from gene_agent.realworld.microwave import pick_planning
+
+    class AtApproach(Exception):
+        pass
+
+    selection = {"grasp_prefix_planned": True, "plan": {"stages": [
+        {"name": name, "details": {"width_m": .08}}
+        for name in ("open", "pregrasp", "approach", "close")]}}
+    monkeypatch.setattr(pick_planning, "plan_observed_bowl_grasp_stages",
+                        lambda *args, **kwargs: selection)
+    tolerances = []
+
+    def motion(*args, stage_name, max_start_error_rad=0., **kwargs):
+        tolerances.append(max_start_error_rad)
+        if stage_name == "approach":
+            raise AtApproach()
+        return {"success": True, "stage": object()}
+
+    monkeypatch.setattr(pick_planning, "plan_observed_bowl_motion_stage", motion)
+    world = SimpleNamespace(scene=lambda: {}, event=lambda *a, **k: None,
+                            motion=lambda *a, **k: None, revision=1)
+    preview = TaskPreview(world, object(), {"pick": {"max_start_error_rad": .02}})
+    with pytest.raises(AtApproach):
+        preview.plan_pick(SimpleNamespace(name="pick_bowl"), tmp_path)
+    assert tolerances == [0., 0.]
+
+
+def test_visual_released_retreat_keeps_original_cabinet_y_direction(
+        observed_scene, tmp_path, monkeypatch):
+    from scipy.spatial.transform import Rotation
+    from gene_agent.realworld.microwave import insert_planning
+    from gene_agent.tasks.policies.microwave_task.operations import transfer_scene
+
+    world = PlanOnlyWorld(observed_scene, tmp_path / "plan", max_start_error_rad=.03)
+    world.model.body("microwave").quat[:] = Rotation.from_euler(
+        "xyz", [3., -2., 35.], degrees=True).as_quat()[[3, 0, 1, 2]]
+    world.forward()
+    world.event("attach", attach=True)
+    scene = world.scene()
+    alignment = {"accepted_for_planning": True, "source": "test",
+                 "T_scene_asset_profile": np.eye(4).tolist()}
+    targets = insert_planning.build_observed_bowl_insert_targets(
+        scene, world.hold_report("candidate"), microwave_frame_alignment=alignment)
+    expected = np.asarray(scene["provenance"]["aligned_object_poses_world"][
+        "Microwave/Microwave_0"])[:3, 1]
+    assert abs(expected[2]) > .01
+
+    class AtClearance(Exception):
+        pass
+
+    def clearance(model, data, robot, nominal, direction, **kwargs):
+        np.testing.assert_array_equal(direction, expected)
+        raise AtClearance()
+
+    monkeypatch.setattr(transfer_scene, "raise_retreat_for_released_pad_clearance", clearance)
+    with pytest.raises(AtClearance):
+        insert_planning.plan_observed_bowl_detached_retreat_stage(
+            scene, targets, world.release_report(), stage_name="retreat_lift",
+            microwave_frame_alignment=alignment, planner_pool=object(),
+            output_dir=tmp_path / "retreat", max_microwave_translation_m=.005,
+            max_microwave_rotation_rad=.15, max_bowl_translation_m=.005,
+            max_bowl_rotation_rad=.15)
+
+
 @pytest.mark.parametrize("checkpoint,fail_second", [(None, False), (45., False), (45., True)])
 def test_door_preview_consumes_only_planned_checkpoint_segment(
         observed_scene, tmp_path, monkeypatch, checkpoint, fail_second):

@@ -325,8 +325,7 @@ def plan_observed_bowl_detached_retreat_stage(
 
     from .strategy_planning import (plan_stage, plan_sequence, frozen_geometry,
         strategy_settings, RETREAT_FRACTIONS, write_report)
-    from gene_agent.tasks.policies.microwave_task.operations.transfer_scene import (
-        horizontal_insert_direction, raise_retreat_for_released_pad_clearance)
+    from gene_agent.tasks.policies.microwave_task.operations.transfer_scene import raise_retreat_for_released_pad_clearance
     settings = strategy_settings()
     if stage_name == "retreat_lift":
         frozen = frozen_geometry(collision_scene); candidates = []
@@ -335,7 +334,7 @@ def plan_observed_bowl_detached_retreat_stage(
         for fraction in RETREAT_FRACTIONS:
             poses, evidence = raise_retreat_for_released_pad_clearance(
                 frozen.model, frozen.data, frozen.robot_metadata, nominal,
-                horizontal_insert_direction(T_world_microwave),
+                T_world_microwave[:3, 1],
                 clearance_margin_m=settings["retreat_clearance_margin_m"],
                 minimum_lift_m=settings["retreat_minimum_lift_m"], outward_fraction=fraction)
             screen = plan_sequence(collision_scene, [(n, poses[n]) for n in
