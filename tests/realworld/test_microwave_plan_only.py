@@ -58,7 +58,7 @@ def stage_for(world, *, offset=.001, start_offset=0., backend="curobo"):
 
 
 def test_visual_pick_does_not_inherit_sdk_start_reuse_tolerance(tmp_path, monkeypatch):
-    from gene_agent.realworld.microwave import pick_planning
+    from gene_agent.realworld.microwave import pick_planning, contact_offsets
 
     class AtApproach(Exception):
         pass
@@ -66,7 +66,7 @@ def test_visual_pick_does_not_inherit_sdk_start_reuse_tolerance(tmp_path, monkey
     selection = {"grasp_prefix_planned": True, "plan": {"stages": [
         {"name": name, "details": {"width_m": .08}}
         for name in ("open", "pregrasp", "approach", "close")]}}
-    monkeypatch.setattr(pick_planning, "plan_observed_bowl_grasp_stages",
+    monkeypatch.setattr(contact_offsets, "plan_real_bowl_grasp_stages",
                         lambda *args, **kwargs: selection)
     tolerances = []
 
@@ -125,7 +125,7 @@ def test_visual_released_retreat_keeps_original_cabinet_y_direction(
 @pytest.mark.parametrize("checkpoint,fail_second", [(None, False), (45., False), (45., True)])
 def test_door_preview_consumes_only_planned_checkpoint_segment(
         observed_scene, tmp_path, monkeypatch, checkpoint, fail_second):
-    from gene_agent.realworld.microwave import door_macro, door_planning
+    from gene_agent.realworld.microwave import door_macro, door_planning, contact_offsets
     from gene_agent.realworld.microwave.door_push_chain import push_checkpoint_phase
     from gene_agent.realworld.microwave.plan_only_world import PlanningFailed
     from gene_agent.skills.library.door.sequence import DoorPhase
@@ -145,7 +145,7 @@ def test_door_preview_consumes_only_planned_checkpoint_segment(
     w = PlanOnlyWorld(observed_scene, tmp_path / "preview", max_start_error_rad=.03)
     starts, directories, saved_stages = [], [], {}
     monkeypatch.setattr(door_planning, "observed_door_sequence", lambda *a, **k: ("push_open",))
-    monkeypatch.setattr(door_planning, "build_observed_door_skill_targets", lambda *a, **k: targets)
+    monkeypatch.setattr(contact_offsets, "build_real_door_skill_targets", lambda *a, **k: targets)
     monkeypatch.setattr(door_planning, "load_planned_door_skill_stage", saved_stages.__getitem__)
 
     def plan(scene, current, index, *, output_dir, **kwargs):

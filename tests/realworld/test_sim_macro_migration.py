@@ -40,6 +40,7 @@ def test_door_recovery_uses_original_start_and_only_after_complete_primary_failu
 
 
 def test_complete_door_preview_consumes_the_same_macro_without_second_solve(monkeypatch,tmp_path):
+    from gene_agent.realworld.microwave import contact_offsets
     phases=tuple(SimpleNamespace(skill_id='handle_pull',name=n,phase_id='handle_pull/'+n,
         motion_kind='gripper' if n in {'open','release'} else 'plan',
         gripper_width_m=.02,door_angle_rad=.5) for n in ['open','pull_25','release','retreat'])
@@ -56,7 +57,7 @@ def test_complete_door_preview_consumes_the_same_macro_without_second_solve(monk
             for p in phases if p.motion_kind!='gripper' and door_macro.macro_name(p)==label}}
     monkeypatch.setattr(door_macro,'plan_door_macro',macro)
     monkeypatch.setattr(door_planning,'observed_door_sequence',lambda *a,**kw:('handle_pull',))
-    monkeypatch.setattr(door_planning,'build_observed_door_skill_targets',lambda *a,**kw:targets)
+    monkeypatch.setattr(contact_offsets,'build_real_door_skill_targets',lambda *a,**kw:targets)
     monkeypatch.setattr(door_planning,'load_planned_door_skill_stage',lambda p:SimpleNamespace(name=p))
     monkeypatch.setattr(door_planning,'plan_observed_door_stage',lambda *a,**kw:pytest.fail('不得再次求解'))
     config=tmp_path/'door.json';config.write_text(json.dumps({}))

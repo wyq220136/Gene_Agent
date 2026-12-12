@@ -40,6 +40,10 @@ class TaskPreview:
         self.pick_report = self.grasp_report = None
 
     def call(self, fn, *args, folder, kind, **kwargs):
+        from .contact_offsets import plan_real_bowl_grasp_stages
+        if fn is pick.plan_observed_bowl_grasp_stages:
+            # 与真机共用：所有候选先补偿，再筛抓取、lift 和 insert。
+            fn = plan_real_bowl_grasp_stages
         arguments = {**_options(fn, self.options[kind]), **kwargs,
                      "output_dir": folder}
         if "planner_pool" in inspect.signature(fn).parameters:
@@ -79,13 +83,14 @@ class TaskPreview:
     def plan_door(self, spec, folder):
         from .door_macro import plan_door_macro, macro_name
         from .door_push_chain import push_checkpoint_phase
+        from .contact_offsets import build_real_door_skill_targets
         w, options = self.world, self.options["door"]
         config = json.loads(Path(options["config_path"]).read_text(encoding="utf-8"))
         sequence = door.observed_door_sequence(spec.door_part,
             w.scene()["provenance"]["door_angle_rad"], config,
             final_tolerance_rad=options["max_door_angle_error_rad"])
         for skill in sequence:
-            targets = door.build_observed_door_skill_targets(w.scene(), skill_id=skill,
+            targets = build_real_door_skill_targets(w.scene(), skill_id=skill,
                 config_path=options["config_path"],
                 handle_close_width_m=(float(config.get("reopen_handle_close_width_m", .010))
                     if spec.name == "open_door_second" and skill == "handle_pull" else None))

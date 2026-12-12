@@ -1,4 +1,4 @@
-"""仅真机使用的接触点补偿；不改变感知资产、共享几何或 Viser 规划。"""
+"""真机与现场 Viser 规划共用接触点补偿；不改变感知资产或共享几何。"""
 
 from copy import deepcopy
 from dataclasses import replace
@@ -118,13 +118,6 @@ def plan_real_bowl_grasp_stages(
 
 
 def real_task_preview(world, planner_pool, options):
-    """仅供真机审批预览使用；独立 Viser 仍直接使用原 TaskPreview。"""
+    """真机审批与独立 Viser 共用同一补偿入口，不再另设预览适配。"""
     from .plan_only import TaskPreview
-
-    class RealTaskPreview(TaskPreview):
-        def call(self, fn, *args, **kwargs):
-            if fn is pick_planning.plan_observed_bowl_grasp_stages:
-                fn = plan_real_bowl_grasp_stages
-            return super().call(fn, *args, **kwargs)
-
-    return RealTaskPreview(world, planner_pool, options)
+    return TaskPreview(world, planner_pool, options)

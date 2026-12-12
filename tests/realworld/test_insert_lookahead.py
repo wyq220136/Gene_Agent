@@ -8,7 +8,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from gene_agent.motion.model import MotionResult, JointTrajectory, MotionOperation
+from gene_agent.motion.model import (
+    MotionFailure, MotionFailureKind, MotionResult, JointTrajectory, MotionOperation,
+)
 from gene_agent.skills.runtime.planning import SkillStage
 from gene_agent.realworld.microwave import insert_lookahead as look
 from gene_agent.realworld.microwave import macro_planning as macro
@@ -16,22 +18,36 @@ from gene_agent.realworld.microwave.plan_only_world import PlanOnlyWorld
 from test_microwave_plan_only import observed_scene, stage_for
 
 
-@pytest.mark.parametrize("accepted_index", [1, None])
-def test_lift_loop_backtracks_on_insert_failure(observed_scene, tmp_path, monkeypatch,
-                                               accepted_index):
+@pytest.mark.parametrize("lift_failures,insert_passed", [
+    ((), (1,)), ((0,), (1,)), ((1,), (0, 2)), ((0, 1, 2), ()), ((), ()),
+])
+def test_lift_collection_is_complete_before_insert_screening(
+        observed_scene, tmp_path, monkeypatch, lift_failures, insert_passed):
     from gene_agent.realworld.microwave.pick_planning import _observed_case
     from gene_agent.tasks.policies.microwave_task.planning import bowl_lift_screen as screen
     case, _ = _observed_case(observed_scene, tmp_path / "case", generate_candidates=False)
     world = PlanOnlyWorld(observed_scene, tmp_path / "world", max_start_error_rad=.02)
     approach = stage_for(world).result
     calls = []
+    results = []
+    events = []
     class Adapter:
         def __init__(self, *a, **kw): pass
         def plan(self, request):
+            index = len(calls)
             calls.append(request)
-            return replace(approach, request_id=request.request_id, operation=request.operation,
+            events.append(("lift", index))
+            endpoint = replace(approach.goal_state, positions_rad=tuple(
+                q + .001 * (index + 1) for q in approach.goal_state.positions_rad))
+            result = replace(approach, request_id=request.request_id, operation=request.operation,
+                goal_state=endpoint,
                 trajectory=JointTrajectory(request.start.joint_names, (0., .1),
-                    (request.start.positions_rad, approach.goal_state.positions_rad)))
+                    (request.start.positions_rad, endpoint.positions_rad)))
+            if index in lift_failures:
+                result = replace(result, success=False, goal_state=None, trajectory=None,
+                    failure=MotionFailure(MotionFailureKind.GOAL_IK_NO_SOLUTION, "测试 lift 失败"))
+            results.append(result)
+            return result
     monkeypatch.setattr(screen, "CuroboPlannerAdapter", Adapter)
     candidates = [world.tcp().copy() for _ in range(3)]
     monkeypatch.setattr(screen, "make_bowl_lift_candidates", lambda *a: candidates)
@@ -39,20 +55,38 @@ def test_lift_loop_backtracks_on_insert_failure(observed_scene, tmp_path, monkey
     pool = SimpleNamespace(acquire=lambda *a, **kw: lease)
     downstream = []
     def check(*args):
-        index = len(downstream)
+        index = calls.index(args[1])
+        saved_lifts = json.loads((tmp_path / "lift/lift_screen.json").read_text())
+        assert saved_lifts["passed_indices"] == [i for i in range(3) if i not in lift_failures]
+        assert saved_lifts["attempts"][index]["result"] == results[index].to_dict()
+        events.append(("insert", index))
+        # insert 必须消费这一条 lift 的原请求、原轨迹及其各自终点。
+        assert args[1] is calls[index]
+        assert args[2] is results[index]
         downstream.append(args[2])
-        return {"success": index == accepted_index, "insert_lookahead_ref": "accepted.json"}
+        return {"success": index in insert_passed,
+                "insert_lookahead_ref": f"accepted_{index}.json"}
     report = screen.screen_bowl_lift(case, SimpleNamespace(candidate_id="b", closing_width_m=.007),
         approach, fk=lambda _: world.tcp(), distance_m=.1, base_position_world=[0, 0, 0],
         attachment_profile={"sphere_centers_object_m": [[0, 0, 0]], "sphere_radius_m": .01},
         pool=pool, seed=123, output=tmp_path / "lift", downstream_check=check)
-    assert len(calls) == (3 if accepted_index is None else accepted_index + 1)
-    assert len(downstream) == len(calls)
-    assert report["success"] is (accepted_index is not None)
-    assert report["selected_index"] == accepted_index
+    lift_passed = [i for i in range(3) if i not in lift_failures]
+    assert events == [("lift", i) for i in range(3)] + [("insert", i) for i in lift_passed]
+    assert len(calls) == 3
+    assert len(downstream) == len(lift_passed)
+    assert report["success"] is bool(insert_passed)
+    selected = insert_passed[0] if insert_passed else None
+    assert report["selected_index"] == selected
+    evidence = json.loads(Path(report["evidence_ref"]).read_text())
+    assert evidence["lift_passed_indices"] == lift_passed
+    assert evidence["insert_passed_indices"] == list(insert_passed)
+    assert len(evidence["attempts"]) == 3
     assert report["execution_must_reobserve_and_replan"] is False
-    if accepted_index is not None:
-        assert report["selected_lift"]["result"] == downstream[-1].to_dict()
+    if selected is not None:
+        assert report["selected_lift"]["result"] == results[selected].to_dict()
+        assert report["selected_lift"]["downstream"]["insert_lookahead_ref"] == f"accepted_{selected}.json"
+    else:
+        assert report["selected_lift"] is None
 
 
 def test_downstream_failure_uses_existing_pregrasp_then_grasp_backtracking():

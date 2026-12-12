@@ -196,7 +196,7 @@ def test_full_insert_screen_retries_after_retreat_planning_failure(scene,tmp_pat
     from gene_agent.motion.model import JointTrajectory
     q = tuple(end.positions_rad)
     trajectory = JointTrajectory(tuple(names), (0., .1), (q, q))
-    stage = SimpleNamespace(result=SimpleNamespace(trajectory=trajectory, goal_state=None))
+    stage = SimpleNamespace(result=SimpleNamespace(trajectory=trajectory, goal_state=None), details={})
     calls = []
     def sequence(current, sequence, **kwargs):
         stages = tuple(n for n,_ in sequence)

@@ -1,4 +1,4 @@
-"""真机局部接触补偿；仅几何/接线替身，不调用 SDK 或 GPU 规划。"""
+"""真机与 Viser 局部接触补偿；几何/接线替身，不调用 SDK 或 GPU 规划。"""
 
 from copy import deepcopy
 from types import SimpleNamespace
@@ -83,8 +83,9 @@ def test_other_door_skills_do_not_read_offsets(observed_scene, tmp_path, monkeyp
     assert "contact_offset" not in offsets.build_real_door_skill_targets(scene, skill_id=skill)
 
 
+@pytest.mark.parametrize("preview_mode", ["real", "viser"])
 def test_all_bowl_banks_keep_policy_and_local_offset_without_changing_scene(
-        observed_scene, tmp_path, offset_file, monkeypatch):
+        observed_scene, tmp_path, offset_file, monkeypatch, preview_mode):
     original_scene = deepcopy(observed_scene)
     case, target = pick_planning._observed_case(observed_scene, tmp_path/"original")
     baseline = deepcopy(target["candidate_banks"])
@@ -107,13 +108,19 @@ def test_all_bowl_banks_keep_policy_and_local_offset_without_changing_scene(
             contact_snapshot={"snapshot_sha256": "contact", "scene_model": {}})
 
     monkeypatch.setattr(pick_planning, "plan_bowl_grasp_stages", select)
+    preview = TaskPreview(None, None, {"pick": {}})
+    def plan(folder):
+        if preview_mode == "viser":
+            return preview.call(pick_planning.plan_observed_bowl_grasp_stages,
+                observed_scene, folder=folder, kind="pick")
+        return offsets.plan_real_bowl_grasp_stages(observed_scene, output_dir=folder)
     active = macro_planning.MacroPlans()
     token = macro_planning._ACTIVE.set(active)
     try:
-        report = offsets.plan_real_bowl_grasp_stages(observed_scene, output_dir=tmp_path/"selection")
+        report = plan(tmp_path/"selection")
         active.mode = "consume"
         monkeypatch.setattr(offsets, "load_contact_offsets", lambda: pytest.fail("审批后不重读或叠加偏移"))
-        reused = offsets.plan_real_bowl_grasp_stages(observed_scene, output_dir=tmp_path/"execution")
+        reused = plan(tmp_path/"execution")
     finally:
         macro_planning._ACTIVE.reset(token)
     assert reused["macro_plan_reused"]
@@ -135,33 +142,65 @@ def test_all_bowl_banks_keep_policy_and_local_offset_without_changing_scene(
     assert observed_scene == original_scene
 
 
-def test_real_approval_uses_offset_adapter_while_viser_keeps_original_call(monkeypatch, tmp_path):
+def test_real_approval_and_viser_use_same_offset_adapter_and_insert_options(monkeypatch, tmp_path):
     called = []
+    lookahead = {"microwave_frame_alignment": {"accepted_for_planning": True}}
 
     def original(scene, *, output_dir):
-        called.append("viser")
-        return {}
+        pytest.fail("Viser 不能绕过 offset 入口")
 
-    def real(scene, *, output_dir):
-        called.append("real")
+    def real(scene, *, output_dir, insert_lookahead_options=None):
+        assert insert_lookahead_options is lookahead
+        called.append("offset")
         return {}
 
     monkeypatch.setattr(pick_planning, "plan_observed_bowl_grasp_stages", original)
     monkeypatch.setattr(offsets, "plan_real_bowl_grasp_stages", real)
-    preview = TaskPreview(None, None, {"pick": {}})
+    options = {"pick": {"insert_lookahead_options": lookahead}}
+    preview = TaskPreview(None, None, options)
     preview.call(original, {}, folder=tmp_path, kind="pick")
-    offsets.real_task_preview(None, None, {"pick": {}}).call(original, {}, folder=tmp_path, kind="pick")
-    assert called == ["viser", "real"]
+    offsets.real_task_preview(None, None, options).call(original, {}, folder=tmp_path, kind="pick")
+    assert called == ["offset", "offset"]
 
 
-def test_frozen_candidates_are_already_compensated(monkeypatch, tmp_path):
+@pytest.mark.parametrize("preview_mode", ["real", "viser"])
+def test_frozen_candidates_are_already_compensated(monkeypatch, tmp_path, preview_mode):
     candidates = ({"T_world_tcp": np.eye(4).tolist()},)
     monkeypatch.setattr(offsets, "load_contact_offsets", lambda: pytest.fail("冻结输入不能再次补偿"))
     def consume(scene, **kwargs):
         assert kwargs["frozen_candidates"] is candidates
         return {"frozen": True}
     monkeypatch.setattr(pick_planning, "plan_observed_bowl_grasp_stages", consume)
-    assert offsets.plan_real_bowl_grasp_stages({}, output_dir=tmp_path, frozen_candidates=candidates)["frozen"]
+    if preview_mode == "viser":
+        result = TaskPreview(None, None, {"pick": {}}).call(
+            pick_planning.plan_observed_bowl_grasp_stages, {}, folder=tmp_path,
+            kind="pick", frozen_candidates=candidates)
+    else:
+        result = offsets.plan_real_bowl_grasp_stages({}, output_dir=tmp_path, frozen_candidates=candidates)
+    assert result["frozen"]
+
+
+def test_viser_door_macro_receives_same_compensated_targets(
+        observed_scene, tmp_path, offset_file, monkeypatch):
+    from gene_agent.realworld.microwave import door_macro
+    original_scene = deepcopy(observed_scene)
+    config = "data/task_1/realworld/door_strategy.json"
+    expected = offsets.build_real_door_skill_targets(observed_scene,
+        skill_id="handle_pull", config_path=config)
+    monkeypatch.setattr(door_planning, "observed_door_sequence", lambda *a, **k: ("handle_pull",))
+    class AtMacro(Exception):
+        pass
+    def macro(scene, targets, index, **kwargs):
+        assert targets["contact_offset"] == expected["contact_offset"]
+        for before, after in zip(expected["phases"], targets["phases"], strict=True):
+            np.testing.assert_array_equal(before.tcp_pose_world, after.tcp_pose_world)
+        raise AtMacro()
+    monkeypatch.setattr(door_macro, "plan_door_macro", macro)
+    preview = TaskPreview(SimpleNamespace(scene=lambda: observed_scene), object(),
+        {"door": {"config_path": config, "max_door_angle_error_rad": .1}})
+    with pytest.raises(AtMacro):
+        preview.plan_door(SimpleNamespace(name="open_door_first", door_part="open"), tmp_path)
+    assert observed_scene == original_scene
 
 
 @pytest.mark.parametrize("selected_bank", [0, 1, 2])
