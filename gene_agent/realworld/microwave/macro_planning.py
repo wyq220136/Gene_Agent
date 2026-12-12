@@ -143,7 +143,7 @@ def approved_skill(kind):
 
 def _plan_skill(kind,scene,options,active):
     from .plan_only_world import PlanOnlyWorld
-    from .plan_only import TaskPreview
+    from .contact_offsets import real_task_preview
     class ExecutionMacroWorld(PlanOnlyWorld):
         def motion(self,name,stage,**kwargs):
             if (stage.name=='approach' and stage.status=='planned'
@@ -157,7 +157,7 @@ def _plan_skill(kind,scene,options,active):
     output=Path(options['output_dir'])/'approved_macro'
     world=ExecutionMacroWorld(scene,output,max_start_error_rad=options.get('max_start_error_rad',.02))
     scope={name:dict(options) for name in ('pick','insert','extract','table','knob','door')}
-    planner=TaskPreview(world,options['planner_pool'],scope)
+    planner=real_task_preview(world,options['planner_pool'],scope)
     planner.include_before_knob_transition=False
     if kind in {'insert','table'}:
         world.attachment=np.linalg.inv(world.tcp())@world.pose('bowl')

@@ -14,12 +14,13 @@ import numpy as np
 from gene_agent.motion.curobo.session import CuroboPlannerPool
 from gene_agent.motion.model import JointState, PlannerMode
 from gene_agent.realworld.microwave.door_planning import (
-    build_observed_door_skill_targets, observed_door_sequence,
+    observed_door_sequence,
     load_planned_door_skill_stage,
     plan_observed_door_stage,
     rebase_observed_door_skill_targets,
     select_observed_door_phase_candidate,
 )
+from .contact_offsets import build_real_door_skill_targets as build_observed_door_skill_targets
 from gene_agent.realworld.checks import has_realworld_success_evidence
 from gene_agent.skills.contracts import CheckResult
 from gene_agent.skills.library.door.sequence import (
@@ -114,6 +115,8 @@ def run_observed_door_skill(
             scene, skill_id=skill_id, config_path=config_path,
             handle_close_width_m=handle_close_width_m,
         )
+        if "contact_offset" in targets:
+            report["contact_offset"] = targets["contact_offset"]
         nominal_push_target_rad=(targets["phases"][-1].door_angle_rad
             if skill_id == "push_open" and targets["phases"] else None)
         if skill_id == "push_open" and any(p.name.startswith("push_") for p in targets["phases"]):

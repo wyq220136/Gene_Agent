@@ -22,10 +22,10 @@ from gene_agent.realworld.checks import bind_check_to_scene, resolve_realworld_c
 from gene_agent.realworld.checks import execution_handoff_error as _handoff_error
 from gene_agent.realworld.microwave.attachment import prepare_observed_bowl_attachment
 from gene_agent.realworld.microwave.pick_planning import (
-    plan_observed_bowl_grasp_stages,
     plan_observed_bowl_lift,
     plan_observed_bowl_motion_stage,
 )
+from .contact_offsets import plan_real_bowl_grasp_stages as plan_observed_bowl_grasp_stages
 from gene_agent.realworld.microwave.scene import bowl_state_summary as _summary
 from gene_agent.realworld.scene import observed_joint_state as _observed_start
 from gene_agent.skills import load_grasp_settings
