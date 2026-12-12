@@ -21,6 +21,46 @@ def _positive(value, name):
     return value
 
 
+def preview_robot_initial_state():
+    """纯视觉预览沿用仿真配置初态，不从感知目录读取或采集机械臂状态。"""
+    starts = {
+        side: json.loads(Path(f"config/robots/realman_{side}_default_pose.json").read_text(
+            encoding="utf-8"))["joints_rad"]
+        for side in ("left", "right")
+    }
+    proxy = json.loads(Path("config/robots/gripper_parallel_slide_proxy.json").read_text(
+        encoding="utf-8"))
+    return starts, {side: float(proxy["home_width_m"]) for side in starts}
+
+
+def planning_options(setup, source, *, include_knob=False):
+    """设备无关的操作参数；冻结感知预览与真机沿用同一份配置。"""
+    alignment = validate_pose(setup["assets"]["alignment"])
+    frame_alignment = {"accepted_for_planning": True, "source": f"{source}:paired_asset_frames",
+                       "T_scene_asset_profile": np.linalg.inv(alignment).tolist()}
+    table_alignment = {"accepted_for_planning": True, "source": f"{source}:confirmed_rgbd_table",
+                       "height_bias_m": 0.}
+    common = {"max_start_error_rad": .02, "max_gripper_width_error_m": .005}
+    microwave = {"max_microwave_translation_m": .025, "max_microwave_rotation_rad": math.radians(15.)}
+    bowl = {"max_bowl_translation_m": .02, "max_bowl_rotation_rad": math.radians(20.)}
+    hold = {"max_hold_translation_m": .02, "max_hold_rotation_rad": math.radians(20.)}
+    options = {
+        "door": {**common, **microwave, "max_door_angle_error_rad": math.radians(5.),
+                 "config_path": "data/task_1/realworld/door_strategy.json"},
+        "pick": {**common, **bowl},
+        "insert": {**common, **microwave, **hold, "microwave_frame_alignment": frame_alignment},
+        "knob": {**common, **microwave, "max_knob_angle_error_rad": .05,
+                 "task_path": "data/task_1/realworld/knob_0_task_realworld_tuned.json"},
+        "extract": {**common, **microwave, **hold, **bowl, "microwave_frame_alignment": frame_alignment},
+        "table": {**common, **hold, **bowl, "max_table_height_delta_m": .005,
+                  "max_table_translation_m": .005, "max_table_rotation_rad": .15,
+                  "table_height_alignment": table_alignment},
+    }
+    if not include_knob:
+        options.pop("knob")
+    return options
+
+
 def runtime_configuration(*, perception: str | Path, left_ip: str, right_ip: str,
                           left_port=8080, right_port=8080, max_age_s=5., speed_scale=.2,
                           gripper_config=None, no_knob=True) -> dict:
@@ -64,28 +104,7 @@ def runtime_configuration(*, perception: str | Path, left_ip: str, right_ip: str
     if not math.isclose(float(table["accepted_table_thickness_m"]), assets["table_thickness_m"], abs_tol=1e-9):
         raise ValueError("桌面碰撞厚度与当前代理资产不一致")
     alignment = validate_pose(assets["alignment"])
-    frame_alignment = {"accepted_for_planning": True, "source": f"{source}:paired_asset_frames",
-                       "T_scene_asset_profile": np.linalg.inv(alignment).tolist()}
-    table_alignment = {"accepted_for_planning": True, "source": f"{source}:confirmed_rgbd_table",
-                       "height_bias_m": 0.}
-    common = {"max_start_error_rad": .02, "max_gripper_width_error_m": .005}
-    microwave = {"max_microwave_translation_m": .025, "max_microwave_rotation_rad": math.radians(15.)}
-    bowl = {"max_bowl_translation_m": .02, "max_bowl_rotation_rad": math.radians(20.)}
-    hold = {"max_hold_translation_m": .02, "max_hold_rotation_rad": math.radians(20.)}
-    options = {
-        "door": {**common, **microwave, "max_door_angle_error_rad": math.radians(5.),
-                 "config_path": str(ROOT / "data/task_1/realworld/door_strategy.json")},
-        "pick": {**common, **bowl},
-        "insert": {**common, **microwave, **hold, "microwave_frame_alignment": frame_alignment},
-        "knob": {**common, **microwave, "max_knob_angle_error_rad": .05,
-                 "task_path": str(ROOT / "data/task_1/realworld/knob_0_task_realworld_tuned.json")},
-        "extract": {**common, **microwave, **hold, **bowl, "microwave_frame_alignment": frame_alignment},
-        "table": {**common, **hold, **bowl, "max_table_height_delta_m": .005,
-                  "max_table_translation_m": .005, "max_table_rotation_rad": .15,
-                  "table_height_alignment": table_alignment},
-    }
-    if no_knob:
-        options.pop("knob")
+    options = planning_options(setup, source, include_knob=not no_knob)
     camera = setup["camera"]
     return {
         "source_path": str(source), "source_sha256": sha256(source), "perception_setup": setup,

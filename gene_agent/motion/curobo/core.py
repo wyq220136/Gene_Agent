@@ -20,6 +20,7 @@ from ..configuration import CollisionMode, resolve_collision_mode, collision_mod
 from .approximate import ApproximateIKBudget, plan_with_approximate_ik
 from .config_io import load_robot_yaml
 from .pose_error_logging import backend_error_metrics, annotate_tcp_pose_errors
+from gene_agent.feedback.failure_location import exception_origin
 
 from ..model import (
     JointState as MotionJointState,
@@ -1236,7 +1237,8 @@ class SynchronousPlanner:
         return solver_goal
 
     @contextmanager
-    def _linear_criteria(self, non_terminal_scale: float = 1.0):
+    def _linear_criteria(self, non_terminal_scale: float = 1.0, *,
+                         hold_orientation: bool = False):
         """约束仅作用于本次规划；退出后恢复两个tool frame的默认准则。"""
         from curobo._src.cost.tool_pose_criteria import ToolPoseCriteria
 
@@ -1247,7 +1249,9 @@ class SynchronousPlanner:
         if self._planner is None or not hasattr(self._planner, "update_tool_pose_criteria"):
             raise RuntimeError("cuRobo planner 不支持TCP ToolPoseCriteria")
         self._planner.update_tool_pose_criteria({
-            self.tool_frame: ToolPoseCriteria(),
+            self.tool_frame: (ToolPoseCriteria() if not hold_orientation else
+                ToolPoseCriteria(non_terminal_pose_axes_weight_factor=[
+                    0., 0., 0., scale, scale, scale])),
             self.tcp_frame: ToolPoseCriteria(
                 terminal_pose_axes_weight_factor=[1., 1., 1., 0., 0., 0.],
                 non_terminal_pose_axes_weight_factor=[scale, scale, 0., 0., 0., 0.],
@@ -1591,6 +1595,10 @@ class SynchronousPlanner:
 
     def _attach_failure_evidence(self, result, *, start, goal, target, target_frame,
                                  operation, positions, raw=None):
+        if not result.get("success"):
+            result.setdefault("failure_origin", dict(kind="solver_result", module=__name__,
+                function="SynchronousPlanner._solve", stage=(result.get("failure_detail") or {}).get("stage"),
+                operation=operation))
         options = getattr(self, "diagnostic_options", None)
         if (result.get("success") or getattr(self, "independent_collision_checks", True)
                 or options is None or options.mode != "on_failure"):
@@ -1610,6 +1618,7 @@ class SynchronousPlanner:
 
     def _solve(self, operation, joint_names, positions, target, target_frame, *,
                max_attempts: int = 1, non_terminal_scale: float = 1.0,
+               hold_orientation: bool = False,
                pivot_limits: tuple[float, float] | None = None,
                diagnostic_label: str | None = None):
         if not isinstance(max_attempts, int) or not 1 <= max_attempts <= 5:
@@ -1627,6 +1636,9 @@ class SynchronousPlanner:
             from ..collision import optimizer_mounting_mask
             linear = operation in {"linear_tcp", "pivot_tcp"}
             start_tcp_world = self.fk(joint_names, positions) if linear else None
+            fixed_orientation = bool(hold_orientation and operation == "linear_tcp"
+                and Rotation.from_matrix(start_tcp_world[:3, :3].T @
+                    np.asarray(target)[:3, :3]).magnitude() <= .05)
             start = self._state(joint_names, positions)
             if operation == "pivot_tcp":
                 goal = self._linear_goal(target, target_frame, start_tcp_world, stationary_rotation=True)
@@ -1692,7 +1704,8 @@ class SynchronousPlanner:
                 record_runtime_duration("curobo_initialization", "single_solver_initialization",
                                         phase_timing["solver_initialization_s"], started_at_s=initialization_started)
                 solver_started = time.perf_counter()
-                with self._linear_criteria(non_terminal_scale) if linear else nullcontext():
+                with self._linear_criteria(non_terminal_scale,
+                        hold_orientation=fixed_orientation) if linear else nullcontext():
                     with optimizer_mounting_mask(self._planner.kinematics, self.mounting_contact_policy) if self._validator else nullcontext():
                         cspace_goal = getattr(self, "_cspace_goal_positions", None)
                         if cspace_goal is not None:
@@ -2060,6 +2073,7 @@ class SynchronousPlanner:
         except Exception as error:
             self._raise_gpu_failure(error)
             return dict(success=False, **self.gripper_metadata, status=type(error).__name__, operation=operation, raw_error=traceback.format_exc(),
+                        failure_origin=exception_origin(error),
                         message=str(error), failure_category="input_validation_error" if isinstance(error, ValueError) else "backend_exception",
                         joint_names=self.joint_names, scene_scope=self.scene_scope,
                         scene_snapshot_sha256=self.scene_snapshot_sha256,
@@ -2081,6 +2095,7 @@ class SynchronousPlanner:
 
     def plan_linear_tcp(self, joint_names, positions, target, *, target_frame="world_tcp",
                         max_attempts: int = 1, non_terminal_scale: float = 5.0,
+                        hold_orientation: bool = False,
                         diagnostic_label: str | None = None):
         """规划 TCP 直线段，并在求解阶段强化非终点横向偏差代价。
 
@@ -2090,6 +2105,7 @@ class SynchronousPlanner:
         return self._solve("linear_tcp", joint_names, positions, target, target_frame,
                            max_attempts=max_attempts,
                            non_terminal_scale=non_terminal_scale,
+                           hold_orientation=hold_orientation,
                            diagnostic_label=diagnostic_label)
 
     def _plan_cspace(self, goal, start, *, max_attempts):
@@ -2380,6 +2396,7 @@ class SynchronousPlanner:
             elapsed = time.perf_counter() - started
             return tuple(dict(common, success=False, status=type(error).__name__,
                               message=str(error), raw_error=traceback.format_exc(),
+                              failure_origin=exception_origin(error),
                               failure_category="input_validation_error" if isinstance(error, ValueError) else "backend_exception",
                               duration_s=elapsed / count, batch_total_duration_s=elapsed)
                          for _ in targets)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 from uuid import uuid4
 from xml.etree import ElementTree as ET
@@ -26,6 +27,36 @@ FORMAT = "microwave_perception_setup_v1"
 
 def sha256(path: str | Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _same_recorded_assets(recorded: dict, current: dict) -> bool:
+    """Compare checked assets independent of repo-relative path spelling."""
+    recorded = dict(recorded)
+    current = dict(current)
+    recorded_sources = {
+        str(Path(path).expanduser().resolve()): digest
+        for path, digest in recorded.pop("sources", {}).items()
+    }
+    current_sources = {
+        str(Path(path).expanduser().resolve()): digest
+        for path, digest in current.pop("sources", {}).items()
+    }
+    if recorded_sources != current_sources:
+        return False
+
+    def equivalent(left, right):
+        if isinstance(left, dict) and isinstance(right, dict):
+            return (set(left) == set(right)
+                    and all(equivalent(left[key], right[key]) for key in left))
+        if isinstance(left, list) and isinstance(right, list):
+            return (len(left) == len(right)
+                    and all(equivalent(a, b) for a, b in zip(left, right)))
+        if (isinstance(left, (int, float)) and not isinstance(left, bool)
+                and isinstance(right, (int, float)) and not isinstance(right, bool)):
+            return math.isclose(float(left), float(right), rel_tol=1e-12, abs_tol=1e-12)
+        return left == right
+
+    return equivalent(recorded, current)
 
 
 def save_json(path: Path, value: dict) -> None:
@@ -367,10 +398,14 @@ def load_perception_setup(path: str | Path) -> tuple[Path, dict]:
         if sha256(source) != digest:
             raise ValueError(f"感知或标定输入已改变，需重新准备: {source}")
     current = load_camera_calibration(record["camera"]["path"])
-    if current != record["camera"]:
+    recorded_camera = dict(record["camera"])
+    current_camera = dict(current)
+    recorded_path = Path(recorded_camera.pop("path")).expanduser().resolve()
+    current_path = Path(current_camera.pop("path")).expanduser().resolve()
+    if recorded_path != current_path or current_camera != recorded_camera:
         raise ValueError("感知记录与相机标定不一致")
     # 同一模型的静态变换来自代码内的正式资产，不能在记录里手工替换。
-    if record["assets"] != asset_geometry():
+    if not _same_recorded_assets(record["assets"], asset_geometry()):
         raise ValueError("感知记录与当前任务资产不一致，请重新准备")
     table = validate_pose(record["table"]["table_pose_world"])
     correction = record["microwave_pose_disambiguation"]
@@ -384,4 +419,22 @@ def load_perception_setup(path: str | Path) -> tuple[Path, dict]:
         raise ValueError("把手等价半转不是有效对合变换")
     for value in record["closed_reference_poses_sdk"].values():
         validate_pose(value)
-    return path, record
+    return path, resolve_closed_reference(record, path.parent / "capture")
+
+
+def resolve_closed_reference(record, capture):
+    """真机与离线预览共用同帧初始机身拟合，只修改内存副本。"""
+    from copy import deepcopy
+    from .door_plane import DoorPlaneObserver
+    result = deepcopy(record)
+    reconstruction = result.get("microwave_frame_reconstruction", {})
+    if reconstruction.get("applied"):
+        return result
+    observer = DoorPlaneObserver(result["assets"])
+    pose, diagnostic = observer.reconstruct_closed(
+        result["closed_reference_poses_sdk"][MICROWAVE], capture,
+        result["camera"]["T_sdk_camera"],
+        np.asarray(result["table"]["table_pose_world"])[:3, 2])
+    result["microwave_frame_reconstruction"] = diagnostic
+    result["closed_reference_poses_sdk"][MICROWAVE] = pose.tolist()
+    return result

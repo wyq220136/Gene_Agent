@@ -10,6 +10,7 @@ def main(argv=None):
     import time
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", required=True, help="单次 run、initial_scene、manifest.json 或含唯一 initial_scene 的 tar.gz")
+    parser.add_argument("--planning-scene", help="用本轮 plan-only 重建场景的 JSON 覆盖显示模型/碰撞快照")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8120)
     parser.add_argument("--selection", help="显式指定抓碗 selection.json；默认在 run 内自动发现")
@@ -26,7 +27,10 @@ def main(argv=None):
     from gene_agent.visualization.realworld_pick_debug import load_pick_debug, pick_debug_summary
     from gene_agent.visualization.afford_scene import create_scene_server
     with scene_bundle(args.run, include_run=not args.legacy_view) as bundle:
+        from gene_agent.visualization.realworld_scene import load_planning_scene
         scene, model, data, rgbd, warning = load_observation(bundle)
+        if args.planning_scene:
+            scene, model, data = load_planning_scene(args.planning_scene, scene)
         debug = None if args.no_pick_debug else load_pick_debug(
             args.run, selection=args.selection,
             scene_snapshot_sha256=scene["snapshot"].get("snapshot_sha256"))
@@ -51,7 +55,7 @@ def main(argv=None):
                 print(f"[visual] Viser截图输出：{app.capture_output}；浏览器加载后使用保存截图按钮",flush=True)
             print(f"真机统一回放 Viser: http://{args.host}:{args.port}（只读，无机器人连接/重规划）", flush=True)
             while True:
-                time.sleep(.05)
+                time.sleep(.005)
                 app.tick()
         except KeyboardInterrupt:
             pass

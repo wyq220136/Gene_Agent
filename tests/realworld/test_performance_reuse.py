@@ -10,7 +10,9 @@ from gene_agent.motion.model import (
     JointState, JointTrajectory, MotionRequest, MotionResult, MotionOperation,
     PlanningSceneRef, PoseTarget, CollisionPolicy,
 )
-from gene_agent.realworld.microwave.planning_reuse import reuse_selected_motion, summarize_selection
+from gene_agent.realworld.microwave.planning_reuse import (
+    collision_geometry_identity, reuse_selected_motion, summarize_selection,
+)
 from gene_agent.realworld.state_sampling import RobotStateSampler
 from gene_agent.realworld.runtime import RealWorldRuntime
 from gene_agent.skills.library.pick.pregrasp_search import PregraspRequestCache
@@ -72,6 +74,71 @@ def test_selection_never_reuses_changed_contract(change):
         selected["reuse_process_id"] = -1
     reused, _, _ = reuse_selected_motion(selected, "pregrasp", new, identity=identity, strict_snapshot_sha256=strict)
     assert reused is None
+
+
+def composite_selection():
+    req = replace(request("candidate:approach"), operation=MotionOperation.LINEAR_TCP,
+                  joint_target=None)
+    translated = replace(req, request_id=req.request_id+":translate",
+                         start=replace(req.start, positions_rad=(.1,) * 7))
+    details = {"composition": "strict_pivot_then_contact_linear",
+               "contract_start": req.start.to_dict(), "contract_target": req.target.to_dict(),
+               "segments": [{"phase": "approach_translate", "request": translated.to_dict(),
+                             "result": result(translated).to_dict()}]}
+    selected = selection(req)
+    selected["stage_collision_geometry_sha256"] = {"pregrasp": "strict", "approach": "contact"}
+    selected["plan"]["stages"] = [{"name": "approach", "status": "planned",
+        "request": None, "result": result(req).to_dict(), "details": details}]
+    return selected, req
+
+
+def test_composite_approach_reuses_whole_path_after_pregrasp():
+    selected, old = composite_selection()
+    new = replace(old, request_id="execution", scene=replace(old.scene, revision=31,
+                                                           snapshot_sha256="new_qpos"))
+    reused, composition, reason = reuse_selected_motion(selected, "approach", new,
+        identity="identity", strict_snapshot_sha256="new_qpos",
+        geometry_identities=selected["stage_collision_geometry_sha256"])
+    assert reason == "exact_request_reused"
+    assert reused.trajectory == result(old).trajectory
+    assert reused.request_id == "execution" and reused.duration_s == 0
+    assert composition["contract_start"] == old.start.to_dict()
+
+
+@pytest.mark.parametrize("change", ["start", "target", "geometry", "policy", "seed"])
+def test_composite_approach_does_not_reuse_changed_state_or_geometry(change):
+    selected, req = composite_selection()
+    geometry = dict(selected["stage_collision_geometry_sha256"])
+    if change == "start":
+        req = replace(req, start=replace(req.start, positions_rad=(1e-12,) + (0.,)*6))
+    elif change == "target":
+        pose = np.eye(4); pose[0, 3] = 1e-12
+        req = replace(req, target=PoseTarget("world_tcp", pose))
+    elif change == "geometry":
+        geometry["approach"] = "door_moved"
+    elif change == "policy":
+        req = replace(req, collision_policy=CollisionPolicy("changed"))
+    else:
+        req = replace(req, seed=124)
+    reused, _, _ = reuse_selected_motion(selected, "approach", req,
+        identity="identity", strict_snapshot_sha256="scene", geometry_identities=geometry)
+    assert reused is None
+
+
+def test_collision_geometry_identity_ignores_export_path_and_active_qpos(tmp_path):
+    a = tmp_path / "first.obj"; b = tmp_path / "second.obj"
+    a.write_text("v 0 0 0\n"); b.write_bytes(a.read_bytes())
+    snapshot = {"scene_model": {"mesh": {"door": {"file_path": str(a), "pose": [0,0,0,1,0,0,0]}}},
+                "qpos_snapshot": [0.], "snapshot_sha256": "first"}
+    other = {**snapshot, "qpos_snapshot": [1.], "snapshot_sha256": "second",
+             "scene_model": {"mesh": {"door": {**snapshot["scene_model"]["mesh"]["door"],
+                                                "file_path": str(b)}}}}
+    assert collision_geometry_identity(snapshot) == collision_geometry_identity(other)
+    b.write_text("v 0.1 0 0\n")
+    assert collision_geometry_identity(snapshot) != collision_geometry_identity(other)
+    b.write_bytes(a.read_bytes())
+    other["scene_model"]["mesh"]["door"]["pose"] = [.001,0,0,1,0,0,0]
+    assert collision_geometry_identity(snapshot) != collision_geometry_identity(other)
 
 
 def test_global_dedup_packs_batches_and_preserves_all_ids():
@@ -226,6 +293,45 @@ def test_bowl_stage_reuses_selected_joint_target_through_production_entry(tmp_pa
     assert report["success"]
     assert report["selection_plan_reuse"] == "exact_request_reused"
     assert report["stage"].request.joint_target == old.joint_target
+
+
+@pytest.mark.parametrize("start_offset", [0., .001])
+def test_bowl_stage_reuses_composite_approach_without_solver(tmp_path, monkeypatch, start_offset):
+    from gene_agent.realworld.microwave import pick_planning as module
+    selected, old = composite_selection()
+    selected.update(grasp_prefix_planned=True, selected_candidate_id="candidate")
+    scene = {"snapshot": {"snapshot_sha256": "new_qpos"},
+             "provenance": {"source_frame_number": 2}}
+    snapshot = {"snapshot_sha256": "new_qpos", "kind": "strict"}
+    monkeypatch.setattr(module, "_check_anchor", lambda *a, **k: (.04, {}))
+    monkeypatch.setattr(module, "build_observed_bowl_grasp_stage_snapshots",
+                        lambda *a, **k: (snapshot, {**snapshot, "kind": "contact"}))
+    monkeypatch.setattr(module, "_planning_reuse_identity", lambda *a: "identity")
+    from gene_agent.realworld.microwave import planning_reuse
+    monkeypatch.setattr(planning_reuse, "collision_geometry_identity", lambda s: s["kind"])
+    class Planner:
+        def plan(self, req): pytest.fail("已通过的组合接近不应再次进入求解器")
+    monkeypatch.setattr(module, "prepare_plan_only_context", lambda *a, **k: {
+        "start": replace(old.start, positions_rad=(start_offset,) * 7),
+        "scene": replace(old.scene, revision=31, snapshot_sha256="new_qpos"),
+        "planner": Planner(), "planner_cache_hit": True, "planner_setup_duration_s": 0.})
+    report = module.plan_observed_bowl_motion_stage(scene, selected, stage_name="approach",
+        planner_pool=object(), output_dir=tmp_path, max_bowl_translation_m=.005,
+        max_bowl_rotation_rad=.02, max_gripper_width_error_m=.002, max_start_error_rad=.02)
+    assert report["success"] and report["selection_plan_reuse"] == (
+        "exact_request_reused" if start_offset == 0. else "start_tolerance_request_reused")
+    assert report["stage"].result.trajectory == result(old).trajectory
+    assert report["stage"].request.start == old.start
+    assert report["stage"].details["approach_composition"]["contract_start"] == old.start.to_dict()
+    assert report["stage"].result.metrics["request_reuse"]["observed_start_error_rad"] == start_offset
+
+
+def test_selected_path_start_tolerance_does_not_cover_large_deviation():
+    old = request()
+    new = replace(old, start=replace(old.start, positions_rad=(.021,) * 7))
+    reused, _, reason = reuse_selected_motion(selection(old), "pregrasp", new,
+        identity="identity", strict_snapshot_sha256="scene", max_start_error_rad=.02)
+    assert reused is None and reason == "exact_request_changed"
 
 
 def test_checked_path_cache_keeps_geometry_result_and_rechecks_changed_request():

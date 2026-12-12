@@ -48,7 +48,8 @@ class DoorPlaneObserver:
         self.handle = SimpleNamespace(pose=mesh_joint @ _origin(handle),
                                       local_vertices=signs * handle_size / 2)
 
-    def correct(self, pose_sdk, capture, T_sdk_camera):
+    def measure(self, pose_sdk, capture, T_sdk_camera):
+        """拟合绝对门板法向；初始柜体估计不以把手注册 yaw 为真值。"""
         pose = np.asarray(pose_sdk)
         diagnostic = {'method': 'AffordToolAct_door_roi_ransac_yaw', 'applied': False,
                       'raw_pose_sdk': pose.tolist(), 'position_modified': False}
@@ -85,22 +86,36 @@ class DoorPlaneObserver:
         expected = pose[:3, :3] @ self.door.pose[:3, 2]
         if expected @ normal < 0:
             normal = -normal
+            offset = -offset
         diagnostic.update(normal_sdk=normal.tolist(), yaw_correction_deg=yaw_deg,
+                          plane_offset_m=float(offset),
                           inlier_fraction=fraction, rmse_m=rmse,
-                          max_yaw_correction_deg=15., corrected_pose_sdk=corrected.tolist())
-        if fraction < .6 or rmse > .006 or abs(normal[2]) > .35 or abs(yaw_deg) > 15.:
+                          corrected_pose_sdk=corrected.tolist())
+        if fraction < .6 or rmse > .006 or abs(normal[2]) > .35:
             return pose.copy(), {**diagnostic, 'reason': 'plane_quality_or_correction_out_of_bounds'}
-        return corrected, {**diagnostic, 'applied': True, 'reason': 'bounded_door_plane_yaw'}
+        return corrected, {**diagnostic, 'applied': True, 'reason': 'measured_door_plane'}
+
+    def correct(self, pose_sdk, capture, T_sdk_camera):
+        """运行时跟踪仍只接受原有 15° 有界增量，不能替代初始绝对拟合。"""
+        corrected, diagnostic = self.measure(pose_sdk, capture, T_sdk_camera)
+        diagnostic['max_yaw_correction_deg'] = 15.
+        if not diagnostic['applied']:
+            return corrected, diagnostic
+        if abs(diagnostic['yaw_correction_deg']) > 15.:
+            return np.array(pose_sdk, copy=True), {
+                **diagnostic, 'applied': False,
+                'reason': 'plane_quality_or_correction_out_of_bounds'}
+        return corrected, {**diagnostic, 'reason': 'bounded_door_plane_yaw'}
 
     def reconstruct_closed(self, pose_sdk, capture, T_sdk_camera, up_sdk):
-        """准备阶段重建闭门机身；不改变原有平面采纳门限，辅助失败不退出。"""
+        """由闭门点云建立初始机身；保留平面质量门限，辅助失败不退出。"""
         pose = np.array(pose_sdk, dtype=float, copy=True)
         diagnostic = {
             "method": "closed_door_plane_table_up_and_handle_center",
             "applied": False, "fallback": "original_registered_reference",
         }
         try:
-            _, plane = self.correct(pose, capture, T_sdk_camera)
+            _, plane = self.measure(pose, capture, T_sdk_camera)
             diagnostic["door_plane"] = plane
             if not plane["applied"]:
                 return pose, {**diagnostic, "reason": plane.get("reason", "plane_not_applied")}

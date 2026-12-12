@@ -57,6 +57,83 @@ def stage_for(world, *, offset=.001, start_offset=0., backend="curobo"):
     return SkillStage("test", "planned", request.target, request, result)
 
 
+@pytest.mark.parametrize("checkpoint,fail_second", [(None, False), (45., False), (45., True)])
+def test_door_preview_consumes_only_planned_checkpoint_segment(
+        observed_scene, tmp_path, monkeypatch, checkpoint, fail_second):
+    from gene_agent.realworld.microwave import door_macro, door_planning
+    from gene_agent.realworld.microwave.door_push_chain import push_checkpoint_phase
+    from gene_agent.realworld.microwave.plan_only_world import PlanningFailed
+    from gene_agent.skills.library.door.sequence import DoorPhase
+
+    phases = [DoorPhase(f"push_open/{i:02d}_{name}", "push_open", name, np.eye(4),
+        np.deg2rad(angle), .04, "linear_tcp", "door_contact")
+        for i, (name, angle) in enumerate([
+            ("pre_contact", 0.), ("contact", 0.), ("push_01", 30.),
+            ("push_02", 35.), ("push_03", 40.), ("push_04", 45.),
+            ("push_05", 65.), ("push_06", 85.)])]
+    phases.append(DoorPhase("push_open/08_release", "push_open", "release", np.eye(4),
+        np.deg2rad(85.), .08, "gripper", "door_contact"))
+    targets = {"phases": tuple(phases), "resolved_config": {
+        "push_open_checkpoint_deg": checkpoint}}
+    config = tmp_path / "door.json"
+    config.write_text("{}", encoding="utf-8")
+    w = PlanOnlyWorld(observed_scene, tmp_path / "preview", max_start_error_rad=.03)
+    starts, directories, saved_stages = [], [], {}
+    monkeypatch.setattr(door_planning, "observed_door_sequence", lambda *a, **k: ("push_open",))
+    monkeypatch.setattr(door_planning, "build_observed_door_skill_targets", lambda *a, **k: targets)
+    monkeypatch.setattr(door_planning, "load_planned_door_skill_stage", saved_stages.__getitem__)
+
+    def plan(scene, current, index, *, output_dir, **kwargs):
+        starts.append((index, scene["provenance"]["door_angle_rad"],
+                       scene["snapshot"]["qpos_snapshot"]))
+        directories.append(output_dir)
+        if fail_second and len(starts) == 2:
+            return {"success": False, "failure_category": "native_second_segment_failure",
+                    "failure_phase": phases[index].phase_id}
+        # 替代求解器，按生产宏的检查点边界生成轨迹；验证真正的预测状态交接。
+        shadow = PlanOnlyWorld(observed_scene, output_dir / "shadow", max_start_error_rad=.03)
+        shadow.data.qpos[:] = scene["snapshot"]["qpos_snapshot"]
+        shadow.forward()
+        end = push_checkpoint_phase(current, index)
+        plans = {}
+        for phase in current["phases"][index:]:
+            if phase.motion_kind == "gripper":
+                shadow.event(phase.phase_id, width=phase.gripper_width_m)
+            else:
+                stage = stage_for(shadow)
+                ref = str(output_dir / phase.phase_id)
+                saved_stages[ref] = stage
+                plans[phase.phase_id] = {"skill_stage_ref": ref,
+                    "stage_collision_snapshot_ref": shadow.collision_ref(
+                        stage.request.scene.snapshot_sha256)}
+                shadow.motion(phase.phase_id, stage,
+                    articulation=("microwave_door_joint", phase.door_angle_rad)
+                    if phase.name.startswith("push_") else None)
+            if end is not None and phase.phase_id == end.phase_id:
+                break
+        return {"success": True, "targets": current, "plans": plans}
+
+    monkeypatch.setattr(door_macro, "plan_door_macro", plan)
+    preview = TaskPreview(w, object(), {"door": {
+        "config_path": str(config), "max_door_angle_error_rad": .1}})
+    spec = SimpleNamespace(name="open_door_first", door_part="open")
+    if fail_second:
+        with pytest.raises(PlanningFailed, match="push_open/06_push_05"):
+            preview.plan_door(spec, tmp_path / "door")
+    else:
+        preview.plan_door(spec, tmp_path / "door")
+    assert [row[0] for row in starts] == ([0] if checkpoint is None else [0, 6])
+    assert len(set(directories)) == len(directories)
+    if checkpoint is not None:
+        assert starts[1][1] == pytest.approx(np.deg2rad(45.))
+        np.testing.assert_allclose(starts[1][2], w.stages[5]["planned_replay_samples"][-1]["qpos"])
+    consumed = phases[:6] if fail_second else phases
+    assert [row["name"] for row in w.stages] == [
+        "open_door_first/" + phase.phase_id for phase in consumed]
+    assert w.scene()["provenance"]["door_angle_rad"] == pytest.approx(
+        np.deg2rad(45. if fail_second else 85.))
+
+
 def test_prediction_does_not_retimestamp_or_move_other_arm(observed_scene, tmp_path):
     original = deepcopy(observed_scene)
     w = PlanOnlyWorld(observed_scene, tmp_path/"plan", max_start_error_rad=.03)
@@ -73,6 +150,92 @@ def test_prediction_does_not_retimestamp_or_move_other_arm(observed_scene, tmp_p
     assert scene["provenance"]["prediction_step"] == 3
     assert scene["provenance"]["physics_stepped"] is False
     assert scene["snapshot"]["snapshot_sha256"] != original["snapshot"]["snapshot_sha256"]
+
+
+def test_replay_is_published_after_each_committed_stage(observed_scene, tmp_path):
+    output = tmp_path / "plan"
+    w = PlanOnlyWorld(observed_scene, output, max_start_error_rad=.03)
+    replay_path = output / "plan_preview.json"
+    assert not replay_path.exists()
+
+    w.event("open", width=.08)
+    first = json.loads(replay_path.read_text(encoding="utf-8"))
+    assert [stage["name"] for stage in first["stages"]] == ["open"]
+
+    w.motion("move", stage_for(w))
+    second = json.loads(replay_path.read_text(encoding="utf-8"))
+    assert [stage["name"] for stage in second["stages"]] == ["open", "move"]
+
+
+def test_viser_replays_door_bowl_attachment_release_and_reverse_seek(observed_scene, tmp_path):
+    import mujoco
+    from gene_agent.visualization.realworld_pick_debug import _load_trajectories
+    from gene_agent.visualization.realworld_dashboard import RealworldDashboard
+
+    output = tmp_path / "plan"
+    w = PlanOnlyWorld(observed_scene, output, max_start_error_rad=.03)
+    initial_bowl = w.pose("bowl").copy()
+    initial_door = w.pose("microwave_door").copy()
+    w.motion("open_door/pull", stage_for(w, offset=.02),
+             articulation=("microwave_door_joint", .7))
+    w.event("pick/close", width=.02)
+    w.event("pick/attach", attach=True)
+    hold = w.attachment.copy()
+    w.motion("pick/lift", stage_for(w, offset=.1))
+    held_bowl = w.pose("bowl").copy()
+    assert np.linalg.norm(held_bowl[:3, 3] - initial_bowl[:3, 3]) > .001
+    w.event("place/release", width=.08, attach=False)
+    w.motion("place/retreat", stage_for(w, offset=.1))
+
+    # 同一 run 的候选/宏预检也会保存轨迹；它们没有提交给世界状态链，
+    # 即使与正式轨迹不同，也不能混入后续回放并将物体恢复到初态。
+    candidate = stage_for(w, offset=.03).to_dict()
+    (output / "selection.json").write_text(json.dumps({"stages": [candidate]}))
+    precheck = output / "precheck"
+    precheck.mkdir()
+    (precheck / "plan_preview.json").write_text(json.dumps({
+        "source_format": "microwave_plan_only", "stages": [w.stages[0]]}))
+    rows = _load_trajectories(output, output / "_viewer_index", {})
+    # 臂关节不变的闭爪、附着和释放事件必须保留，运动阶段不能退化为原始臂轨迹。
+    assert [row["label"] for row in rows] == [stage["name"] for stage in w.stages]
+    data = mujoco.MjData(w.model)
+    rendered = []
+    app = SimpleNamespace(model=w.model, data=data, base_qpos=np.array(
+        observed_scene["snapshot"]["qpos_snapshot"]),
+        plan=SimpleNamespace(value="000 · replay"), plan_frame=SimpleNamespace(value=0),
+        plan_play=SimpleNamespace(), plan_info=SimpleNamespace(), previous_path=0,
+        static=SimpleNamespace(geometry=SimpleNamespace(
+            update_visuals=lambda state: rendered.append(state.qpos.copy()),
+            set_robot_spheres_visible=lambda _: None)))
+    for index in (0, 1, 2, 3, 4, 5, 3, 0):
+        row = dict(rows[index], entry_kind="trajectory")
+        app._selected_plan = lambda: row
+        app.plan_frame.value = len(row["positions_rad"])-1
+        RealworldDashboard._planning(app)
+        np.testing.assert_allclose(rendered[-1], w.stages[index]["planned_replay_samples"][-1]["qpos"])
+        if index == 0:
+            assert data.qpos[w.model.joint("microwave_door_joint").qposadr[0]] == .7
+            assert not np.allclose(data.body("microwave_door").xmat.reshape(3, 3), initial_door[:3, :3])
+            np.testing.assert_allclose(data.body("bowl").xpos, initial_bowl[:3, 3])
+        if index == 3:
+            tcp = data.site(w.robot["tcp_sites"][w.group])
+            pose = np.eye(4)
+            pose[:3, :3], pose[:3, 3] = tcp.xmat.reshape(3, 3), tcp.xpos
+            np.testing.assert_allclose(data.body("bowl").xpos, (pose @ hold)[:3, 3])
+        if index == 5:
+            np.testing.assert_allclose(data.body("bowl").xpos, held_bowl[:3, 3])
+    assert "未模拟重力" in app.plan_info.content
+
+
+def test_live_preview_does_not_play_uncommitted_candidate_before_first_motion(tmp_path):
+    from gene_agent.visualization.realworld_pick_debug import _load_trajectories
+
+    (tmp_path / "plan_preview.json").write_text(json.dumps({
+        "source_format": "microwave_plan_only", "stages": []}))
+    (tmp_path / "selection.json").write_text(json.dumps({"trajectory": {
+        "joint_names": ["right_joint_1"], "times_s": [0., .1],
+        "positions_rad": [[0.], [.1]]}}))
+    assert _load_trajectories(tmp_path, tmp_path / "_viewer_index", {}) == []
 
 
 def test_non_curobo_motion_cannot_advance_shadow(observed_scene, tmp_path):
@@ -142,6 +305,8 @@ def test_full_task_uses_shared_order_and_previous_predicted_end(
     expected = [s.name for s in microwave_task_steps(MicrowaveTaskPolicy(include_knob=knob))]
     assert [n for n,_ in seen] == expected
     assert report["planning_success"] is True
+    assert report["interaction_model"] == "ideal_kinematic"
+    assert report["planning_scope"] == "complete_task"
     assert report["status"] == "planned" and report["task_success"] is None
     assert report["execute"] is False and not report["operation_success"]
     for left, right in zip(report["steps"], report["steps"][1:]):
@@ -152,6 +317,81 @@ def test_full_task_uses_shared_order_and_previous_predicted_end(
     np.testing.assert_allclose(end.qpos, report["predicted_final"]["qpos"])
     with pytest.raises(ValueError, match="实际执行"):
         timeline.select(mode="actual")
+
+
+def test_hold_continues_into_insert_with_ideal_interactions(observed_scene, tmp_path, monkeypatch):
+    from gene_agent.realworld.microwave import insert_planning
+    from gene_agent.realworld.microwave.plan_only_world import (
+        preview_progress_scope, report_preview_progress)
+    w = PlanOnlyWorld(observed_scene, tmp_path / "plan", max_start_error_rad=.03)
+    w.event("pick_bowl/attach", attach=True)
+    w.event("pick_bowl/hold", assumption="理想稳定持碗")
+    hold = w.hold_report("candidate")
+    preview = TaskPreview(w, object(), {"insert": {
+        "max_hold_translation_m": .02, "max_hold_rotation_rad": .2}})
+    preview.pick_report = {**hold, "grasp": hold}
+
+    def prefix(scene, report, *, folder=None, **kwargs):
+        assert report["grasp_success"] is False  # 不依赖真机夹持成功标志。
+        assert predicted_report(scene, report, "hold")
+        assert kwargs["current_hold_check"]["source"] == "planning_assumption"
+        report_preview_progress(candidate_index=0, candidate_count=2,
+                                stage="preplace", stage_status="planning")
+        state = json.loads((w.output / "planning_progress.json").read_text())
+        assert state["candidate_index"] == 0 and state["stage"] == "preplace"
+        # 仅替换求解器返回；正式状态提交、附着和释放仍使用生产实现。
+        return {"success": True, "targets": {}, "preplace_stage": stage_for(w, offset=0.),
+                "insert_stage": stage_for(w, offset=0.)}
+
+    def retreat(scene, targets, released, **kwargs):
+        assert predicted_report(scene, released, "release")
+        assert w.attachment is None
+        return {"success": True, "stage": stage_for(w)}
+
+    monkeypatch.setattr(insert_planning, "plan_observed_bowl_insert_prefix", prefix)
+    monkeypatch.setattr(insert_planning, "plan_observed_bowl_detached_retreat_stage", retreat)
+    with preview_progress_scope(w.update_progress):
+        preview.plan_insert(SimpleNamespace(name="insert_bowl"), tmp_path / "insert")
+    assert w.attachment is None
+    assert [s["name"] for s in w.stages][-7:] == [
+        "insert_bowl/preplace", "insert_bowl/insert", "insert_bowl/release",
+        "insert_bowl/settle", "insert_bowl/retreat_lift", "insert_bowl/retreat_1", "insert_bowl/retreat_2"]
+    released = w.stages[-4]["planned_replay_samples"][-1]["object_poses_world"]["bowl"]
+    np.testing.assert_allclose(w.pose("bowl"), released)
+
+
+def test_interrupted_planning_saves_terminal_status_and_replay(observed_scene, tmp_path, monkeypatch):
+    def interrupted(self, spec, folder):
+        self.world.event("open_door/prefix")
+        raise KeyboardInterrupt()
+    monkeypatch.setattr(TaskPreview, "plan_door", interrupted)
+    output = tmp_path / "interrupted"
+    with pytest.raises(KeyboardInterrupt):
+        plan_microwave_task1(observed_scene, planner_pool=object(), output_dir=output,
+                            subtask_options={"door": {"max_start_error_rad": .03}})
+    report = json.loads((output / "task_result.json").read_text())
+    progress = json.loads((output / "planning_progress.json").read_text())
+    assert report["status"] == progress["status"] == "planning_interrupted"
+    assert report["first_failure"]["code"] == "planning_interrupted"
+    assert report["completed_steps"] == 0
+    assert json.loads((output / "plan_preview.json").read_text())["stages"][0]["name"] == "open_door/prefix"
+
+
+def test_insert_failure_report_supports_ascii_system_locale(tmp_path):
+    import os
+    import subprocess
+    import sys
+    output = tmp_path / "insert_sequence_screen.json"
+    script = (
+        "from gene_agent.realworld.microwave.strategy_planning import write_report\n"
+        "import sys\n"
+        "write_report(sys.argv[1], {'message': '\\u653e\\u5165\\u89c4\\u5212\\u5931\\u8d25'})\n"
+    )
+    result = subprocess.run([sys.executable, "-c", script, str(output)],
+        env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"},
+        capture_output=True)
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert json.loads(output.read_text(encoding="utf-8"))["message"] == "放入规划失败"
 
 
 def test_failure_keeps_prefix_and_does_not_enter_later_steps(
@@ -175,6 +415,39 @@ def test_failure_keeps_prefix_and_does_not_enter_later_steps(
                                report["predicted_final"]["qpos"])
 
 
+def test_failed_motion_keeps_backend_stage_and_source_in_task_result(
+        observed_scene, tmp_path, monkeypatch):
+    from gene_agent.motion.model import MotionFailure, MotionFailureKind
+    origin = dict(kind="solver_result", module="gene_agent.motion.curobo.core",
+                  function="SynchronousPlanner._solve", operation="pivot_tcp")
+    failed = MotionResult("align", MotionOperation.PIVOT_TCP, False,
+        backend="curobo", planner_mode="development", duration_s=0.,
+        failure=MotionFailure(MotionFailureKind.CONSTRAINT_VIOLATION,
+            "旋转 TCP 轨迹超出活动范围", backend_status="pivot_path_rejected",
+            details=dict(failure_origin=origin, positions_rad=[[0.], [.2]])))
+    stage = SkillStage("approach", "failed", result=failed)
+    calls = []
+    def plan(self, spec, folder):
+        calls.append(spec.name)
+        self.motion(spec.name+"/approach", dict(success=False, stage=stage,
+            stage_name="approach", lift_stage=stage))
+    monkeypatch.setattr(TaskPreview, "plan_door", plan)
+    report = plan_microwave_task1(observed_scene, planner_pool=object(),
+        output_dir=tmp_path/"preview", subtask_options={"door":{"max_start_error_rad":.03}})
+    failure = report["first_failure"]
+    assert calls == ["open_door_first"]
+    assert not report["planning_success"] and report["completed_steps"] == 0
+    assert failure["code"] == "constraint_violation"
+    assert failure["failure_origin"] == origin
+    assert failure["propagation_origin"]["function"] == "motion"
+    assert failure["phase_id"] == "open_door_first/approach"
+    assert failure["details"]["stage"] == stage.to_dict()
+    assert "lift_stage" not in failure["details"]
+    saved = json.loads((tmp_path/"preview/task_result.json").read_text())
+    assert saved["first_failure"]["failure_origin"] == origin
+    assert "旋转 TCP" in saved["first_failure"]["message"]
+
+
 def test_read_only_connection_does_not_configure_gripper():
     from gene_agent.realworld.devices.arms.realman.connection import connect_realman
     class SDK:
@@ -195,6 +468,57 @@ def test_cli_rejects_execute_and_plan_only():
         main(["--perception","unused","--left-ip","127.0.0.1","--right-ip","127.0.0.2",
               "--subtask","all","--plan-only","--execute","--yes"])
     assert error.value.code == 2
+
+
+def test_viser_preview_launches_following_read_only_viewer(tmp_path, monkeypatch):
+    from tools.run import run_microwave_task1_realworld as cli
+    calls = []
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda command, **kwargs:
+        (calls.append((command, kwargs)) or SimpleNamespace(pid=4321)))
+    record = cli._start_plan_viser(tmp_path, {"scene": "predicted"},
+                                   host="127.0.0.1", port=8137)
+    assert record["pid"] == 4321
+    assert record["url"] == "http://127.0.0.1:8137"
+    assert "--follow" in calls[0][0]
+    assert "--planning-scene" in calls[0][0]
+    assert (tmp_path / "viser_planning_scene.json").is_file()
+    assert calls[0][1]["stdin"] is cli.subprocess.DEVNULL
+    saved = json.loads((tmp_path / "viser_plan_preview.json").read_text())
+    assert saved["read_only"] is True
+
+
+def test_pure_visual_preview_bypasses_runtime_configuration_and_robot_ips(
+        tmp_path, monkeypatch):
+    from tools.run import run_microwave_task1_realworld as cli
+    calls = []
+    monkeypatch.setattr(cli, "runtime_configuration", lambda **kwargs:
+                        pytest.fail("pure visual mode must not build hardware configuration"))
+    monkeypatch.setattr(cli, "run_perception_visual_preview", lambda *args, **kwargs:
+                        (calls.append((args, kwargs)) or {
+                            "status": "planned", "planning_success": True,
+                        }))
+    code = cli.main(["--perception", "saved_perception", "--subtask", "all",
+                     "--viser-preview", "--output", str(tmp_path / "visual")])
+    assert code == 0
+    assert len(calls) == 1
+    assert calls[0][0][0] == "saved_perception"
+    assert calls[0][1]["include_knob"] is False
+
+
+def test_viewer_loads_planning_model_alongside_same_observation_cloud(
+        observed_scene, tmp_path):
+    from gene_agent.visualization.realworld_scene import load_planning_scene
+    path = tmp_path / "planning_scene.json"
+    path.write_text(json.dumps(observed_scene))
+    scene, model, data = load_planning_scene(path, observed_scene)
+    assert scene["snapshot"]["snapshot_sha256"] == observed_scene["snapshot"]["snapshot_sha256"]
+    assert model.nq == len(observed_scene["snapshot"]["qpos_snapshot"])
+    np.testing.assert_allclose(data.qpos, observed_scene["snapshot"]["qpos_snapshot"])
+    mismatched = deepcopy(observed_scene)
+    mismatched["provenance"]["source_frame_number"] += 1
+    path.write_text(json.dumps(mismatched))
+    with pytest.raises(ValueError, match="感知帧/活动臂"):
+        load_planning_scene(path, observed_scene)
 
 
 def test_live_entry_reads_once_and_never_constructs_runtime(observed_scene, tmp_path, monkeypatch):
@@ -227,7 +551,7 @@ def test_live_entry_reads_once_and_never_constructs_runtime(observed_scene, tmp_
     monkeypatch.setattr("gene_agent.realworld.microwave.plan_only.plan_microwave_task1", plan)
     monkeypatch.setattr("gene_agent.realworld.runtime.RealWorldRuntime",
                         lambda *a,**k:pytest.fail("plan_only cannot construct hardware runtime"))
-    monkeypatch.setattr(cli,"run_observed_microwave_task1",
+    monkeypatch.setattr("gene_agent.realworld.microwave.task.run_observed_microwave_task1",
                         lambda **k:pytest.fail("plan_only cannot enter hardware task"))
     result=cli.run_site(config, subtask="all", output_dir=tmp_path/"live_preview",
                         execute=False, plan_only=True)

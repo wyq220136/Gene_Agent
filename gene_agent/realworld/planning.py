@@ -103,7 +103,7 @@ def prepare_plan_only_context(
     diagnostic_options = {} if recording is None else dict(recording.options)
     diagnostic_options.setdefault("max_solver_calls", 2)
     lease.planner.diagnostic_options = (DiagnosticOptions(**diagnostic_options) if recording is not None
-                                        else DiagnosticOptions(mode="off"))
+                                        else DiagnosticOptions(mode="on_failure", max_solver_calls=0))
     planner = CuroboPlannerAdapter(
         lease.planner, group=group, scene_revision=scene.revision,
     )

@@ -211,11 +211,10 @@ def plan_observed_bowl_insert_linear(
     max_hold_translation_m: float, max_hold_rotation_rad: float,
     seed: int = 123, scene_revision: int = 12,
 ) -> dict:
-    """复用旧版 place 普通路径筛选和 TCP 直线动作，但以实测关节为起点。
+    """以实测关节为起点，复用或规划非强制直线的持碗 insert 轨迹。
 
-    场景 world 在该段按旧策略停用；规划报告会列出停用障碍。
-    是否允许真实机器人执行这段仍须外部现场安全检查，plan-only
-    成功绝不等于 Bowl 已放入或轨迹对周围物体安全。
+    保留函数名以兼容现有调用；筛选与现场阶段均使用普通 PLAN 合同，
+    附着碗、全场景碰撞及原有目标精度不变。plan-only 不代表物理放入成功。
     """
     limits = (max_microwave_translation_m, max_microwave_rotation_rad,
               max_hold_translation_m, max_hold_rotation_rad)
@@ -258,7 +257,7 @@ def plan_observed_bowl_insert_linear(
     planned = plan_stage(attachment, "insert", initial_targets["keyposes_world_tcp"]["insert"],
         planner_pool=planner_pool, output=output, seed=seed,
         spheres=attachment["spheres_tool_m"],
-        tcp_bowl=current["T_tcp_bowl_from_actual_hold"], linear=True,
+        tcp_bowl=current["T_tcp_bowl_from_actual_hold"], linear=False,
         preferred=(initial_targets.get("screened_held_trajectories") or {}).get("insert"))
     return {**planned, "microwave_anchor_error_m_rad": microwave_delta,
             "hold_relation_error_m_rad": hold_delta}
@@ -326,7 +325,8 @@ def plan_observed_bowl_detached_retreat_stage(
 
     from .strategy_planning import (plan_stage, plan_sequence, frozen_geometry,
         strategy_settings, RETREAT_FRACTIONS, write_report)
-    from gene_agent.tasks.policies.microwave_task.operations.transfer_scene import raise_retreat_for_released_pad_clearance
+    from gene_agent.tasks.policies.microwave_task.operations.transfer_scene import (
+        horizontal_insert_direction, raise_retreat_for_released_pad_clearance)
     settings = strategy_settings()
     if stage_name == "retreat_lift":
         frozen = frozen_geometry(collision_scene); candidates = []
@@ -335,7 +335,7 @@ def plan_observed_bowl_detached_retreat_stage(
         for fraction in RETREAT_FRACTIONS:
             poses, evidence = raise_retreat_for_released_pad_clearance(
                 frozen.model, frozen.data, frozen.robot_metadata, nominal,
-                T_world_microwave[:3, 1],
+                horizontal_insert_direction(T_world_microwave),
                 clearance_margin_m=settings["retreat_clearance_margin_m"],
                 minimum_lift_m=settings["retreat_minimum_lift_m"], outward_fraction=fraction)
             screen = plan_sequence(collision_scene, [(n, poses[n]) for n in

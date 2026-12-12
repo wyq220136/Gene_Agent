@@ -89,6 +89,35 @@ def test_shared_producer_is_compatible_without_changing_trajectory(observed_scen
     assert prepare_approach_preview(parent)[0].to_dict() == parent.to_dict()
 
 
+@pytest.mark.parametrize('pivot', [False, True])
+def test_reused_composite_keeps_preview_and_collision_references(observed_scene, tmp_path, pivot):
+    import os
+    from gene_agent.realworld.microwave.planning_reuse import reuse_selected_motion
+    world = PlanOnlyWorld(observed_scene, tmp_path/'preview', max_start_error_rad=.02)
+    original = composite_for(world, pivot=pivot)
+    source = deepcopy(original.to_dict())
+    composition = original.details['approach_composition']
+    strict_hash = composition['segments'][0]['request']['scene']['snapshot_sha256']
+    selection = {'reuse_process_id': os.getpid(), 'planning_reuse_identity': 'same',
+        'stage_collision_snapshot_sha256': {'pregrasp': strict_hash},
+        'stage_collision_geometry_sha256': {'pregrasp': 'strict', 'approach': 'contact'},
+        'plan': {'stages': [{**original.to_dict(), 'request': None, 'details': composition}]}}
+    request = replace(original.request, request_id='current:approach',
+                      scene=replace(original.request.scene, revision=31))
+    result, details, reason = reuse_selected_motion(selection, 'approach', request,
+        identity='same', strict_snapshot_sha256=strict_hash,
+        geometry_identities=selection['stage_collision_geometry_sha256'])
+    assert reason == 'exact_request_reused'
+    stage = replace(original, request=request, result=result,
+                    details={'approach_composition': details})
+    _, leaves = prepare_approach_preview(stage)
+    assert all(leaf.result.metrics['request_reuse']['backend_evaluated'] is False for leaf in leaves)
+    assert result.trajectory == original.result.trajectory
+    assert original.to_dict() == source
+    world.motion('pick/approach', stage)
+    assert len(world.stages) == len(leaves)
+
+
 @pytest.mark.parametrize('damage', ['backend', 'child_id', 'parent_id', 'operation',
                                   'phase_order', 'missing_segments', 'positions', 'times', 'scene',
                                   'junction_start', 'junction_first_point'])

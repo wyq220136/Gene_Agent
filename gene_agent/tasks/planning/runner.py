@@ -48,12 +48,13 @@ def write(path,value):
 
 
 class VisualPlanningRun:
-    def __init__(self,task,source,output,*,skill=None,seed=123,randomize=False,tilt=-20.,collision_mode="full"):
+    def __init__(self,task,source,output,*,skill=None,seed=123,randomize=False,tilt=-20.,collision_mode="full",
+                 include_knob=True):
         if collision_mode not in {'full','robot_only'}:raise ValueError('未知碰撞模式')
         self.collision_mode=collision_mode
         self.output=Path(output).resolve();self.output.mkdir(parents=True,exist_ok=False)
         self.inputs=load_visual_inputs(task,source,self.output/'inputs',seed=seed,randomize=randomize)
-        self.task=task;self.skill=skill;self.tilt=tilt;self.seed=seed
+        self.task=task;self.skill=skill;self.tilt=tilt;self.seed=seed;self.include_knob=bool(include_knob)
         self.pool=CuroboPlannerPool(planner_factory=SynchronousPlanner,max_entries=4)
         self.q={g:r.start_positions_rad.copy() for g,r in self.inputs.robots.items()}
         self.width={g:r.home_width_m for g,r in self.inputs.robots.items()}
@@ -65,6 +66,7 @@ class VisualPlanningRun:
             environment_collision_enabled=collision_mode=='full',planning_attachment_enabled=False,
             attachment_collision_limitation='本纯视觉适配器只预测附着，不生成持物碰撞球',
             self_collision_check=True,selection=skill or 'task',source=str(Path(source).resolve()),
+            include_knob=self.include_knob,
             seed=seed,stages=[],initial_assumptions=[],checks=[],knowledge=[],failure_stage=None,
             started_at=time.time(),predicted_cube_motion=False)
         self.initial=self.state()
@@ -344,6 +346,8 @@ class VisualPlanningRun:
             if self.skill and self.skill not in SKILLS[self.task]:raise ValueError('该任务不支持所选 Skill')
             sequence=([self.skill] if self.skill else ['pick_brush','sweep_cube'] if self.task=='sweep'
                       else ['open_door','pick_bowl','insert_bowl','close_door','rotate_knob','open_door','extract_bowl','place_bowl','close_door'])
+            if self.task=='microwave' and not self.include_knob:
+                sequence=[name for name in sequence if name!='rotate_knob']
             methods={'pick_brush':lambda:self.pick('brush'),'sweep_cube':self.sweep,'pick_bowl':lambda:self.pick('bowl'),
                 'open_door':self.door,'close_door':lambda:self.door(True),'rotate_knob':self.knob,
                 'insert_bowl':self.transfer,'extract_bowl':lambda:self.transfer(True),'place_bowl':self.place}

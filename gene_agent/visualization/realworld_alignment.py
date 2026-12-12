@@ -135,6 +135,10 @@ def load_inputs(*, run=None, perception=None, camera_params=None):
         mesh_file=resolve(setup['meshes'][BOWL])
         calibration=setup['camera']
         pose_source='recorded_raw_camera_pose'
+        synthetic_original=(provenance.get('synthetic_placement_original_world') or {})
+        synthetic_target=(provenance.get('synthetic_placement_world') or {})
+        bowl_mask_file=(resolve(source['bowl_mask'])
+                        if source.get('bowl_mask') in mapping else None)
     else:
         directory=Path(perception).resolve()
         setup_path=directory/'perception_setup.json'
@@ -183,6 +187,18 @@ def load_inputs(*, run=None, perception=None, camera_params=None):
     v,u=np.indices(depth.shape)
     cloud=np.stack(((u-K[0,2])*depth/K[0,0],(v-K[1,2])*depth/K[1,1],depth),axis=-1)
     valid=np.isfinite(depth)&(depth>.1)&(depth<3.)
+    if run and synthetic_original and synthetic_target and bowl_mask_file is not None:
+        from PIL import Image
+        mask=np.asarray(Image.open(bowl_mask_file).convert('L'))>0
+        if mask.shape!=valid.shape or not mask.any():
+            raise ValueError('合成摆位回放需要与冻结帧同尺寸的有效碗 mask')
+        T_sdk_camera=np.asarray(calibration['T_sdk_camera'],float)
+        T_camera_sdk=np.linalg.inv(T_sdk_camera)
+        measured_bowl=np.asarray(synthetic_original['bowl'],float)
+        target_bowl=np.asarray(synthetic_target['bowl'],float)
+        delta=T_camera_bowl_world@target_bowl@np.linalg.inv(measured_bowl)@T_sdk_camera
+        selected=mask&valid
+        cloud[selected]=cloud[selected]@delta[:3,:3].T+delta[:3,3]
     if valid.sum()<100:raise ValueError('有效深度不足，不能据此判断标定或桌面')
     return dict(rgb=rgb,depth=depth,cloud=cloud,valid=valid,K=K,
         T_sdk_camera=np.asarray(calibration['T_sdk_camera'],float),T_camera_bowl=camera_pose,

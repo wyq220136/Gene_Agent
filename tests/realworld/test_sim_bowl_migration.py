@@ -6,21 +6,21 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 from test_strategy_alignment import scene
-from test_bowl_realworld_candidates import _scene, FAILURE_BOWL_POSES
 
 from gene_agent.realworld.microwave import extract_planning, place_planning, strategy_planning
-from gene_agent.realworld.microwave.bowl_candidates import observed_bowl_candidates
+from gene_agent.realworld.microwave.bowl_candidates import observed_bowl_candidate_banks
 from gene_agent.realworld.scene import observed_tcp_pose
 
 
-def test_shoulder_bank_preserves_calibrated_depth_width_and_adds_distinct_directions():
-    bowl = np.array(FAILURE_BOWL_POSES[1])
-    primary, first = observed_bowl_candidates(_scene(), bowl, pose_source="recorded")
-    backup, other = observed_bowl_candidates(_scene(), bowl, pose_source="recorded", shoulder_world=[0., 0., 0.])
-    assert len(primary) == len(backup) == 160
+def test_shoulder_bank_preserves_contact_parameters_and_adds_distinct_directions(scene):
+    bowl = np.asarray(scene["provenance"]["aligned_object_poses_world"]["Bowl/Bowl_0"])
+    banks, _ = observed_bowl_candidate_banks(scene, bowl, pose_source="recorded")
+    assert [name for name, _ in banks] == ["object_grid", "shoulder_grid", "opposite_rim"]
+    primary, backup = banks[0][1], banks[1][1]
+    assert len(primary) == 48 and len(backup) in (48, 49)
     assert {c["candidate_id"] for c in primary}.isdisjoint(c["candidate_id"] for c in backup)
-    for k in ("depths_m", "tip_y_rad", "table_clearance_m", "pregrasp_opening_width_m"):
-        assert first[k] == other[k]
+    for k in ("depth_m", "radial_offset_m", "tilt_pivot_tcp_m", "tcp_world_offset_m"):
+        assert primary[0]["parameters"][k] == backup[0]["parameters"][k]
     old = np.asarray([c["T_world_tcp"] for c in primary])
     for item in backup:
         assert np.min(np.max(np.abs(old - item["T_world_tcp"]), axis=(1, 2))) > 1e-8
@@ -53,6 +53,106 @@ class Stage:
 
     def to_dict(self):
         return {"name": self.name, "status": self.status}
+
+
+@pytest.mark.parametrize("tilt_deg", [0., .56, -1.2])
+def test_insert_direction_is_horizontal_without_rotating_collision_scene(scene, monkeypatch, tilt_deg):
+    from gene_agent.tasks.policies.microwave_task.operations import transfer_scene as geometry
+    frozen = strategy_planning.frozen_geometry(scene)
+    body = frozen.model.body("microwave")
+    rotation = Rotation.from_euler("zyx", [37., tilt_deg / 2, tilt_deg], degrees=True)
+    body.quat[:] = rotation.as_quat()[[3, 0, 1, 2]]
+    mujoco.mj_forward(frozen.model, frozen.data)
+    cabinet_rotation = frozen.data.body("microwave").xmat.reshape(3, 3).copy()
+    original_qpos = frozen.data.qpos.copy()
+    expected = cabinet_rotation[:, 1].copy()
+    expected[2] = 0.
+    expected /= np.linalg.norm(expected)
+    directions = []
+    original_clearance = geometry.clearance_adjusted_insert_goal
+    def clearance(goal, attachment, inward, *args, **kwargs):
+        directions.append(np.asarray(inward).copy())
+        return original_clearance(goal, attachment, inward, *args, **kwargs)
+    monkeypatch.setattr(geometry, "clearance_adjusted_insert_goal", clearance)
+    bowl = np.asarray(scene["provenance"]["aligned_object_poses_world"]["Bowl/Bowl_0"])
+    relation = np.linalg.inv(observed_tcp_pose(scene)) @ bowl
+    families = geometry.insert_candidate_families(frozen, bowl, relation)
+    assert families and directions
+    for direction in directions:
+        np.testing.assert_allclose(direction, expected, atol=1e-12)
+        assert direction[2] == 0.
+        assert np.linalg.norm(direction) == pytest.approx(1.)
+    for family in families:
+        targets = family["targets"]
+        np.testing.assert_allclose(targets["preplace"][:3, 3] - targets["insert"][:3, 3],
+                                   -expected * .16 + [0., 0., .04], atol=1e-12)
+        np.testing.assert_allclose(targets["insert"] @ relation, family["object_goal"], atol=1e-12)
+    np.testing.assert_array_equal(frozen.data.qpos, original_qpos)
+    np.testing.assert_array_equal(frozen.data.body("microwave").xmat.reshape(3, 3), cabinet_rotation)
+
+
+def test_insert_sequence_dispatches_plan_not_linear_and_keeps_attachment(scene, tmp_path, monkeypatch):
+    from gene_agent.motion.model import (JointState, JointTrajectory, MotionOperation,
+        MotionResult, PlannerMode, PlanningSceneRef)
+    names = tuple(scene["robot_metadata"]["joint_groups"]["right"])
+    start = JointState(names, tuple(scene["provenance"]["joint_positions_by_group_rad"]["right"]))
+    ref = PlanningSceneRef(1, scene["snapshot"]["snapshot_sha256"], "full_world")
+    calls, contexts = [], []
+    def method(name):
+        def plan(*args, **kwargs):
+            calls.append(name)
+            return {"success": True}
+        return plan
+    def convert(request, raw):
+        return MotionResult(request.request_id, request.operation, True, "curobo",
+            PlannerMode.CUDA_GRAPH_BENCHMARK, 0.,
+            trajectory=JointTrajectory(names, (0., .1), (start.positions_rad, start.positions_rad)))
+    adapter = SimpleNamespace(planner=SimpleNamespace(plan=method("plan"),
+        plan_with_orientation=method("orientation"), plan_linear_tcp=method("linear")),
+        _convert=convert, _record=lambda requests, results: results)
+    def prepare(*args, **kwargs):
+        contexts.append(kwargs)
+        return {"start": start, "scene": ref, "planner": adapter, "planner_cache_hit": True}
+    monkeypatch.setattr(strategy_planning, "prepare_plan_only_context", prepare)
+    spheres = [[.01, 0., 0., .04]]
+    target = np.eye(4)
+    result = strategy_planning.plan_sequence(scene,
+        [(name, target) for name in ("preplace", "insert", "retreat_lift")],
+        planner_pool=object(), output=tmp_path, spheres=spheres, tcp_bowl=np.eye(4), held=True)
+    assert result["success"] and calls == ["orientation", "plan", "linear"]
+    assert result["stages"]["insert"].request.operation is MotionOperation.PLAN
+    assert result["stages"]["retreat_lift"].request.operation is MotionOperation.LINEAR_TCP
+    assert all(context["attachment_spheres_tool"] is spheres for context in contexts)
+    np.testing.assert_array_equal(result["stages"]["insert"].target.matrix, target)
+    assert result["stages"]["insert"].request.start == start
+
+
+def test_observed_insert_uses_same_non_linear_contract_and_preferred_trajectory(scene, tmp_path, monkeypatch):
+    from gene_agent.realworld.microwave import insert_planning as insert
+    target = np.eye(4)
+    preferred = {"positions_rad": [[0.] * 7, [.01] * 7]}
+    targets = {"T_world_profile_microwave": np.eye(4),
+        "T_tcp_bowl_from_actual_hold": np.eye(4), "keyposes_world_tcp": {"insert": target},
+        "insert_depth_offset_microwave_y_m": .02, "retreat_rotation_tcp_local_xyz_deg": [0., 0., 0.],
+        "screened_held_trajectories": {"insert": preferred}}
+    attachment = {**scene, "spheres_tool_m": [[.01, 0., 0., .04]]}
+    monkeypatch.setattr(insert, "build_observed_bowl_insert_targets", lambda *a, **kw: targets)
+    monkeypatch.setattr(insert, "prepare_observed_bowl_attachment", lambda *a, **kw: attachment)
+    calls = []
+    def plan(current_scene, name, pose, **kwargs):
+        calls.append((current_scene, name, pose, kwargs))
+        return {"success": True, "stage": Stage(name, True)}
+    monkeypatch.setattr(strategy_planning, "plan_stage", plan)
+    result = insert.plan_observed_bowl_insert_linear(scene, targets, {"grasp": {}},
+        microwave_frame_alignment={}, hold_check={}, planner_pool=object(), output_dir=tmp_path,
+        max_microwave_translation_m=.01, max_microwave_rotation_rad=.01,
+        max_hold_translation_m=.01, max_hold_rotation_rad=.01)
+    assert result["success"] and len(calls) == 1
+    current, name, pose, options = calls[0]
+    assert current is attachment and name == "insert" and pose is target
+    assert options["linear"] is False
+    assert options["preferred"] is preferred
+    assert options["spheres"] is attachment["spheres_tool_m"]
 
 
 @pytest.mark.parametrize("failure,expected", [(None, 1), ("goal_ik_no_solution", 2), ("start_collision", 1)])
@@ -123,8 +223,8 @@ def test_capture_then_consume_pick_selection_without_native_replanning(
         def to_dict(self):
             return {"stages": [], "attempts": [], "selected_candidate_id": self.selected_candidate_id}
 
-    def select(case, settings, *, proposals, linear_path_limits, independent_collision_checks, **kw):
-        assert not independent_collision_checks and linear_path_limits is None
+    def select(case, settings, *, opposite_rim, lip_sectors, **kw):
+        proposals = pick_planning._bowl_proposals(case, opposite_rim=opposite_rim)
         plan = Plan()
         calls.append(proposals[0].candidate_id)
         plan.selected_candidate_id = proposals[0].candidate_id if primary_ok or len(calls) == 2 else None

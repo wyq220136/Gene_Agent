@@ -15,6 +15,7 @@ from gene_agent.realworld.planning import prepare_plan_only_context, trajectory_
 from gene_agent.skills.runtime.planning import SkillStage
 from gene_agent.tasks.policies.microwave_task.operations.transfer_scene import (
     FrozenGeometry,
+    horizontal_insert_direction,
     raise_retreat_for_released_pad_clearance, released_ceiling_clearance_snapshot)
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -25,7 +26,8 @@ def strategy_settings():
 
 def write_report(path, value):
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)+"\n")
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)+"\n",
+                    encoding="utf-8")
 
 def frozen_geometry(scene):
     """仅把已感知/SDK记录装入几何模型；绝不调用 mj_step。"""
@@ -75,10 +77,12 @@ def held_orientation(tcp_bowl):
 @timed_runtime_call("planning", "aligned_strategy", name_parameter="name")
 @approved_plan
 def plan_stage(scene, name, target, *, planner_pool, output, seed=123,
-        start=None, spheres=None, tcp_bowl=None, linear=False, orientation=None,
+        start=None, spheres=None, tcp_bowl=None, linear=False, hold_orientation=False, orientation=None,
         max_tilt_deg=15., preferred=None, max_attempts=1, optimizer_clearance=None,
         geometry_check=None, joint_target=None):
     """同一运动合同筛选、复核与执行；相同候选轨迹仅在当前场景复核通过后复用。"""
+    from .plan_only_world import report_preview_progress
+    report_preview_progress(stage=name, stage_status="planning", failure=None)
     output = Path(output); started = perf_counter()
     context = prepare_plan_only_context(scene, group="right", planner_pool=planner_pool,
         seed=seed, attachment_spheres_tool=spheres,
@@ -107,8 +111,9 @@ def plan_stage(scene, name, target, *, planner_pool, output, seed=123,
     else:
         method = (raw_planner.plan_linear_tcp if linear else
                   raw_planner.plan_with_orientation if orientation else raw_planner.plan)
+        options = {"hold_orientation": True} if linear and hold_orientation else {}
         raw = method(start.joint_names, start.positions_rad, np.asarray(target),
-            target_frame="world_tcp", max_attempts=max_attempts)
+            target_frame="world_tcp", max_attempts=max_attempts, **options)
         if cached is not None:
             raw["rejected_cached_trajectory_validation"] = cached["preferred_trajectory_validation"]
     if raw is not None:
@@ -121,17 +126,23 @@ def plan_stage(scene, name, target, *, planner_pool, output, seed=123,
             cached.get("preferred_trajectory_validation", {}).get("source") != "replanned_by_curobo"),
         "preferred_trajectory_replanned": bool(cached and
             cached.get("preferred_trajectory_validation", {}).get("source") == "replanned_by_curobo"),
-        "failure_domain": ("geometry_postcheck" if raw is not None and
-            raw.get("status")=="reconstructed_geometry_rejected" else
-            "curobo" if not result.success else None),
+        "failure_domain": "curobo" if not result.success else None,
         "geometry_evidence": "prediction_not_measured_contact"})
     report = {"success": result.success, "stage": stage.to_dict(),
         "stage_collision_snapshot_sha256": scene["snapshot"]["snapshot_sha256"],
         "planner_cache_hit": context["planner_cache_hit"],
         "planning_wall_s": perf_counter()-started}
-    write_report(output / "stage.json", {k:v for k,v in report.items() if k!="stage"} |
+    saved = ({k:v for k,v in report.items() if k!="stage"} |
         {"stage_name": name, "target_world_tcp": np.asarray(target).tolist(),
          "failure_domain": stage.details["failure_domain"]})
+    if not result.success:
+        saved["stage"] = stage.to_dict()
+    write_report(output / "stage.json", saved)
+    report_preview_progress(stage=name, stage_status="planned" if result.success else "failed",
+        failure=None if result.success else {"result": result.to_dict(),
+            "target_tcp_pose_world": np.asarray(target).tolist(),
+            "start_joint_names": list(start.joint_names),
+            "start_joint_positions_rad": list(start.positions_rad)})
     return {**report, "stage": stage}
 
 def plan_sequence(scene, sequence, *, planner_pool, output, seed=123, spheres=None,
@@ -141,7 +152,8 @@ def plan_sequence(scene, sequence, *, planner_pool, output, seed=123, spheres=No
         row = plan_stage(scene, name, target, planner_pool=planner_pool,
             output=Path(output)/name, seed=seed, start=start, spheres=spheres,
             tcp_bowl=tcp_bowl, max_tilt_deg=max_tilt_deg,
-            linear=name in {"insert", "retreat_lift", "pre_extract_2", "grasp",
+            # 持碗 insert 允许非直线路径；撤离、抓取等阶段仍沿用各自合同。
+            linear=name in {"retreat_lift", "pre_extract_2", "grasp",
                             "post_extract_1", "post_extract_2", "place", "retreat"},
             orientation=held_orientation(tcp_bowl) if held and name in {"held_turn", "preplace"} else None,
             geometry_check=geometry_check)
@@ -183,6 +195,9 @@ def screen_insert(scene, attachment, families, *, planner_pool, output, seed=123
     tcp_bowl = np.linalg.inv(observed_tcp_pose(scene)) @ np.asarray(
         scene["provenance"]["aligned_object_poses_world"]["Bowl/Bowl_0"])
     for index, family in enumerate(families):
+        from .plan_only_world import report_preview_progress
+        report_preview_progress(candidate_index=index, candidate_count=len(families),
+                                stage=None, stage_status="screening", failure=None)
         folder = Path(output)/f"candidate_{index:03d}"
         sequence = ([("held_turn", family["held_turn"])] if "held_turn" in family else [])
         sequence += [(name, family["targets"][name]) for name in ("preplace", "insert")]
@@ -204,8 +219,8 @@ def screen_insert(scene, attachment, families, *, planner_pool, output, seed=123
         for fraction in RETREAT_FRACTIONS:
             targets, evidence = raise_retreat_for_released_pad_clearance(
                 released.model, released.data, released.robot_metadata,
-                family["targets"], np.asarray(scene["provenance"]["aligned_object_poses_world"][
-                    "Microwave/Microwave_0"])[:3, 1],
+                family["targets"], horizontal_insert_direction(
+                    scene["provenance"]["aligned_object_poses_world"]["Microwave/Microwave_0"]),
                 clearance_margin_m=settings["retreat_clearance_margin_m"],
                 minimum_lift_m=settings["retreat_minimum_lift_m"], outward_fraction=fraction)
             retreat = plan_sequence(release_scene, [(n, targets[n]) for n in

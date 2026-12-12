@@ -34,6 +34,17 @@ class PurePlanningApp:
         self.camera.on_update(lambda _:self.set_camera())
         self.show_concept.on_update(lambda _:self.draw_concepts())
         server.scene.add_grid('/grid',width=2.,height=2.,cell_size=.1,section_size=.5)
+        self.perception_cloud=None
+        cloud_path=Path(run)/'perception_cloud.npz' if run else None
+        if cloud_path is not None and cloud_path.is_file():
+            with np.load(cloud_path,allow_pickle=False) as cloud:
+                points=np.asarray(cloud['points'],dtype=float)
+                colors=np.asarray(cloud['colors'],dtype=np.uint8)
+            if (points.ndim!=2 or points.shape[1:]!=(3,) or colors.shape!=points.shape
+                    or not np.isfinite(points).all()):
+                raise ValueError('冻结感知点云格式无效')
+            self.perception_cloud=server.scene.add_point_cloud('/perception/frozen_rgbd',
+                points=points,colors=colors,point_size=.0025)
         for group,r in self.inputs.robots.items():
             root=f'/robots/{group}';server.scene.add_frame(root,show_axes=False,**pose_args(r.world_from_base))
             self.robot_views[group]=ViserUrdf(server,r.urdf,root_node_name=root,mesh_color_override=(.30,.44,.60,1.))

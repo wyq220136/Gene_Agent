@@ -155,12 +155,12 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--run',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
     p.add_argument('--skill');p.add_argument('--task')
-    p.add_argument('--port',type=int,default=8093);args=p.parse_args()
+    p.add_argument('--host',default='127.0.0.1');p.add_argument('--port',type=int,default=8093);args=p.parse_args()
     import viser
-    server=viser.ViserServer(host='127.0.0.1',port=args.port)
+    server=viser.ViserServer(host=args.host,port=args.port)
     try:
         app=LiveRunApp(server,args.run,args.output,skill=args.skill)
-        print(f'在线查看：http://127.0.0.1:{server.get_port()}；仅订阅记录，不控制任务',flush=True)
+        print(f'在线查看：http://{args.host}:{server.get_port()}；仅订阅记录，不控制任务',flush=True)
         while True:app.tick();time.sleep(.03)
     except KeyboardInterrupt:pass
     finally:server.stop()

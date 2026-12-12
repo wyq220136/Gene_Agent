@@ -52,17 +52,23 @@ def test_unattributed_invalid_waypoint_is_not_called_collision(tmp_path):
             'checked':False,'scene_collision':None,'self_collision':None}}]}})
     path=failed_plan_entries(tmp_path,[row])[1]
     assert path['failure_annotations'][0]['kind']=='unknown'
-    assert '约束失败' in path['failure_annotations'][0]['text']
+    assert '未通过关节配置约束检查' in path['failure_annotations'][0]['text']
 
 
 def test_markers_use_saved_collision_position_and_fk_waypoint():
-    markers=[];labels=[]
+    markers=[];labels=[];forks=[]
     app=SimpleNamespace(server=SimpleNamespace(scene=SimpleNamespace(
         add_icosphere=lambda p,**kw:markers.append(kw) or SimpleNamespace(remove=lambda:None),
+        add_line_segments=lambda p,**kw:forks.append(kw) or SimpleNamespace(remove=lambda:None),
         add_label=lambda p,t,**kw:labels.append(t) or SimpleNamespace(remove=lambda:None))))
-    row={'failure_annotations':[{'sample_index':1,'kind':'self','text':'自碰撞'},
-        {'position_world_m':[.2,.3,.4],'kind':'scene','text':'link_5 / microwave_door'}]}
+    pose=np.eye(4);pose[:3,3]=[1.,2.,3.]
+    row={'failure_annotations':[{'sample_index':1,'kind':'self','text':'自碰撞',
+        'tcp_pose_world':pose,'marker':'gripper'},
+        {'position_world_m':[.2,.3,.4],'kind':'scene','text':'link_5 / microwave_door',
+         'marker':'collision_sphere','radius_m':.035}]}
     show_failure_annotations(app,row,np.array([[0.,0.,0.],[1.,2.,3.]]))
-    np.testing.assert_array_equal(markers[0]['position'],[1.,2.,3.])
-    np.testing.assert_array_equal(markers[1]['position'],[.2,.3,.4])
+    from gene_agent.visualization.curobo_failure import _fork_segments
+    np.testing.assert_allclose(forks[0]['points'],pose[:3,3]+1.8*(np.asarray(_fork_segments(pose))-pose[:3,3]))
+    assert len(markers)==1 and markers[0]['radius']==.035
+    np.testing.assert_array_equal(markers[0]['position'],[.2,.3,.4])
     assert labels==['自碰撞','link_5 / microwave_door']

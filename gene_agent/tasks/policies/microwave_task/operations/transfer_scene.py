@@ -455,6 +455,13 @@ class FrozenGeometry:
         mujoco.mj_copyData(result, self.model, self.data)
         return result
 
+def horizontal_insert_direction(world_microwave):
+    """操作方向取柜体 Y 轴在世界 XOY 平面上的单位投影。"""
+    inward = np.asarray(world_microwave, dtype=float)[:3, 1].copy()
+    inward[2] = 0.
+    return inward / np.linalg.norm(inward)
+
+
 def insert_candidate_families(runtime, world_bowl, tcp_bowl, *,
         insert_depth_offset_m=.02, insert_tcp_table_angle_max_deg=70.,
         insert_max_bowl_tilt_deg=14., retreat_clearance_margin_m=.005,
@@ -467,7 +474,8 @@ def insert_candidate_families(runtime, world_bowl, tcp_bowl, *,
     retreat_rotation = np.asarray(retreat_rotation_local_deg, dtype=float)
     # 旧 profile 只作参考，不能把为某一次抓取标定的 TCP 用于任意抓法。
     # 碗是旋转对称容器；令 TCP→碗心的水平向量指向炉内，让腕部留在炉前。
-    inward = world_microwave[:3, 1]
+    # 操作通道取柜体 Y 轴的世界水平投影；柜体/炉腔碰撞几何仍保留感知姿态。
+    inward = horizontal_insert_direction(world_microwave)
     heading = world_bowl[:3, :3].copy()
     up = np.array([0., 0., 1.])
     x_axis = heading[:, 0] - up * heading[2, 0]

@@ -221,6 +221,8 @@ def test_observed_snapshot_connects_to_existing_curobo_settings_without_gpu(tmp_
     )
     assert created[0]["scene_model"] is scene["snapshot"]["scene_model"]
     assert created[0]["mounting_contact_policy"]["scene_collision_ignore_links"] == ["base_link", "link_1"]
+    assert context['planner'].planner.diagnostic_options.mode == 'on_failure'
+    assert context['planner'].planner.diagnostic_options.max_solver_calls == 0
     skill_context = SkillContext(
         group="right", start=context["start"], scene=context["scene"],
         object_id="Bowl/Bowl_0",
@@ -287,7 +289,7 @@ def test_observed_bowl_plan_only_calls_original_pick_skill_selection(tmp_path, m
     seen = {}
 
     class StubPlan:
-        selected_candidate_id = "real_d00_bowl_ring_02_00"
+        selected_candidate_id = None
         attempts = ()
 
         def stage(self, name):
@@ -300,28 +302,25 @@ def test_observed_bowl_plan_only_calls_original_pick_skill_selection(tmp_path, m
                     "stages": [{"name": name, "status": self.stage(name).status}
                                for name in ("open", "pregrasp", "approach", "close", "lift", "hold")]}
 
-    def old_selection(case, settings, *, seed, enforce_table_angle, proposals,
-                      linear_path_limits, independent_collision_checks):
-        assert enforce_table_angle is False
-        assert linear_path_limits is None
-        assert independent_collision_checks is False
+    def old_selection(case, settings, *, seed, opposite_rim, lip_sectors):
+        proposals = realworld_bowl._bowl_proposals(case, opposite_rim=opposite_rim)
+        StubPlan.selected_candidate_id = proposals[0].candidate_id
         seen["seed"] = seed
         seen["settings"] = settings
         seen["case"] = case
-        assert len(case.candidates) == settings.max_grasp_candidates == 160
-        assert [p.candidate_id for p in proposals] == [c["candidate_id"] for c in case.candidates]
-        assert {item["parameters"]["depth_m"] for item in case.candidates} == {.015, .025, .028, .03}
-        assert {item.parameters["depth_m"] for item in proposals} == {.015, .025, .028, .03}
+        assert len(case.candidates) == 48 and settings.max_grasp_candidates == 40
+        assert {item["parameters"]["depth_m"] for item in case.candidates} == {.015}
+        assert {item.parameters["depth_m"] for item in proposals} == {.015}
         assert case.candidates[0]["parameters"]["radial_offset_m"] == pytest.approx(0.)
-        assert len(case.candidates[0]["parameters"]["tip_y_rad"]) == 5
-        np.testing.assert_allclose(case.candidates[0]["parameters"]["tilt_pivot_tcp_m"], 0.)
+        assert len(case.candidates[0]["parameters"]["tip_y_rad"]) == 6
+        assert np.linalg.norm(case.candidates[0]["parameters"]["tilt_pivot_tcp_m"]) > 0.
         assert case.snapshot["snapshot_sha256"] == scene["snapshot"]["snapshot_sha256"]
         np.testing.assert_allclose(case.data.qpos, scene["snapshot"]["qpos_snapshot"])
         np.testing.assert_allclose(case.bowl_pose, observed.object_poses_sdk["Bowl/Bowl_0"])
         return SimpleNamespace(
             plan=StubPlan(),
-            strict_snapshot={"snapshot_sha256": "strict"},
-            contact_snapshot={"snapshot_sha256": "contact"},
+            strict_snapshot={"snapshot_sha256": "strict", "scene_model": {}},
+            contact_snapshot={"snapshot_sha256": "contact", "scene_model": {}},
             proposals=proposals,
         )
 
@@ -332,7 +331,7 @@ def test_observed_bowl_plan_only_calls_original_pick_skill_selection(tmp_path, m
     assert seen["seed"] == 321
     assert seen["settings"].approach_distance_m == pytest.approx(0.05)
     assert seen["settings"].candidate_selection == "legacy_ik"
-    assert seen["settings"].pregrasp_search == "first_successful_batch"
+    assert seen["settings"].pregrasp_search == "batch_all"
     assert seen["settings"].align_before_approach is True
     assert report["grasp_prefix_planned"] is True
     assert report["physical_pick_success"] is False

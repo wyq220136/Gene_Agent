@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import tempfile
 import time
 import traceback
 from dataclasses import replace
@@ -40,6 +42,25 @@ from gene_agent.tasks.policies.microwave_task.policy import (
 from gene_agent.skills.runtime.operation import CallbackOperationBackend
 from gene_agent.skills.contracts import OperationState
 from gene_agent.tasks.checks import CheckResult
+
+
+def _write_report(path: Path, report: dict) -> None:
+    """Replace live run reports atomically so Viser never reads partial JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp",
+                                     dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
 
 _PHASE_ID = "task/open_to_close/return_default_tcp"
 _BEFORE_REOPEN_PHASE_ID = "task/before_reopen/return_default_tcp"
@@ -161,10 +182,7 @@ def run_observed_door_return_default_tcp(
     }
 
     def save() -> dict:
-        (output / "transition_result.json").write_text(
-            json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
+        _write_report(output / "transition_result.json", report)
         return report
 
     def stop(code: str, message: str, *, status: str = "failed") -> dict:
@@ -217,7 +235,8 @@ def run_observed_door_return_default_tcp(
             retreat_target[2, 3] += .02
             retreat = plan_stage(scene, "task/before_reopen/retreat_from_door",
                 retreat_target, planner_pool=planner_pool, output=output/"retreat_from_door",
-                seed=seed, geometry_check=lambda raw: {"success": True,
+                seed=seed, linear=True, hold_orientation=True,
+                geometry_check=lambda raw: {"success": True,
                     "source": "curobo_full_world_validation"})
             report["retreat_from_door_plan"] = {**retreat, "stage": retreat["stage"].to_dict()}
             if not retreat["success"]:
@@ -504,10 +523,7 @@ def run_observed_microwave_task1(
     }
 
     def save() -> dict:
-        (output / "task_result.json").write_text(
-            json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
+        _write_report(output / "task_result.json", report)
         return report
 
     runners = {

@@ -21,13 +21,14 @@ from scipy.spatial.transform import Rotation
 
 from gene_agent.tasks.policies.microwave_task.planning.bowl import PickBowlCase, prepare_grasp_stage_snapshots
 from gene_agent.tasks.policies.microwave_task.planning.grasp import (
-    active_arm_base_reference, legacy_bowl_proposals, bowl_grasp_geometry_metrics,
-    plan_bowl_grasp_stages,
+    active_arm_base_reference, bowl_grasp_geometry_metrics,
+    plan_bowl_grasp_stages, base_side_bowl_proposals, rank_bowl_pad_engagement,
 )
 from gene_agent.tasks.policies.microwave_task.planning.bowl_candidates import (
     BOWL_AUTO_GRASP_PROFILE,
+    BOWL_GRASP_TABLE_ANGLE_RANGE_DEG, BOWL_GRASP_PREFERRED_TABLE_ANGLE_DEG,
 )
-from .bowl_candidates import observed_bowl_candidates
+from .bowl_candidates import observed_bowl_candidate_banks
 from gene_agent.knowledge.geometry import validate_pose
 from gene_agent.motion.model import (
     MotionOperation,
@@ -46,13 +47,13 @@ _ROOT = Path(__file__).resolve().parents[3]
 _PROFILE_PATH = _ROOT / "data/task_1/skills/skill_profiles.json"
 
 
-def _affordtoolact_proposals(case):
-    """保留已按SDK -X/-Y排序的全部候选，不套用仿真接触代理阈值。
-
-    observed_bowl_candidates 已按 AffordToolAct 生成、排序和限高。
-    此处仅转换数据结构；可达性、碰撞、路径和后续抬升由规划层检验。
-    """
-    return legacy_bowl_proposals(case.candidates)
+def _bowl_proposals(case, *, opposite_rim=False):
+    """显示、候选清单与正式规划使用相同的仿真几何筛选。"""
+    _, base = active_arm_base_reference(case)
+    return base_side_bowl_proposals(case.candidates, object_pose_world=case.bowl_pose,
+        base_position_world=base,
+        table_normal_world=case.data.geom("scene_table").xmat.reshape(3, 3)[:, 2],
+        opposite_rim=opposite_rim)
 
 
 def _bowl_target(collision_scene: Mapping) -> dict:
@@ -98,10 +99,12 @@ def _observed_case(
     if generate_candidates:
         if group != "right":
             raise NotImplementedError("真机自动抓碗目前只支持右臂")
-        candidates, parameters = observed_bowl_candidates(
+        banks, parameters = observed_bowl_candidate_banks(
             collision_scene, target["bowl_pose_world"], pose_source=target["pose_source"],
+            model=model, data=data,
         )
-        target.update(candidates=candidates, candidate_parameters=parameters)
+        candidates = banks[0][1]
+        target.update(candidates=candidates, candidate_parameters=parameters, candidate_banks=banks)
     case = PickBowlCase(
         Path(output_dir).resolve(), 0, model, data, metadata, snapshot,
         target["bowl_pose_world"], candidates,
@@ -116,9 +119,13 @@ def _selection_geometry(case):
 
 
 def build_observed_bowl_grasp_proposals(collision_scene: Mapping) -> dict:
-    """保留 AffordToolAct 的全部160候选及SDK方向优先级。"""
+    """与正式规划一致的首组候选及基座侧、桌面夹角筛选。"""
     case, target = _observed_case(collision_scene, ".")
-    target["proposals"] = _affordtoolact_proposals(case)
+    proposals = _bowl_proposals(case)
+    proxy = case.metadata.get("objects", {}).get("resolved_config", {}).get("bowl_proxy", {})
+    lip = proxy.get("lip_sectors_y_inner_outer_m")
+    target["proposals"] = (rank_bowl_pad_engagement(proposals, case.bowl_pose, lip)
+                           if lip is not None else proposals)
     return target
 
 
@@ -179,10 +186,8 @@ def plan_observed_bowl_grasp_stages(
     effective_profile = Path(profile_path) if profile_path is not None else _PROFILE_PATH
     profile_bytes = effective_profile.read_bytes()
     settings = load_grasp_settings(effective_profile, profile_name)
-    settings = replace(
-        settings, max_grasp_candidates=len(case.candidates),
-        pregrasp_search="first_successful_batch", align_before_approach=True, deduplicate_pregrasp=True,
-    )
+    # 与仿真 auto 相同：每组沿用 profile 的40个候选预算，全量 IK 排序。
+    settings = replace(settings, align_before_approach=True)
     output.mkdir(parents=True, exist_ok=True)
     body, position, normal = _selection_geometry(case)
     evidence = {
@@ -193,65 +198,76 @@ def plan_observed_bowl_grasp_stages(
         "right_arm_base_reference_body": body,
         "right_arm_base_position_world": position.tolist(),
         "grasp_table_angle_definition": "acute angle(TCP +Z, actual scene_table plane)",
-        "grasp_table_angle_constraint_enabled": False,
-        "grasp_table_angle_allowed_deg": None,
-        "grasp_table_angle_preferred_deg": None,
-        "simulation_geometry_pruning_enabled": False,
+        "grasp_table_angle_constraint_enabled": True,
+        "grasp_table_angle_allowed_deg": list(BOWL_GRASP_TABLE_ANGLE_RANGE_DEG),
+        "grasp_table_angle_preferred_deg": BOWL_GRASP_PREFERRED_TABLE_ANGLE_DEG,
+        "simulation_geometry_pruning_enabled": True,
         "geometry_filter_compatibility": {
-            "enabled": [],
-            "disabled_simulation_only": [
+            "enabled": [
                 "base_side", "table_angle_45_70", "rim_radius",
                 "finger_rim_straddle", "rim_height", "contact_tangent",
             ],
-            "affordtoolact_specific": [
-                "external_axis_sign_not_hard_filtered",
-                "tcp_origin_finger_length_height_compensation",
-            ],
+            "disabled_simulation_only": [],
         },
         "max_grasp_candidates": settings.max_grasp_candidates,
         "candidate_parameters": target["candidate_parameters"],
         "generated_candidate_count": len(case.candidates),
         "pregrasp_search": settings.pregrasp_search,
-        "selection_stop_condition": "first_successful_ik_batch_then_checked_prefix",
-        "candidate_ranking_scope": "first_successful_pregrasp_batch",
+        "selection_stop_condition": "first_bank_with_checked_prefix",
+        "candidate_ranking_scope": "all_eligible_candidates_in_current_bank",
         "pregrasp_request_reuse_scope": "single_grasp_selection_exact_request_except_id",
         "deduplicate_pregrasp": settings.deduplicate_pregrasp,
     }
     evidence_path = output / "candidate_selection.json"
     from gene_agent.feedback.realworld_diagnostics import write_candidate_inventory
     from gene_agent.motion.recording import current_motion_recording
-    ordered_proposals = _affordtoolact_proposals(case)
-    evidence["geometry_filtered_candidate_count"] = len(ordered_proposals)
-    evidence["geometry_rejected_candidate_count"] = len(case.candidates) - len(ordered_proposals)
-    candidate_order = [item.candidate_id for item in ordered_proposals]
-    inventory_ref = write_candidate_inventory(output, case.candidates, candidate_order=candidate_order)
+    candidate_order = []
+    inventory_ref = write_candidate_inventory(output, case.candidates)
     evidence["candidate_diagnostics_ref"] = str(inventory_ref)
     recording = current_motion_recording()
-    def select(proposals):
-        return plan_bowl_grasp_stages(case, settings, seed=seed, enforce_table_angle=False,
-            proposals=proposals, linear_path_limits=None, independent_collision_checks=False)
+    bowl_proxy = collision_scene.get("scene_metadata", {}).get("objects", {}).get(
+        "resolved_config", {}).get("bowl_proxy", {})
+    lip_sectors = bowl_proxy.get("lip_sectors_y_inner_outer_m")
+    evidence["within_azimuth_priority"] = (
+        "minimum_open_pad_depth_below_lip" if lip_sectors is not None
+        else "preferred_table_angle"
+    )
+    if lip_sectors is not None:
+        evidence["grasp_table_angle_preferred_deg"] = None
+    banks = target.get("candidate_banks") or ((
+        target["candidate_parameters"].get("candidate_bank", "object_grid"), case.candidates),)
+    azimuth_reference = dict(target["candidate_parameters"].get("candidate_azimuth_reference", {}))
+    azimuth_reference.update(candidate_limit_per_bank=settings.max_grasp_candidates,
+                             candidate_limit_total=3 * settings.max_grasp_candidates)
+    evidence["candidate_azimuth_reference"] = azimuth_reference
+    evidence["candidate_banks"] = []
 
     try:
-        selected = select(ordered_proposals)
-        evidence["candidate_banks"] = [{"bank": target["candidate_parameters"].get("candidate_bank", "afford"),
-            "count": len(ordered_proposals), "selected": selected.plan.selected_candidate_id}]
-        if selected.plan.selected_candidate_id is None and frozen_candidates is None:
-            secondary, parameters = observed_bowl_candidates(
-                collision_scene, case.bowl_pose, pose_source=target["pose_source"], shoulder_world=position)
-            if secondary:
-                primary = write_candidate_inventory(output/"afford", case.candidates, selected.plan.to_dict(),
-                                                    candidate_order=candidate_order)
-                evidence["candidate_banks"][0]["diagnostics_ref"] = str(primary)
-                case = replace(case, candidates=secondary)
-                target["candidate_parameters"] = parameters
-                settings = replace(settings, max_grasp_candidates=len(secondary))
-                ordered_proposals = _affordtoolact_proposals(case)
-                candidate_order = [item.candidate_id for item in ordered_proposals]
-                selected = select(ordered_proposals)
-                evidence.update(candidate_parameters=parameters, max_grasp_candidates=len(secondary),
-                    geometry_filtered_candidate_count=len(secondary), generated_candidate_count=len(secondary))
-                evidence["candidate_banks"].append({"bank": "shoulder", "count": len(secondary),
-                    "selected": selected.plan.selected_candidate_id})
+        for bank_name, candidates in banks:
+            if not candidates:
+                continue
+            case = replace(case, candidates=candidates, output_dir=output/"candidate_banks"/bank_name)
+            bank_started = time.perf_counter()
+            selected = plan_bowl_grasp_stages(case, settings, seed=seed,
+                opposite_rim=bank_name == "opposite_rim", lip_sectors=lip_sectors)
+            candidate_order = [item.candidate_id for item in selected.proposals]
+            inventory = write_candidate_inventory(case.output_dir, candidates,
+                selected.plan.to_dict(), candidate_order=candidate_order)
+            evidence["candidate_banks"].append({"bank": bank_name,
+                "raw_candidate_count": len(candidates),
+                "eligible_candidate_count": len(selected.proposals),
+                "candidate_limit": settings.max_grasp_candidates,
+                "selected": selected.plan.selected_candidate_id,
+                "diagnostics_ref": str(inventory),
+                "wall_time_s": time.perf_counter()-bank_started})
+            if selected.plan.selected_candidate_id is not None:
+                break
+        azimuth_reference["selected_bank"] = bank_name if selected.plan.selected_candidate_id else None
+        target["candidate_parameters"] = {**target["candidate_parameters"], "candidate_bank": bank_name}
+        evidence.update(candidate_parameters=target["candidate_parameters"],
+            generated_candidate_count=len(case.candidates),
+            geometry_filtered_candidate_count=len(selected.proposals),
+            geometry_rejected_candidate_count=len(case.candidates)-len(selected.proposals))
         if recording is not None:
             evidence["replay_selection_ref"] = recording.note_selection(
                 collision_scene, case.candidates, target["candidate_parameters"], effective_profile, seed)
@@ -270,6 +286,9 @@ def plan_observed_bowl_grasp_stages(
             selected_proposal, object_pose_world=case.bowl_pose,
             base_position_world=position, table_normal_world=normal,
         )
+        if lip_sectors is not None:
+            selected_geometry["open_pad_depths_below_lip_m"] = list(
+                selected_proposal.parameters["open_pad_depths_below_lip_m"])
     write_candidate_inventory(output, case.candidates, selected.plan.to_dict(),
                               candidate_order=[item.candidate_id for item in selected.proposals])
     search_attempts = [row for row in selected.plan.attempts
@@ -331,6 +350,11 @@ def plan_observed_bowl_grasp_stages(
     from os import getpid
     report["reuse_process_id"] = getpid()
     report["planning_reuse_identity"] = _planning_reuse_identity(collision_scene, selected.strict_snapshot)
+    from .planning_reuse import collision_geometry_identity
+    report["stage_collision_geometry_sha256"] = {
+        "pregrasp": collision_geometry_identity(selected.strict_snapshot),
+        "approach": collision_geometry_identity(selected.contact_snapshot),
+    }
     report["planning_work_summary"] = summarize_selection(report["plan"])
     (output / "planning_work_summary.json").write_text(
         json.dumps(report["planning_work_summary"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -359,15 +383,8 @@ def _original_request(selection_report: Mapping, stage_name: str) -> MotionReque
     if len(matches) != 1 or matches[0]["status"] != "planned":
         raise ValueError(f"原抓碗阶段未规划成功：{stage_name}")
     row = matches[0]
-    request_data = row.get("request")
-    if request_data is None and stage_name == "approach":
-        segments = (row.get("details") or {}).get("segments") or ()
-        translations = [item.get("request") for item in segments
-                        if item.get("phase") == "approach_translate"]
-        if len(translations) != 1:
-            raise ValueError("组合 approach 缺少唯一的直线平移请求")
-        request_data = translations[0]
-    request = motion_request_from_dict(request_data)
+    from .planning_reuse import selected_motion_request
+    request = selected_motion_request(row)
     if request.operation is not _OPERATIONS[stage_name]:
         raise ValueError(f"原抓碗阶段的路径类型与 {stage_name} 不一致")
     if request.target.frame != "world_tcp":
@@ -440,12 +457,14 @@ def plan_observed_bowl_motion_stage(
     max_bowl_translation_m: float, max_bowl_rotation_rad: float,
     max_gripper_width_error_m: float,
     scene_revision: int = 0, planner_mode: PlannerMode | str | None = None,
+    max_start_error_rad: float = 0.,
 ) -> dict:
-    """保留原目标/路径/碰撞策略，只用新观测重设起点和碰撞快照。
+    """优先复用已筛选轨迹；起点沿用既有执行容差，场景与目标保持一致。
 
     `pregrasp` 用完整障碍，`approach` 仅从规划 world 移除 Bowl；
     两段都依赖真实开爪读数。返回 `SkillStage` 可交真机 runtime 单段
-    预检；每段执行后调用方须重新观测，不能把预测终点串为下一段起点。
+    预检；每段执行后重新观测。复用时保留原规划起点，由执行器核对
+    实测起点；配置、目标或碰撞几何改变时才重新规划。
     """
     if stage_name not in _OPERATIONS:
         raise ValueError(f"不支持的抓碗运动阶段：{stage_name}")
@@ -490,14 +509,21 @@ def plan_observed_bowl_motion_stage(
         planner_mode=mode, approximate_ik_budget=original.approximate_ik_budget,
         joint_target=original.joint_target,
     )
-    from .planning_reuse import reuse_selected_motion
+    from .planning_reuse import collision_geometry_identity, reuse_selected_motion
+    geometry_identities = None
+    if selection_report.get("stage_collision_geometry_sha256") is not None:
+        geometry_identities = {
+            "pregrasp": collision_geometry_identity(strict),
+            "approach": collision_geometry_identity(contact),
+        }
     result, composition, reuse_reason = reuse_selected_motion(
         selection_report, stage_name, request,
         identity=_planning_reuse_identity(collision_scene, strict),
-        strict_snapshot_sha256=strict["snapshot_sha256"])
+        strict_snapshot_sha256=strict["snapshot_sha256"],
+        geometry_identities=geometry_identities, max_start_error_rad=max_start_error_rad)
     strict_context = None
     if result is not None:
-        pass
+        request = replace(request, start=original.start)
     elif stage_name == "approach":
         strict_context = prepare_plan_only_context(
             derived_scene(strict), group=original.group, planner_pool=planner_pool,
@@ -536,8 +562,7 @@ def plan_observed_bowl_motion_stage(
         "selection_plan_reuse": reuse_reason,
         "success": accepted,
         "planning_success": result.success,
-        "failure_code": ("collision_postcheck_rejected" if result.success and not accepted
-                         else None),
+        "failure_code": result.failure.kind.value if result.failure is not None else None,
         "contact_postcheck": postcheck,
         "source_frame_number": collision_scene["provenance"]["source_frame_number"],
         "base_collision_snapshot_sha256": source["snapshot_sha256"],
@@ -550,7 +575,7 @@ def plan_observed_bowl_motion_stage(
         "strict_planner_setup_duration_s": (None if strict_context is None
                                              else strict_context["planner_setup_duration_s"]),
         "anchor_check": anchor,
-        "claim": "当前实测起点的单阶段规划；未执行机器人运动",
+        "claim": "当前观测对应的单阶段轨迹；复用保留原规划起点，发令前核对实测关节；未执行机器人运动",
         "stage": stage.to_dict(),
     }
     (output / "stage.json").write_text(

@@ -251,9 +251,6 @@ class _MujocoTrajectoryRenderer:
 
     def __init__(self, bundle_dir: Path, *, scene_model: dict | None = None,
                  world_from_scene: np.ndarray | None = None):
-        import mujoco
-
-        self.mujoco = mujoco
         self.bundle_dir = Path(bundle_dir)
         self.scene_model = scene_model or {"cuboid": {}, "mesh": {}}
         self.world_from_scene = (np.eye(4) if world_from_scene is None
@@ -264,6 +261,10 @@ class _MujocoTrajectoryRenderer:
         self.run_dir = _find_run_dir(self.bundle_dir)
         if self.run_dir is None:
             raise FileNotFoundError("owning run directory with scene.xml was not found")
+        # Pure visual cuRobo runs have no MuJoCo scene and must not acquire the
+        # optional dependency merely while preserving a failure bundle.
+        import mujoco
+        self.mujoco = mujoco
         self.scene_path = self.run_dir / "scene" / "source_scene" / "scene.xml"
         self.model = mujoco.MjModel.from_xml_path(str(self.scene_path))
         self.base_qpos = np.asarray(mujoco.MjData(self.model).qpos, dtype=float).copy()

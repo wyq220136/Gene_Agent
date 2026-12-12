@@ -83,7 +83,9 @@ class CuroboPlannerAdapter:
             backend="curobo",
             planner_mode=request.planner_mode,
             duration_s=0.0,
-            failure=MotionFailure(MotionFailureKind.INVALID_REQUEST, summary),
+            failure=MotionFailure(MotionFailureKind.INVALID_REQUEST, summary, details={
+                "failure_origin": {"kind": "solver_result", "module": __name__,
+                                   "function": "CuroboPlannerAdapter._validate"}}),
         )
 
     def _backend_error(self, request: MotionRequest, summary: str) -> MotionResult:
@@ -95,7 +97,9 @@ class CuroboPlannerAdapter:
             backend="curobo",
             planner_mode=request.planner_mode,
             duration_s=0.0,
-            failure=MotionFailure(MotionFailureKind.BACKEND_ERROR, summary),
+            failure=MotionFailure(MotionFailureKind.BACKEND_ERROR, summary, details={
+                "failure_origin": {"kind": "solver_result", "module": __name__,
+                                   "function": "CuroboPlannerAdapter._convert"}}),
         )
 
     def _validate(self, request: MotionRequest, expected: MotionOperation) -> MotionResult | None:
@@ -230,7 +234,17 @@ class CuroboPlannerAdapter:
         details = {
             "failure_category": raw.get("failure_category"),
             "raw_error": raw.get("raw_error"),
+            "failure_origin": raw.get("failure_origin") or {
+                "kind": "solver_result", "module": type(self.planner).__module__,
+                "function": type(self.planner).__name__ + (
+                    ".solve_ik" if request.operation is MotionOperation.IK else ".plan"),
+                "operation": request.operation.value},
         }
+        # 失败结果也保留后端返回的路径，不能只保留错误摘要。
+        for key in ("diagnostic_trajectories", "positions_rad", "interpolation_dt_s",
+                    "tcp_path_world_m", "joint_names", "target_kinematics"):
+            if key in raw:
+                details[key] = raw[key]
         if raw.get("failure_category") == "solver_rejected":
             details["attribution"] = (
                 "ambiguous: backend did not distinguish kinematic, collision, or path constraint"

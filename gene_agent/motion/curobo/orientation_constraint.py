@@ -60,12 +60,25 @@ class OrientationConstrainedPlanner(SynchronousPlanner):
             tcp_frame=FRAME,
         )
 
-    def _initialize_motion_planner(self):
-        new = self._planner is None
-        super()._initialize_motion_planner()
-        if new:
-            from curobo._src.cost.tool_pose_criteria import ToolPoseCriteria
-            self._planner.update_tool_pose_criteria({FRAME: ToolPoseCriteria.disabled()})
+    def _select_motion_planner(self, mode):
+        planner = super()._select_motion_planner(mode)
+        from curobo._src.cost.tool_pose_criteria import ToolPoseCriteria
+        # 基类在真正求解时选择 pose/cspace 缓存实例；约束必须配置到
+        # 本次选中的 solver，不能沿用旧初始化接口或修改上一模式的实例。
+        criteria = {FRAME: ToolPoseCriteria.disabled()}
+        if self._orientation_active:
+            scale = self.path_orientation_constraint["non_terminal_weight"]
+            criteria = {
+                self.tool_frame: ToolPoseCriteria(),
+                self.tcp_frame: ToolPoseCriteria(),
+                FRAME: ToolPoseCriteria(
+                    terminal_pose_axes_weight_factor=[0.] * 6,
+                    non_terminal_pose_axes_weight_factor=[0., 0., 0., scale, scale, 0.],
+                    project_distance_to_goal=True,
+                ),
+            }
+        planner.update_tool_pose_criteria(criteria)
+        return planner
 
     def _append_goal(self, goal, target, *, constrained):
         from curobo.types import GoalToolPose, Pose
@@ -111,17 +124,19 @@ class OrientationConstrainedPlanner(SynchronousPlanner):
             return self._physical_goal(target, target_frame)
         return super()._followup_ik_goal(operation, target, target_frame, solver_goal)
 
-    def _diagnose_world_obstruction(self, start, goal):
+    def _diagnose_world_obstruction(self, start, goal, *, diagnostic_only=False):
         if self._orientation_active:
             goal = self._physical_goal(self._orientation_target, "world_tcp")
-        return super()._diagnose_world_obstruction(start, goal)
+        return super()._diagnose_world_obstruction(
+            start, goal, diagnostic_only=diagnostic_only)
 
     @contextmanager
-    def _linear_criteria(self, non_terminal_scale=1.):
+    def _linear_criteria(self, non_terminal_scale=1., *, hold_orientation=False):
         from curobo._src.cost.tool_pose_criteria import ToolPoseCriteria
         self._planner.update_tool_pose_criteria({FRAME: ToolPoseCriteria.disabled()})
         try:
-            with super()._linear_criteria(non_terminal_scale):
+            with super()._linear_criteria(
+                    non_terminal_scale, hold_orientation=hold_orientation):
                 yield
         finally:
             self._planner.update_tool_pose_criteria({FRAME: ToolPoseCriteria.disabled()})
@@ -132,20 +147,9 @@ class OrientationConstrainedPlanner(SynchronousPlanner):
         if target_frame != "world_tcp":
             raise ValueError("路径轴向约束只接受明确的 world_tcp 目标")
         from curobo._src.cost.tool_pose_criteria import ToolPoseCriteria
-        self._initialize_motion_planner()
-        scale = self.path_orientation_constraint["non_terminal_weight"]
         self._orientation_active = True
         self._orientation_target = np.asarray(target, dtype=float).copy()
         try:
-            self._planner.update_tool_pose_criteria({
-                self.tool_frame: ToolPoseCriteria(),
-                self.tcp_frame: ToolPoseCriteria(),
-                FRAME: ToolPoseCriteria(
-                    terminal_pose_axes_weight_factor=[0.] * 6,
-                    non_terminal_pose_axes_weight_factor=[0., 0., 0., scale, scale, 0.],
-                    project_distance_to_goal=True,
-                ),
-            })
             result = self.plan(joint_names, positions, target,
                                target_frame=target_frame, max_attempts=max_attempts,
                                diagnostic_label=diagnostic_label)
@@ -158,8 +162,9 @@ class OrientationConstrainedPlanner(SynchronousPlanner):
         finally:
             self._orientation_active = False
             self._orientation_target = None
-            self._planner.update_tool_pose_criteria({
-                self.tool_frame: ToolPoseCriteria(),
-                self.tcp_frame: ToolPoseCriteria(),
-                FRAME: ToolPoseCriteria.disabled(),
-            })
+            if self._planner is not None:
+                self._planner.update_tool_pose_criteria({
+                    self.tool_frame: ToolPoseCriteria(),
+                    self.tcp_frame: ToolPoseCriteria(),
+                    FRAME: ToolPoseCriteria.disabled(),
+                })

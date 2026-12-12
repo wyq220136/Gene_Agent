@@ -32,11 +32,16 @@ def resolve_ffmpeg() -> str:
         candidates.append(discovered)
     candidates.extend((
         str(Path(sys.executable).resolve().parent / "ffmpeg"),
-        "/data1/yuquan/miniconda3/envs/capnet/bin/ffmpeg",
     ))
+    # Conda package caches are installation-relative; never bind exports to a
+    # particular developer or robot-controller filesystem layout.
+    conda_packages = Path(sys.prefix).resolve().parent.parent / "pkgs"
     candidates.extend(str(path) for path in sorted(
-        Path("/data1/yuquan/miniconda3/pkgs").glob("ffmpeg-*/bin/ffmpeg"),
-        reverse=True,
+        conda_packages.glob("ffmpeg-*/bin/ffmpeg"), reverse=True,
+    ))
+    conda_envs = Path(sys.prefix).resolve().parent
+    candidates.extend(str(path) for path in sorted(
+        conda_envs.glob("*/bin/ffmpeg"), reverse=True,
     ))
     checked = []
     for raw in dict.fromkeys(candidates):

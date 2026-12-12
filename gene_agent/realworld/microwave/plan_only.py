@@ -7,13 +7,15 @@ import json
 from pathlib import Path
 from time import perf_counter
 import traceback
+from gene_agent.feedback.failure_location import exception_origin
 
 from gene_agent.tasks.policies.microwave_task.policy import (
     MicrowaveTaskPolicy, microwave_task_steps, default_tcp_transition)
 from gene_agent.skills.library.door.sequence import door_skill_sequence
 from gene_agent.skills import load_grasp_settings
 from .prediction import assumption_check
-from .plan_only_world import PlanOnlyWorld, PlanningFailed, write_json
+from .plan_only_world import (PlanOnlyWorld, PlanningFailed, write_json,
+                              preview_progress_scope)
 from . import door_planning as door
 from . import pick_planning as pick
 from . import insert_planning as insert
@@ -50,8 +52,10 @@ class TaskPreview:
             raise PlanningFailed(report.get("failure_category") or "planning_failed",
                                  report.get("message") or name, report)
         if report.get("success") is False:
-            raise PlanningFailed(report.get("failure_code") or "motion_planning_failed",
-                name, {k:v for k,v in report.items() if k not in {"stage", "lift_stage", "preplace_stage", "held_turn_stage"}})
+            details = {k:v for k,v in report.items()
+                       if k not in {"stage", "lift_stage", "preplace_stage", "held_turn_stage"}}
+            raise PlanningFailed.from_stage(name, stage,
+                code=report.get("failure_code"), details=details)
         self.world.motion(name, stage, **kwargs)
 
     def door_stage(self, folder, targets, phase, prefix):
@@ -74,6 +78,7 @@ class TaskPreview:
 
     def plan_door(self, spec, folder):
         from .door_macro import plan_door_macro, macro_name
+        from .door_push_chain import push_checkpoint_phase
         w, options = self.world, self.options["door"]
         config = json.loads(Path(options["config_path"]).read_text(encoding="utf-8"))
         sequence = door.observed_door_sequence(spec.door_part,
@@ -88,12 +93,13 @@ class TaskPreview:
             while index < len(targets["phases"]):
                 label = macro_name(targets["phases"][index])
                 macro = plan_door_macro(w.scene(), targets, index,
-                    planner_pool=self.pool, output_dir=folder/skill/label,
+                    planner_pool=self.pool, output_dir=folder/skill/label/f"from_{index:02d}",
                     seed=options.get("seed",123), planner_mode=options.get("planner_mode"))
                 if not macro["success"]:
                     raise PlanningFailed(macro.get("failure_category") or "door_planning_failed",
                         macro.get("failure_phase") or label, macro)
                 targets = macro["targets"]
+                checkpoint = push_checkpoint_phase(targets, index)
                 while index < len(targets["phases"]):
                     phase = targets["phases"][index]
                     if macro_name(phase) != label:
@@ -112,6 +118,9 @@ class TaskPreview:
                             collision_ref=planned["stage_collision_snapshot_ref"],
                             articulation=("microwave_door_joint",phase.door_angle_rad) if moving else None)
                     index += 1
+                    # 与真机共用宏的截止点；后半段从检查点的预测末态重新规划。
+                    if checkpoint is not None and phase.phase_id == checkpoint.phase_id:
+                        break
 
     def plan_transition(self, spec, folder):
         w, options = self.world, self.options["door"]
@@ -134,6 +143,7 @@ class TaskPreview:
             retreat = observed_tcp_pose(scene).copy(); retreat[2,3] += .02
             lifted = plan_stage(scene, "task/before_reopen/retreat_from_door", retreat,
                 planner_pool=self.pool, output=folder/"retreat_from_door",
+                linear=True, hold_orientation=True,
                 geometry_check=lambda raw: {"success": True, "source": "curobo_full_world_validation"})
             self.motion(spec.name+"/retreat_from_door", lifted)
             scene = w.scene()
@@ -302,7 +312,8 @@ class TaskPreview:
 
 
 def plan_microwave_task1(initial_scene, *, planner_pool, output_dir,
-                         subtask_options, include_knob=False):
+                         subtask_options, include_knob=False,
+                         on_preview_ready=None):
     """只接收场景和 planner，接口上无法访问设备或执行器。"""
     output = Path(output_dir).resolve()
     policy = MicrowaveTaskPolicy(include_knob=include_knob)
@@ -311,12 +322,15 @@ def plan_microwave_task1(initial_scene, *, planner_pool, output_dir,
         "mode": "plan_only", "evidence_mode": "planned_kinematic_preview",
         "execute": False, "status": "planning", "success": False,
         "planning_success": False, "task_success": None, "operation_success": False,
+        "interaction_model": "ideal_kinematic", "planning_scope": "complete_task",
         "include_knob": bool(include_knob), "planner_backend": "curobo",
         "observed_geometry": initial_scene["provenance"].get("observed_geometry"),
         "step_order": [s.name for s in specs], "steps": [], "first_failure": None,
         "claim": "完整预测规划预览；不发送真机命令，不表示夹持、接触或任务物理成功"}
     world = PlanOnlyWorld(initial_scene, output,
         max_start_error_rad=subtask_options["door"]["max_start_error_rad"])
+    if on_preview_ready is not None:
+        on_preview_ready(world)
     planner = TaskPreview(world, planner_pool, subtask_options)
     row = None
     try:
@@ -333,15 +347,26 @@ def plan_microwave_task1(initial_scene, *, planner_pool, output_dir,
             report["steps"].append(row)
             write_json(output/"task_result.json", report)
             started = perf_counter()
-            getattr(planner, "plan_"+spec.kind)(spec, output/spec.name)
+            world.update_progress(status="planning", step_id=spec.name,
+                completed_steps=sum(r["status"] == "planned" for r in report["steps"]),
+                total_steps=len(specs), stage=None, stage_status=None,
+                candidate_index=None, candidate_count=None, failure=None)
+            with preview_progress_scope(world.update_progress):
+                getattr(planner, "plan_"+spec.kind)(spec, output/spec.name)
             row.update(status="planned", predicted_end=world.state(),
                        last_stage=len(world.stages)-1, wall_time_s=perf_counter()-started)
             world.save_replay()
         report.update(status="planned", success=True, planning_success=True)
-    except Exception as error:
-        failure = (error.failure if isinstance(error, PlanningFailed) else {
+    except (Exception, KeyboardInterrupt) as error:
+        interrupted = isinstance(error, KeyboardInterrupt)
+        failure = ({"code": "planning_interrupted", "message": "纯视觉规划被中断；已保存完成的轨迹，任务尚未规划完成"}
+                   if interrupted else error.failure if isinstance(error, PlanningFailed) else {
             "code": "planning_exception", "message": f"{type(error).__name__}: {error}",
             "traceback": traceback.format_exc()})
+        failure = {**failure, "failure_origin": failure.get("failure_origin") or exception_origin(error),
+                   "traceback": traceback.format_exc()}
+        if isinstance(error, PlanningFailed):
+            failure["propagation_origin"] = exception_origin(error)
         if row is not None:
             row.update(status="failed", predicted_end=world.state(),
                        last_stage=len(world.stages)-1, failure=failure)
@@ -358,12 +383,16 @@ def plan_microwave_task1(initial_scene, *, planner_pool, output_dir,
             "status": "failed", "operation": "state_event", "predicted": True,
             "failure": failure, "planned_replay_samples": [world.sample(0.)],
             "collision_snapshot_ref": failed_collision_ref})
-        report.update(status="planning_failed",
+        report.update(status="planning_interrupted" if interrupted else "planning_failed",
                       first_failure={"step_id": None if row is None else row["step_id"], **failure})
+        if interrupted:
+            raise
     finally:
         world.save_replay()
         report.update(predicted_final=world.state(), assumptions=world.assumptions,
                       preview_ref=str(output/"plan_preview.json"),
                       completed_steps=sum(r["status"]=="planned" for r in report["steps"]))
+        world.update_progress(status=report["status"], completed_steps=report["completed_steps"],
+                              failure=report["first_failure"])
         write_json(output/"task_result.json", report)
     return report

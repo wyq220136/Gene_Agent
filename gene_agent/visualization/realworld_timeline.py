@@ -22,6 +22,46 @@ def run_root(bundle):
     return bundle.parent if bundle.name == "initial_scene" else bundle
 
 
+def load_plan_only_process(path):
+    """按提交顺序连接完整状态；候选路径不属于过程，失败仅保留停止状态。"""
+    preview = read_json(path)
+    if preview.get("source_format") != "microwave_plan_only":
+        return None
+    samples, times, phases = [], [], []
+    offset = 0.
+    names = None
+    for stage in preview.get("stages", ()):
+        saved = stage.get("planned_replay_samples") or []
+        if not saved:
+            if stage.get('status') == 'failed':
+                break
+            continue
+        local = np.asarray([s["time_s"] for s in saved], dtype=float)
+        if not np.isfinite(local).all() or local[0] < 0 or np.any(np.diff(local) < 0):
+            raise ValueError("完整过程的阶段采样时间无效")
+        for sample, time_s in zip(saved, local):
+            current = tuple(sample["joint_names"])
+            if names is not None and names != current:
+                raise ValueError("完整过程的关节名称/顺序发生变化")
+            names = current
+            samples.append(sample)
+            times.append(offset + float(time_s))
+            phases.append(stage["name"])
+        offset += max(float(local[-1]), .001)
+        if stage.get('status') == 'failed':
+            break
+    if not samples:
+        return None
+    positions = np.asarray([s["joint_positions_rad"] for s in samples], dtype=float)
+    qpos = np.asarray([s["qpos"] for s in samples], dtype=float)
+    if (not names or positions.shape != (len(samples), len(names)) or qpos.ndim != 2
+            or not np.isfinite(positions).all() or not np.isfinite(qpos).all()):
+        raise ValueError("完整过程缺少有效的具名关节或完整 qpos")
+    return dict(label="完整 plan-only 过程", source=str(path), entry_kind="trajectory",
+        joint_names=names, positions_rad=positions, qpos_samples=qpos,
+        times_s=np.asarray(times), phase_names=tuple(phases), predicted=True)
+
+
 class RealworldTimeline:
     """元数据索引常驻；点云按需解码并只缓存最近三帧。"""
     def __init__(self, bundle, scene, *, max_points=60000):
@@ -42,6 +82,7 @@ class RealworldTimeline:
             self.setup = read_json(self.resolve(setups[0]))
         self.frames, self.warnings = [], []
         self.trajectories, self.feedback = [], []
+        self.process = None
         self.report_signature = None
         self.refresh()
         self.refresh_reports()
@@ -122,6 +163,15 @@ class RealworldTimeline:
             return False
         self.report_signature = signature
         self.trajectories = _load_trajectories(self.root, self.root / "_viewer_index", {})
+        preview = self.root / "plan_preview.json"
+        if preview.is_file():
+            try:
+                self.process = load_plan_only_process(preview)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                self.process = None
+                message = f"完整过程回放不可用：{error}"
+                if message not in self.warnings:
+                    self.warnings.append(message)
         feedback, seen = [], set()
         def visit(value, source, context=None):
             if isinstance(value, dict):
@@ -222,6 +272,7 @@ class RealworldTimeline:
 
     def summary(self):
         return dict(observation_count=len(self.frames), trajectory_count=len(self.trajectories), gripper_feedback_count=len(self.feedback),
+                    process_sample_count=0 if self.process is None else len(self.process["times_s"]),
                     world_frame=self.scene["snapshot"].get("world_frame"),
                     T_world_sdk=self.world_sdk.tolist(), warnings=self.warnings,
                     frames=[dict(label=row["label"], frame_number=row["frame_number"],

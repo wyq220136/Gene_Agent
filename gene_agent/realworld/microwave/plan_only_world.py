@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
+import os
 from pathlib import Path
+import tempfile
 
 import mujoco
 import numpy as np
@@ -13,16 +17,62 @@ from gene_agent.motion.curobo.scene import export_collision_scene
 from .prediction import SOURCE, report_basis, assumption_check
 
 
+_PROGRESS = ContextVar("microwave_preview_progress", default=None)
+
+
+@contextmanager
+def preview_progress_scope(callback):
+    token = _PROGRESS.set(callback)
+    try:
+        yield
+    finally:
+        _PROGRESS.reset(token)
+
+
+def report_preview_progress(**fields):
+    callback = _PROGRESS.get()
+    if callback is not None:
+        callback(**fields)
+
+
 def write_json(path, value):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(json.dumps(value, ensure_ascii=False, indent=2,
-                                    allow_nan=False) + "\n", encoding="utf-8")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(value, ensure_ascii=False, indent=2,
+                         allow_nan=False) + "\n"
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp",
+                                     dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
 
 
 class PlanningFailed(RuntimeError):
     def __init__(self, code, message, details=None):
         super().__init__(message)
         self.failure = {"code": code, "message": message, "details": details}
+
+    @classmethod
+    def from_stage(cls, name, stage, *, code=None, details=None):
+        """失败阶段完整保留；任务停止异常不覆盖真实后端的原因和来源。"""
+        payload = {**(details or {}), "stage": stage.to_dict()}
+        failure = stage.result.failure if stage.result is not None else None
+        error = cls(code or (failure.kind.value if failure is not None else "motion_planning_failed"),
+                    name + (": " + failure.summary if failure is not None else ""), payload)
+        error.failure["phase_id"] = name
+        if failure is not None:
+            origin = failure.details.get("failure_origin")
+            if origin:
+                error.failure["failure_origin"] = origin
+        return error
 
 
 class PlanOnlyWorld:
@@ -53,7 +103,13 @@ class PlanOnlyWorld:
         self._scene = None
         self._collision_refs = {}
         self._indexed_snapshots = set()
+        self.planning_progress = {}
         write_json(self.output / "initial_scene.json", initial_scene)
+
+    def update_progress(self, **fields):
+        """候选预检还没有提交轨迹时，也向 Viser 显示当前正在求解的位置。"""
+        self.planning_progress.update(fields)
+        write_json(self.output / "planning_progress.json", self.planning_progress)
 
     def pose(self, name, *, site=False):
         item = self.data.site(name) if site else self.data.body(name)
@@ -142,6 +198,9 @@ class PlanOnlyWorld:
         self.stages.append(row)
         self.revision += 1
         self._scene = None
+        # Publish a complete, parseable prefix after every planned stage so a
+        # live Viser viewer can refresh while the remaining task is planning.
+        self.save_replay()
 
     def event(self, name, *, width=None, attach=None, duration_s=.2, assumption=None):
         scene = self.scene()
@@ -186,8 +245,7 @@ class PlanOnlyWorld:
             self.stages.append({**stage.to_dict(), "name": name, "status": "failed",
                 "operation": None if stage.request is None else stage.request.operation.value,
                 "planned_replay_samples": [], "collision_snapshot_ref": collision_ref})
-            failure = stage.to_dict()
-            raise PlanningFailed("motion_planning_failed", name, failure)
+            raise PlanningFailed.from_stage(name, stage)
         result, request = stage.result, stage.request
         if result.backend == "composite":
             from .pick_preview_compat import prepare_approach_preview
@@ -238,7 +296,7 @@ class PlanOnlyWorld:
                         "trajectory_range_rad": [float(positions[:,index].min()),
                                                  float(positions[:,index].max())]})
         collision_ref = collision_ref or self.collision_ref(request.scene.snapshot_sha256)
-        if json.loads(Path(collision_ref).read_text())["snapshot_sha256"] != request.scene.snapshot_sha256:
+        if json.loads(Path(collision_ref).read_text(encoding="utf-8"))["snapshot_sha256"] != request.scene.snapshot_sha256:
             raise ValueError("预览碰撞显示层与本阶段实际规划请求不一致")
         samples = []
         initial_angle = self.joint(articulation[0]) if articulation else None

@@ -5,13 +5,110 @@ import numpy as np
 from gene_agent.visualization import realworld_dashboard as module
 
 
-def test_failed_target_fk_error_line_and_candidate_are_consistent(monkeypatch):
+def test_playback_uses_saved_time_speed_and_fps_and_stops_at_last_frame():
+    app = module.RealworldDashboard.__new__(module.RealworldDashboard)
+    row = dict(label='pull', source='plan_preview.json', entry_kind='trajectory',
+               positions_rad=np.zeros((5, 1)), times_s=np.array([0., .2, .5, 1., 2.]))
+    app._selected_plan = lambda: row
+    app.plan_frame = SimpleNamespace(value=0)
+    app.plan_speed = SimpleNamespace(value=2.)
+    app.plan_fps = SimpleNamespace(value=10)
+    app.last_tick, app.playing, app.dirty = 10., True, False
+    app._log_lines, app._log_keys = [], set()
+    app.runtime_log = SimpleNamespace(content='')
+    app._advance_plan_playback(10.05)
+    assert app.plan_frame.value == 0 and not app.dirty  # 未达到显示帧间隔。
+    app._advance_plan_playback(10.25)
+    assert app.plan_frame.value == 2  # .25 秒墙钟 × 2 倍速 = .5 秒轨迹时间。
+    app._advance_plan_playback(11.)
+    assert app.plan_frame.value == 4 and not app.playing
+    app.playing = True
+    app._advance_plan_playback(12.)
+    assert app.plan_frame.value == 4 and not app.playing  # 末帧不会取模回到起点。
+    app.rewind_plan()
+    assert app.plan_frame.value == 0 and not app.playing
+    app.plan_speed.value, app.plan_fps.value = .5, 20
+    app.last_tick = 12.
+    app._advance_plan_playback(12.4)
+    assert app.plan_frame.value == 1  # 改帧率不改变播放速度。
+
+
+def test_task_exception_keeps_failure_position_and_prints_original_error(tmp_path):
+    import json
+    from gene_agent.visualization.realworld_failed_plans import (
+        viewer_failures, failed_plan_entries, detailed_failure_markdown)
+    message = "KeyError: 'push_open/06_push_05'"
+    traceback = 'Traceback (most recent call last):\n  File "plan_only.py", line 108\n'+message
+    report = dict(mode='plan_only', first_failure=dict(step_id='open_door_first',
+        code='planning_exception', message=message, traceback=traceback),
+        predicted_final=dict(qpos=[.3], joint_names=['right_joint_1'], joint_positions_rad=[.3]))
+    (tmp_path/'task_result.json').write_text(json.dumps(report), encoding='utf-8')
+    failures = viewer_failures(tmp_path, [])
+    assert viewer_failures(tmp_path, failures) == failures
+    rows = failed_plan_entries(tmp_path, failures)
+    assert len(rows) == 1 and rows[0]['entry_kind'] == 'failed_state'
+    np.testing.assert_array_equal(rows[0]['qpos_samples'], [[.3]])
+    assert traceback in detailed_failure_markdown(rows[0])
+    assert rows[0]['failure_annotations'][0]['text'] == message
+    app = module.RealworldDashboard.__new__(module.RealworldDashboard)
+    app.timeline, app.failures = SimpleNamespace(root=tmp_path), failures
+    app._log_lines, app._log_keys = [], set()
+    app.runtime_log = SimpleNamespace(content='')
+    app._refresh_runtime_log()
+    assert '[ERROR] [open_door_first]' in app.runtime_log.content
+    assert message in app.runtime_log.content and 'plan_only.py' in app.runtime_log.content
+    before = app.runtime_log.content
+    app._refresh_runtime_log()
+    assert app.runtime_log.content == before  # 跟随刷新不能无限重复打印同一异常。
+
+
+def test_planning_log_shows_active_candidate_after_hold_and_completion(tmp_path):
+    import json
+    app = module.RealworldDashboard.__new__(module.RealworldDashboard)
+    app.timeline, app.failures = SimpleNamespace(root=tmp_path), []
+    app._log_lines, app._log_keys = [], set()
+    app.runtime_log = SimpleNamespace(content='')
+    (tmp_path / 'task_result.json').write_text(json.dumps(dict(mode='plan_only', status='planning')))
+    path = tmp_path / 'planning_progress.json'
+    path.write_text(json.dumps(dict(status='planning', step_id='insert_bowl',
+        candidate_index=12, candidate_count=30, stage='preplace', stage_status='planning')))
+    app._refresh_runtime_log()
+    assert '[INFO] [insert_bowl]' in app.runtime_log.content
+    assert '13/30' in app.runtime_log.content and 'preplace' in app.runtime_log.content
+    before = app.runtime_log.content
+    app._refresh_runtime_log()
+    assert app.runtime_log.content == before
+    path.write_text(json.dumps(dict(status='planned')))
+    (tmp_path / 'task_result.json').write_text(json.dumps(dict(mode='plan_only',
+        planning_success=True, completed_steps=13, step_order=list(range(13)))))
+    app._refresh_runtime_log()
+    assert '完整任务规划完成：13/13' in app.runtime_log.content
+
+
+def test_completed_task_ignores_stale_failure_progress_and_saved_candidate_rows(tmp_path):
+    import json
+    app = module.RealworldDashboard.__new__(module.RealworldDashboard)
+    app.timeline = SimpleNamespace(root=tmp_path)
+    app.failures = [dict(phase_id='insert_bowl/retreat_lift', terminal=False, result_ref='candidate/stage.json')]
+    app._log_lines, app._log_keys = [], set()
+    app.runtime_log = SimpleNamespace(content='')
+    (tmp_path/'task_result.json').write_text(json.dumps(dict(mode='plan_only', status='planned',
+        planning_success=True, completed_steps=13, step_order=list(range(13)), first_failure=None)))
+    (tmp_path/'planning_progress.json').write_text(json.dumps(dict(status='planning',
+        step_id='insert_bowl', stage='retreat_lift', stage_status='failed',
+        failure=dict(result=dict(success=False)))))
+    app._refresh_runtime_log()
+    assert '完整任务规划完成：13/13' in app.runtime_log.content
+    assert '[WARN]' not in app.runtime_log.content and '[ERROR]' not in app.runtime_log.content
+    assert '规划中' not in app.runtime_log.content and 'retreat_lift' not in app.runtime_log.content
+
+
+def test_failed_target_uses_fork_without_connector_and_candidate_keeps_own_state():
     model=mujoco.MjModel.from_xml_string('<mujoco><worldbody><body><joint name="q" type="hinge"/><geom size=".01" mass="1"/></body></worldbody></mujoco>')
     data=mujoco.MjData(model)
-    frames=[];lines=[];updates=[]
-    scene=SimpleNamespace(add_frame=lambda path,**kw:frames.append((path,kw)) or SimpleNamespace(remove=lambda:None),
+    lines=[];updates=[]
+    scene=SimpleNamespace(add_line_segments=lambda path,**kw:lines.append((path,kw)) or SimpleNamespace(remove=lambda:None),
         add_label=lambda *a,**kw:SimpleNamespace(remove=lambda:None))
-    monkeypatch.setattr(module,'_add_line_segments_compat',lambda server,path,**kw:lines.append(kw) or SimpleNamespace(remove=lambda:None))
     app=module.RealworldDashboard.__new__(module.RealworldDashboard)
     target=np.eye(4);target[:3,3]=[.3,.2,.1]
     fk=target.copy();fk[2,3]-=.012
@@ -30,11 +127,12 @@ def test_failed_target_fk_error_line_and_candidate_are_consistent(monkeypatch):
     app.robot=SimpleNamespace(update_visuals=lambda data:updates.append(data.qpos.copy()))
     app.robot_root=SimpleNamespace(visible=False)
     app._failure()
-    np.testing.assert_allclose(frames[0][1]['position'],target[:3,3])
-    np.testing.assert_allclose(frames[1][1]['position'],fk[:3,3])
-    np.testing.assert_allclose(lines[0]['points'],[[fk[:3,3],target[:3,3]]])
+    from gene_agent.visualization.curobo_failure import _fork_segments
+    assert len(lines) == 1 and lines[0][0].endswith('/gripper')
+    np.testing.assert_allclose(lines[0][1]['points'], target[:3,3]+1.8*(np.asarray(_fork_segments(target))-target[:3,3]))
+    assert lines[0][1]['thickness'] == .010
     np.testing.assert_allclose(updates[-1],[.4])
-    assert '不是实测终态' in app.failure_info.content and '同帧点云缺失' in app.failure_info.content
+    assert '失败 IK 数值候选' in app.failure_info.content
     app.failure_candidate.value=False
     app._failure()
     np.testing.assert_allclose(updates[-1],[.1])
@@ -115,7 +213,7 @@ def test_planning_view_includes_failed_target_without_fabricating_a_path(monkeyp
     removed=[];markers=[];updates=[]
     def handle(path,**kwargs):
         markers.append((path,kwargs));return SimpleNamespace(remove=lambda:removed.append(path))
-    app.server=SimpleNamespace(scene=SimpleNamespace(add_frame=handle,
+    app.server=SimpleNamespace(scene=SimpleNamespace(add_frame=handle,add_line_segments=handle,
         add_label=lambda path,text,**kwargs:handle(path,**kwargs),add_icosphere=handle))
     app.plan_target_handles=[];app.path_handle=SimpleNamespace(remove=lambda:removed.append('old_path'))
     app.data=data;app.model=model;app.base_qpos=data.qpos.copy()
@@ -129,7 +227,9 @@ def test_planning_view_includes_failed_target_without_fabricating_a_path(monkeyp
     assert '起点手指与门板重叠' in app.plan_info.content
     assert '未生成轨迹 / 未执行' in app.plan_target_info.content
     np.testing.assert_allclose(updates[-1],[.4])
-    np.testing.assert_array_equal(markers[0][1]['position'],target[:3,3])
+    from gene_agent.visualization.curobo_failure import _fork_segments
+    assert markers[0][0].endswith('/gripper')
+    np.testing.assert_allclose(markers[0][1]['points'],target[:3,3]+1.8*(np.asarray(_fork_segments(target))-target[:3,3]))
     app.toggle_play();assert not app.playing
     # 返回成功轨迹后恢复播放；不能残留失败目标或旧路径。
     monkeypatch.setattr(module,'_add_line_segments_compat',lambda *a,**kw:SimpleNamespace(remove=lambda:None))

@@ -299,6 +299,50 @@ def test_grasp_uses_candidate_opening_widths_before_and_after_contact():
     assert result.stage("approach").status == "planned"
 
 
+def test_candidate_priority_groups_rank_group_minimum_joint_travel_first():
+    class JointConditionedPlanner(Planner):
+        def evaluate_candidates(self, requests):
+            self.requests.extend(requests)
+            results = []
+            for request in requests:
+                if request.request_id.endswith(":final_ik"):
+                    results.append(self._result(request, success=True))
+                    continue
+                if not request.request_id.endswith(":pregrasp_ik_00"):
+                    results.append(self._result(request, success=False))
+                    continue
+                endpoint = 1.5 if request.request_id.startswith("a:") else .3
+                results.append(MotionResult(
+                    request.request_id, request.operation, True, "fake",
+                    PlannerMode.DEVELOPMENT, .01,
+                    goal_state=JointState(("j1",), (endpoint,)),
+                ))
+            return tuple(results)
+
+        def plan(self, request):
+            self.requests.append(request)
+            if request.request_id.endswith(":pregrasp_ik_00"):
+                endpoint = 1.5 if request.request_id.startswith("a:") else .3
+                return MotionResult(
+                    request.request_id, request.operation, True, "fake",
+                    PlannerMode.DEVELOPMENT, .01,
+                    goal_state=JointState(("j1",), (endpoint,)),
+                )
+            return self._result(request, success=True)
+
+    planner = JointConditionedPlanner(linear_success=True)
+    result = PickSkill().plan(
+        planner, (_proposal("a"), _proposal("b", .4)), _context(),
+        GraspSettings(candidate_selection="legacy_ik", max_pregrasp_joint_travel_rad=2.),
+        candidate_priority_groups={"a": 0, "b": 1},
+    )
+    assert result.selected_candidate_id == "b"
+    ranking = next(row for row in result.attempts
+                   if row["stage"] == "candidate_joint_state_ranking")
+    assert ranking["ranking_keys"][0] == "group_minimum_joint_travel"
+    assert [row["priority_group_index"] for row in ranking["candidates"]] == [1, 0]
+
+
 def test_grasp_keeps_pregrasp_strict_but_routes_target_contact_to_its_scene():
     """抓碗时允许碰目标的最终抓取/接近，不能污染 pregrasp 避碰。"""
     strict = Planner(linear_success=False)

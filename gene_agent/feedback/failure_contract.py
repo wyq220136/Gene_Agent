@@ -43,6 +43,10 @@ def raw_motion_result(value):
     """保留原始 category/status/detail；公共 MotionResult 转成仿真原生读取形式。"""
     value = value.to_dict() if hasattr(value, "to_dict") else value
     value = mapping(value)
+    from gene_agent.feedback.failure_location import failed_motion_stage
+    stage = failed_motion_stage(value)
+    if stage is not None:
+        return raw_motion_result(stage["result"])
     failure = mapping(value.get("failure"))
     if failure.get("kind") and (value.get("backend") or "metrics" in value):
         details = mapping(failure.get("details"))

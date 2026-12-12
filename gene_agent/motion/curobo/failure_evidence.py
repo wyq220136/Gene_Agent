@@ -12,6 +12,48 @@ def _array(value):
     return np.asarray(value)
 
 
+def collect_returned_path_evidence(planner, result, raw, collision, error):
+    """先检查本次返回路径的全部离散点；这一步不消耗补充IK预算。"""
+    from gene_agent.feedback.failure_location import failure_paths
+    paths = failure_paths(result)
+    if not paths and raw is not None:
+        solution = getattr(raw, 'js_solution', None)
+        values = getattr(solution, 'position', None)
+        if values is not None:
+            try:
+                values = (planner._solution_positions(solution) if hasattr(planner, '_solution_positions')
+                          else _array(values))
+                paths = [dict(trajectory_index=i, positions_rad=path.tolist()) for i, path in enumerate(
+                    values.reshape(-1, values.shape[-2], len(planner.joint_names)))]
+            except Exception as exc:
+                error('read_returned_paths', exc)
+    for number, path in enumerate(paths):
+        q = np.asarray(path['positions_rad'], dtype=float)
+        path.update(waypoint_count=len(q), check_scope='returned_discrete_waypoints')
+        try:
+            valid = [bool(v) for v in planner._configuration_validity(q)]
+            if len(valid) != len(q):
+                raise ValueError('路径检查返回的有效性数量与采样点数不一致')
+            invalid = [i for i, ok in enumerate(valid) if not ok]
+            path.update(checked=True, waypoint_validity=valid,
+                first_invalid_waypoint=invalid[0] if invalid else None)
+            if invalid:
+                first = invalid[0]
+                path['first_invalid_configuration'] = q[first].tolist()
+                path['collision'] = collision(q[first], f'failed_path_{number}_waypoint_{first}')
+        except Exception as exc:
+            error(f'failure_path_constraints:{number}', exc)
+        try:
+            poses = np.asarray(planner.fk_batch(planner.joint_names, q))
+            path['tcp_path_world_m'] = poses[:, :3, 3].tolist()
+            first = path.get('first_invalid_waypoint')
+            if first is not None:
+                path['first_invalid_tcp_pose_world'] = poses[first].tolist()
+        except Exception as exc:
+            error(f'failure_path_fk:{number}', exc)
+    return paths
+
+
 def collect_solver_failure_evidence(planner, result, *, start, goal, target,
                                     target_frame, operation, positions, raw=None):
     from .core import summarize_ik_failure, annotate_tcp_pose_errors
@@ -30,6 +72,18 @@ def collect_solver_failure_evidence(planner, result, *, start, goal, target,
     def error(label, exc):
         report["errors"].append(dict(operation=label, error=f"{type(exc).__name__}: {exc}",
                                      traceback=traceback.format_exc()))
+    collision_cache = {}
+    def collision(q, label):
+        key = tuple(float(v) for v in q)
+        if key not in collision_cache:
+            collision_cache[key] = planner._collision_diagnostic(q, context_label=label, diagnostic_only=True)
+        return copy.deepcopy(collision_cache[key])
+    if operation != 'ik':
+        report['returned_paths'] = collect_returned_path_evidence(planner, result, raw, collision, error)
+    try:
+        report['start'] = collision(positions, 'failed_request_start')
+    except Exception as exc:
+        error('failure_start_collision_attribution', exc)
     if raw is not None:
         for name in ("success", "status", "feasible", "valid_query", "ik_success",
                      "position_error", "rotation_error", "constraint", "cost", "dt"):
@@ -71,17 +125,6 @@ def collect_solver_failure_evidence(planner, result, *, start, goal, target,
     if ik:
         report["facts"].append(f"完整场景补充IK：{ik.get('successful_seed_count')}/{ik.get('seed_count')}；"
                                f"已保存所有返回种子的关节值、原始标志及world TCP FK误差。")
-    collision_cache = {}
-    def collision(q, label):
-        key = tuple(float(v) for v in q)
-        if key not in collision_cache:
-            collision_cache[key] = planner._collision_diagnostic(q, context_label=label, diagnostic_only=True)
-        return copy.deepcopy(collision_cache[key])
-    if budget.allow("failure_start_collision_attribution"):
-        try:
-            report["start"] = collision(positions, "failed_request_start")
-        except Exception as exc:
-            error("failure_start_collision_attribution", exc)
     if report["start"]:
         check = report["start"]
         report["facts"].append("失败起点：场景碰撞="+str(check.get("scene_collision"))
@@ -123,29 +166,9 @@ def collect_solver_failure_evidence(planner, result, *, start, goal, target,
         report["facts"].append("去除世界障碍的IK对照：success="+str(world_probe.get("relaxed_ik_success"))
             +"；此对照仍保留自碰撞和关节限位。")
         pair_facts(world_probe.get("strict_collision_check") or {}, "无世界障碍IK解放回原场景")
-    solution = getattr(getattr(raw, "js_solution", None), "position", None) if raw is not None else None
-    if solution is not None:
-        try:
-            paths = _array(solution).reshape(-1, _array(solution).shape[-2], len(planner.joint_names))
-            for index, path in enumerate(paths):
-                row = dict(trajectory_index=index, positions_rad=path.tolist(),
-                           waypoint_count=len(path), checked=False, check_scope="returned_discrete_waypoints")
-                report["returned_paths"].append(row)
-                if not budget.allow("failure_path_constraints"):
-                    continue
-                try:
-                    valid = planner._configuration_validity(path)
-                    row.update(checked=True, waypoint_validity=valid,
-                        first_invalid_waypoint=next((i for i, ok in enumerate(valid) if not ok), None))
-                    first = row["first_invalid_waypoint"]
-                    if first is not None and budget.allow("failure_path_collision_attribution"):
-                        row["first_invalid_configuration"] = path[first].tolist()
-                        row["collision"] = collision(path[first], "failed_path_waypoint_"+str(first))
-                        pair_facts(row["collision"], f"候选轨迹#{index}/点#{first}")
-                except Exception as exc:
-                    error("failure_path_constraints:"+str(index), exc)
-        except Exception as exc:
-            error("read_returned_paths", exc)
+    for path in report['returned_paths']:
+        if path.get('collision'):
+            pair_facts(path['collision'], f"候选轨迹#{path.get('trajectory_index', 0)}/点#{path['first_invalid_waypoint']}")
     start_check = report["start"] or {}
     start_flags = [name for name in ("scene_collision", "self_collision", "joint_limit_violation")
                    if start_check.get(name) is True]
@@ -156,6 +179,9 @@ def collect_solver_failure_evidence(planner, result, *, start, goal, target,
     elif bad_paths:
         report["conclusion"] = "返回候选轨迹含已查实无效的离散点；已记录各轨迹首个失败点及碰撞双方。"
         report["classification"] = "confirmed_invalid_returned_path"
+    elif result.get('status') in {'pivot_path_rejected', 'linear_path_rejected'}:
+        report['conclusion'] = result['message']
+        report['classification'] = 'path_shape_rejected'
     elif witness:
         report["conclusion"] = "完整场景IK已返回可行关节解且TCP FK核对通过；本次停止在轨迹优化，未得到可执行路径。"
         report["classification"] = "validated_goal_but_path_optimizer_failed"
@@ -164,7 +190,7 @@ def collect_solver_failure_evidence(planner, result, *, start, goal, target,
         report["conclusion"] = "已查实到达目标的返回候选违反约束；逐候选碰撞双方和限位见证据，未证明其他分支不存在。"
         report["classification"] = "confirmed_invalid_goal_candidates"
     else:
-        report["conclusion"] = "记录的IK搜索未产生经完整场景及TCP FK验证的目标解；这项搜索结果不等于绝对不可达证明。"
+        report["conclusion"] = "目标IK求解失败。"
         report["classification"] = "no_validated_goal_in_recorded_search"
     report["budget"] = budget.to_dict()
     report["collection_status"] = "partial" if report["errors"] or budget.skipped else "collected"

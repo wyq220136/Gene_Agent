@@ -66,7 +66,7 @@ def run_observed_bowl_insert(
         "execute": bool(execute), "status": "not_started",
         "insert_success": False, "first_failure": None,
         "stages": rows,
-        "claim": "逐段实际状态与现场后置条件；规划直线不等于 Bowl 已进入炉内",
+        "claim": "逐段实际状态与现场后置条件；规划轨迹不等于 Bowl 已进入炉内",
     }
 
     def save() -> dict:

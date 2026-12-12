@@ -122,6 +122,46 @@ def _load_trajectories(run: Path, selection_path: Path, selection: dict) -> list
             except (OSError, ValueError, json.JSONDecodeError):
                 continue
     rows, seen = [], {}
+    previews = [(path, value) for path, value in sources
+                if value.get("source_format") == "microwave_plan_only"]
+    # 完整预览是按操作提交的状态链。候选筛选、宏预检的臂轨迹不是已提交
+    # 的动作，不能接在它后面播放，更不能用初始 qpos 重置门和碗。
+    if previews:
+        sources = [(path, value) for path, value in previews
+                   if path == run / "plan_preview.json"] or previews
+    # 完整运动学记录包含门角、夹爪和碗的 free joint；只读臂轨迹会丢掉物体随动。
+    # 保留原阶段顺序，不能用相同臂关节去重掉闭爪/附着/松爪事件。
+    for path, value in sources:
+        if value.get("source_format") != "microwave_plan_only":
+            continue
+        for stage in value.get("stages", ()):
+            if stage.get('status') == 'failed':
+                break
+            samples = stage.get("planned_replay_samples") or []
+            if not samples or stage.get("status") == "failed":
+                continue
+            names = tuple(samples[0]["joint_names"])
+            positions = np.asarray([s["joint_positions_rad"] for s in samples], dtype=float)
+            qpos = np.asarray([s["qpos"] for s in samples], dtype=float)
+            times = np.asarray([s["time_s"] for s in samples], dtype=float)
+            if (not names or positions.shape != (len(samples), len(names))
+                    or qpos.ndim != 2 or not np.isfinite(qpos).all()
+                    or not np.isfinite(positions).all() or not np.isfinite(times).all()):
+                continue
+            target = (stage.get("request") or {}).get("target") or {}
+            pose = target.get("matrix") if target.get("frame") == "world_tcp" else None
+            row = dict(label=stage["name"], source=str(path), joint_names=names,
+                       positions_rad=positions, times_s=times, qpos_samples=qpos,
+                       base_qpos_snapshot=qpos[0], predicted=True,
+                       target_tcp_pose_world=None if pose is None else np.asarray(pose),
+                       target_source=str(path) if pose is not None else None)
+            rows.append(row)
+            digest = hashlib.sha256(
+                json.dumps([names, positions.tolist()], separators=(",", ":")).encode()
+            ).hexdigest()
+            seen.setdefault(digest, row)
+    if previews:
+        return rows
     for path, value in sources:
         for label, source, trajectory, target in _trajectory_rows(
                 value, source=str(path), context=path.stem):
@@ -154,6 +194,15 @@ def _load_trajectories(run: Path, selection_path: Path, selection: dict) -> list
             seen[digest] = row
             rows.append(row)
     return rows
+
+
+def apply_trajectory_frame(model, data, trajectory, index, base_qpos):
+    """优先恢复已保存的完整场景；旧日志仅有机械臂轨迹时保留其原语义。"""
+    samples = trajectory.get("qpos_samples")
+    data.qpos[:] = base_qpos if samples is None else samples[index]
+    for name, value in zip(trajectory["joint_names"], trajectory["positions_rad"][index], strict=True):
+        data.qpos[model.joint(name).qposadr[0]] = float(value)
+    mujoco.mj_forward(model, data)
 
 
 def load_pick_debug(run_source, *, selection=None, scene_snapshot_sha256=None):
@@ -419,10 +468,8 @@ class RealworldPickDebugOverlay:
         scratch = mujoco.MjData(self.model)
         scratch.qpos[:] = self.base_qpos
         points = []
-        for positions in trajectory["positions_rad"]:
-            for name, value in zip(trajectory["joint_names"], positions, strict=True):
-                scratch.qpos[self.model.joint(name).qposadr[0]] = float(value)
-            mujoco.mj_forward(self.model, scratch)
+        for index in range(len(trajectory["positions_rad"])):
+            apply_trajectory_frame(self.model, scratch, trajectory, index, self.base_qpos)
             points.append(np.asarray(scratch.site(site_name).xpos).copy())
         return np.asarray(points)
 
@@ -453,10 +500,7 @@ class RealworldPickDebugOverlay:
         if trajectory is None:
             return
         index = min(int(self.frame_control.value), len(trajectory["positions_rad"]) - 1)
-        self.data.qpos[:] = self.base_qpos
-        for name, value in zip(trajectory["joint_names"], trajectory["positions_rad"][index], strict=True):
-            self.data.qpos[self.model.joint(name).qposadr[0]] = float(value)
-        mujoco.mj_forward(self.model, self.data)
+        apply_trajectory_frame(self.model, self.data, trajectory, index, self.base_qpos)
         self.renderer.update_visuals(self.data)
         self.renderer.set_robot_spheres_visible(index == 0)
 

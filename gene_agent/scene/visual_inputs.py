@@ -303,7 +303,8 @@ class VisualInputs:
                     mesh=trimesh.load_mesh(row['mesh_path'],process=False)
                     if isinstance(mesh,trimesh.Scene):mesh=mesh.to_geometry()
                     mesh=mesh.copy();mesh.vertices*=np.asarray(row.get('scale',[1,1,1]))
-                    digest=_digest(dict(path=str(row['mesh_path']),scale=row.get('scale',[1,1,1])))[:16]
+                    scale=np.asarray(row.get('scale',[1,1,1]),dtype=float)
+                    digest=_digest(dict(path=str(row['mesh_path']),scale=scale.tolist()))[:16]
                     path=self.output/'collision_meshes'/f'{digest}.obj'
                     path.parent.mkdir(parents=True,exist_ok=True)
                     if not path.exists():mesh.export(path)

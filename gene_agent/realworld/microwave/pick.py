@@ -263,6 +263,7 @@ def run_observed_bowl_grasp(
                     max_bowl_rotation_rad=max_bowl_rotation_rad,
                     max_gripper_width_error_m=max_gripper_width_error_m,
                     scene_revision=index,
+                    max_start_error_rad=max_start_error_rad,
                 )
                 row["plan"] = {**planned, "stage": planned["stage"].to_dict()}
                 if not planned["success"]:
@@ -270,10 +271,7 @@ def run_observed_bowl_grasp(
                     report.update(status="failed", first_failure={
                         "code": planned.get("failure_code") or "motion_planning_failed",
                         "stage": name,
-                        "message": ("抓碗目标接触复核发现非法碰撞"
-                                    if planned.get("failure_code") == "collision_postcheck_rejected"
-                                    else "抓碗运动阶段没有可执行轨迹"),
-                        "contact_postcheck": planned.get("contact_postcheck"),
+                        "message": "抓碗运动阶段没有可执行轨迹",
                     })
                     return {'success': False}
                 runtime = make_runtime(planned["stage_collision_snapshot_sha256"])

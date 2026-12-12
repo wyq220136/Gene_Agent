@@ -135,6 +135,42 @@ def test_nominal_table_target_equal_reference_before_sim_only_contact_sweep(scen
     goal=actual[0]@actual[1]
     np.testing.assert_allclose(goal[:3,1],[0,0,1],atol=1e-12)
 
+
+@pytest.mark.parametrize("angles", [(2., -3., 40.), (-5., 4., -65.)])
+def test_tilted_microwave_insert_and_retreat_use_horizontal_direction(scene, monkeypatch, angles):
+    import mujoco
+    from gene_agent.realworld.scene import observed_tcp_pose
+    frozen = planning.frozen_geometry(scene)
+    body = frozen.model.body("microwave")
+    quaternion = Rotation.from_euler("xyz", angles, degrees=True).as_quat()
+    frozen.model.body_quat[body.id] = quaternion[[3, 0, 1, 2]]
+    mujoco.mj_forward(frozen.model, frozen.data)
+    pose = np.eye(4)
+    pose[:3, :3] = frozen.data.body("microwave").xmat.reshape(3, 3)
+    pose[:3, 3] = frozen.data.body("microwave").xpos
+    inward = geometry.horizontal_insert_direction(pose)
+    assert inward[2] == 0.
+    assert np.linalg.norm(inward) == pytest.approx(1.)
+    np.testing.assert_allclose(inward[:2], pose[:2, 1] / np.linalg.norm(pose[:2, 1]))
+    directions = []
+    original = geometry.object_relative_insert_targets
+    def capture(goal, attachment, direction):
+        directions.append(direction.copy())
+        return original(goal, attachment, direction)
+    monkeypatch.setattr(geometry, "object_relative_insert_targets", capture)
+    bowl = np.asarray(scene["provenance"]["aligned_object_poses_world"]["Bowl/Bowl_0"])
+    relation = np.linalg.inv(observed_tcp_pose(scene)) @ bowl
+    families = geometry.insert_candidate_families(frozen, bowl, relation)
+    assert families and directions
+    for direction in directions:
+        np.testing.assert_allclose(direction, inward)
+    for family in families:
+        targets = family["targets"]
+        delta = targets["insert"][:3, 3] - targets["preplace"][:3, 3]
+        # 炉外准备点仍保留原有 40mm 净空；柜体倾斜不会再叠加竖直漂移。
+        assert delta[2] == pytest.approx(-.04, abs=1e-12)
+        np.testing.assert_allclose(delta[:2], inward[:2] * .16, atol=1e-12)
+
 def test_geometry_adapter_has_no_execution_or_step_interface(scene):
     frozen=planning.frozen_geometry(scene)
     for name in ("step","execute","attach_simulation_object"):
@@ -216,7 +252,7 @@ def test_real_insert_executes_clearance_lift_from_actual_feedback(tmp_path,monke
     action=[];reads=[]
     from gene_agent.motion.model import MotionRequest, MotionOperation, PlanningSceneRef, JointState, CollisionPolicy
     def stage(name):
-        req = MotionRequest(name, MotionOperation.LINEAR_TCP if name != "preplace" else MotionOperation.PLAN,
+        req = MotionRequest(name, MotionOperation.PLAN if name in {"preplace", "insert"} else MotionOperation.LINEAR_TCP,
             "right", JointState(("j1","j2"), (.1,.2)), PoseTarget("world_tcp",np.eye(4)),
             PlanningSceneRef(0, "attached" if name in {"insert","preplace"} else "now", "full_world"),
             CollisionPolicy(),seed=123)
@@ -258,6 +294,8 @@ def test_real_insert_executes_clearance_lift_from_actual_feedback(tmp_path,monke
                 "grippers":{"right":{"width_range_m":[0.,.08]}}}}
     class Runtime:
         def run_motion_stage(self,stage,*,execute):
+            if stage.name == "insert":
+                assert stage.request.operation is MotionOperation.PLAN
             action.append(stage.name)
             return {"source_format":"realworld_motion_stage","status":"executed","success":True,
                 "measured_end":{"joint_names":["j1","j2"],"positions_rad":[.1,.2]}}

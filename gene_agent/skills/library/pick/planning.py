@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Hashable, Mapping, Sequence
 from itertools import islice
 
 import numpy as np
@@ -138,6 +138,7 @@ class GraspSkill:
         candidate_postcheck=None,
         final_ik_evidence=None,
         pregrasp_request_cache=None,
+        candidate_priority_groups: Mapping[str, Hashable] | None = None,
     ) -> SkillPlan:
         """按配置筛抓取候选；真机按需寻找首条有效完整抓取前缀。"""
         if (contact_planner is None) != (contact_scene is None):
@@ -150,6 +151,14 @@ class GraspSkill:
         selected = tuple(proposals[:settings.max_grasp_candidates])
         if len({item.candidate_id for item in selected}) != len(selected):
             raise ValueError("抓取候选 ID 必须唯一")
+        group_index_by_candidate = {}
+        if candidate_priority_groups is not None:
+            group_indices = {}
+            for item in selected:
+                group = candidate_priority_groups[item.candidate_id]
+                group_index_by_candidate[item.candidate_id] = group_indices.setdefault(
+                    group, len(group_indices),
+                )
         requests = tuple(
             MotionRequest(
                 f"{item.candidate_id}:final_ik", MotionOperation.IK, context.group,
@@ -310,19 +319,29 @@ class GraspSkill:
                 candidate_rank = {
                     item.candidate_id: index for index, item in enumerate(selected)
                 }
-                viable.sort(key=lambda row: (
-                    row[3], row[4], row[5],
-                    candidate_rank[row[0].candidate_id], row[6],
-                ))
+                travel_keys = ["maximum_joint_travel_rad", "joint_travel_l2_rad", "joint_travel_sum_rad"]
+                if candidate_priority_groups is None:
+                    ranking_keys = [*travel_keys, "knowledge_candidate_rank", "pregrasp_branch_index"]
+                    viable.sort(key=lambda row: (
+                        *row[3:6], candidate_rank[row[0].candidate_id], row[6],
+                    ))
+                else:
+                    group_cost = {}
+                    for row in viable:
+                        group = group_index_by_candidate[row[0].candidate_id]
+                        cost = row[3:6]
+                        group_cost[group] = min(group_cost.get(group, cost), cost)
+                    ranking_keys = ["group_minimum_joint_travel", "knowledge_candidate_rank",
+                                    *travel_keys, "pregrasp_branch_index"]
+                    viable.sort(key=lambda row: (
+                        group_cost[group_index_by_candidate[row[0].candidate_id]],
+                        candidate_rank[row[0].candidate_id], *row[3:6], row[6],
+                    ))
                 attempts.append({
                     "stage": "candidate_joint_state_ranking",
                     "source": "current_executed_joint_state",
                     "scope": "first_successful_batch" if stop_on_batch else "all_checked_candidates",
-                    "ranking_keys": [
-                        "maximum_joint_travel_rad", "joint_travel_l2_rad",
-                        "joint_travel_sum_rad", "knowledge_candidate_rank",
-                        "pregrasp_branch_index",
-                    ],
+                    "ranking_keys": ranking_keys,
                     "candidates": [{
                         "candidate_id": row[0].candidate_id,
                         "maximum_joint_travel_rad": row[3],
@@ -330,6 +349,10 @@ class GraspSkill:
                         "joint_travel_sum_rad": row[5],
                         "knowledge_candidate_rank": candidate_rank[row[0].candidate_id],
                         "pregrasp_branch_index": row[6],
+                        **({"priority_group_index": group_index_by_candidate[row[0].candidate_id],
+                            "group_minimum_joint_travel": list(
+                                group_cost[group_index_by_candidate[row[0].candidate_id]])}
+                           if candidate_priority_groups is not None else {}),
                     } for row in viable],
                 })
                 candidates_to_plan = tuple((*row[:3], row[7]) for row in viable)
@@ -544,6 +567,7 @@ class PickSkill:
         candidate_postcheck=None,
         final_ik_evidence=None,
         pregrasp_request_cache=None,
+        candidate_priority_groups: Mapping[str, Hashable] | None = None,
     ) -> SkillPlan:
         grasp = GraspSkill().plan(
             planner, proposals, context, settings,
@@ -552,6 +576,7 @@ class PickSkill:
             candidate_postcheck=candidate_postcheck,
             final_ik_evidence=final_ik_evidence,
             pregrasp_request_cache=pregrasp_request_cache,
+            candidate_priority_groups=candidate_priority_groups,
         )
         # 抬升目标必须从闭爪后的实际 TCP 状态生成；静态规划在此只记录
         # 阶段契约，物体附着代理由执行时已验证的双指接触建立。

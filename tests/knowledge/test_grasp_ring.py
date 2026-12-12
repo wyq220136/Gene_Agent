@@ -132,3 +132,24 @@ def test_zero_degree_ring_returns_no_proposals_and_clear_diagnostics() -> None:
     assert len(result.diagnostics) == 2
     assert all(item.code == "RING_AZIMUTH_OUT_OF_ARC" for item in result.diagnostics)
     assert all("空弧" in item.message for item in result.diagnostics)
+
+
+def test_bowl_open_pad_depth_priority_preserves_azimuth_groups():
+    from gene_agent.knowledge.grasp.model import GraspProposal
+    from gene_agent.tasks.policies.microwave_task.planning.grasp import rank_bowl_pad_engagement
+    from scipy.spatial.transform import Rotation
+
+    def proposal(name, azimuth, tilt):
+        pose = np.eye(4)
+        pose[:3, :3] = Rotation.from_euler("z", tilt, degrees=True).as_matrix()
+        pose[:3, 3] = [.073, .022, 0.]
+        return GraspProposal(name, "ring", "rim", pose, .007, {
+            "azimuth_rad": azimuth, "tilt_pivot_tcp_m": [0., 0., 0.],
+            "pregrasp_opening_width_m": .041,
+        })
+
+    source = [proposal("steep", 0., 35.), proposal("other", 1., 0.),
+              proposal("shallow", 0., 21.)]
+    ranked = rank_bowl_pad_engagement(source, np.eye(4), [[.035, .071, .075]] * 32)
+    assert [item.candidate_id for item in ranked] == ["shallow", "steep", "other"]
+    assert len(ranked[0].parameters["open_pad_depths_below_lip_m"]) == 2

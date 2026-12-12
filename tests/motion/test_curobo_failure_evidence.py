@@ -83,3 +83,47 @@ def test_only_an_analytic_bound_can_mark_this_model_target_unreachable():
     assert '600.00 mm' in summary.conclusion and '500.00 mm' in summary.conclusion
     del raw['target_kinematics']
     assert not summarize_motion_failure(raw).absolute_unreachability_proven
+
+
+def test_exact_path_point_and_collision_are_collected_before_optional_budget():
+    planner, calls = planner_fixture()
+    planner.diagnostic_options = DiagnosticOptions(mode='on_failure', budget_s=0., max_solver_calls=0)
+    path = np.zeros((200, 1))
+    path[37] = 1.  # 64点抽查会漏掉这个点。
+    raw = SimpleNamespace(js_solution=SimpleNamespace(position=path[None]))
+    evidence = collect(planner, raw)
+    assert not calls  # 不需要追加求解即可定位碰撞。
+    row = evidence['returned_paths'][0]
+    assert len(row['waypoint_validity']) == 200
+    assert row['first_invalid_waypoint'] == 37
+    assert row['collision']['colliding_obstacles'] == ['door']
+    assert len(row['tcp_path_world_m']) == 200
+    assert np.asarray(row['first_invalid_tcp_pose_world']).shape == (4, 4)
+    assert evidence['start']['checked']
+
+
+def test_rejected_interpolated_path_is_checked_with_its_own_sampling():
+    planner, calls = planner_fixture()
+    planner.diagnostic_options = DiagnosticOptions(mode='on_failure', budget_s=0., max_solver_calls=0)
+    result = dict(success=False, status='pivot_path_rejected', message='TCP偏移超限',
+        positions_rad=[[0.], [1.], [0.]], interpolation_dt_s=.025)
+    raw = SimpleNamespace(js_solution=SimpleNamespace(position=np.zeros((1, 2, 1))))
+    evidence = collect_solver_failure_evidence(planner, result, start=None, goal=np.eye(4),
+        target=np.eye(4), target_frame='world_tcp', operation='pivot_tcp', positions=(0.,), raw=raw)
+    row = evidence['returned_paths'][0]
+    assert row['positions_rad'] == result['positions_rad']
+    assert row['times_s'] == [0., .025, .05]
+    assert row['first_invalid_waypoint'] == 1
+    assert not calls
+
+
+def test_ik_candidate_configurations_are_not_returned_paths():
+    planner, calls = planner_fixture()
+    planner.diagnostic_options = DiagnosticOptions(mode='on_failure', budget_s=0., max_solver_calls=0)
+    result = dict(success=False, status='goal_ik_no_solution',
+        ik_diagnostic=dict(seed_count=2, successful_seed_count=0, seeds=[]))
+    raw = SimpleNamespace(js_solution=SimpleNamespace(position=np.zeros((1, 2, 1))))
+    evidence = collect_solver_failure_evidence(planner, result, start=None, goal=np.eye(4),
+        target=np.eye(4), target_frame='world_tcp', operation='ik', positions=(0.,), raw=raw)
+    assert evidence['returned_paths'] == []
+    assert evidence['target'] == np.eye(4).tolist()

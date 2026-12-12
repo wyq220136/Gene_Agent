@@ -128,6 +128,7 @@ def base_side_bowl_proposals(
     candidates: Sequence[dict[str, Any]], *, object_pose_world: np.ndarray,
     base_position_world: np.ndarray, table_normal_world: np.ndarray | None = None,
     min_base_alignment: float = 0.0,
+    opposite_rim: bool = False,
     min_table_angle_deg: float = BOWL_GRASP_TABLE_ANGLE_RANGE_DEG[0],
     max_table_angle_deg: float = BOWL_GRASP_TABLE_ANGLE_RANGE_DEG[1],
     preferred_table_angle_deg: float = BOWL_GRASP_PREFERRED_TABLE_ANGLE_DEG,
@@ -140,7 +141,7 @@ def base_side_bowl_proposals(
 
     抓取角定义为 TCP +Z 接近轴与实际桌面平面的锐角，而不是与 Bowl
     中轴的夹角。后者会把近水平伸入碗内的姿态误认为合格钝角。
-    enforce_table_angle 仅控制此筛选器的角度条件；真机 AffordToolAct 路线不调用此筛选器。
+    与 Gene_Agent_new 一致：主半球包含赤道，对侧半球排除赤道。
     """
     proposals = legacy_bowl_proposals(candidates)
     object_pose = validate_pose(object_pose_world, field_name="object_pose_world")
@@ -252,7 +253,8 @@ def base_side_bowl_proposals(
     for index, item in enumerate(proposals):
         metrics = candidate_metrics(item)
         if (np.isfinite(list(metrics.values())).all()
-                and metrics["base_alignment"] >= minimum_alignment - 1e-9
+                and ((-metrics["base_alignment"] > max(1e-9, minimum_alignment)) if opposite_rim else
+                     metrics["base_alignment"] >= minimum_alignment - 1e-9)
                 and (not enforce_table_angle
                      or lower - 1e-9 <= metrics["table_angle_deg"] <= upper + 1e-9)
                 and metrics["external_approach_alignment"] >= minimum_external - 1e-9
@@ -271,7 +273,7 @@ def base_side_bowl_proposals(
         eligible,
         # 先选最靠近右臂肩部基座的碗沿位置；同方位优先约 55 度。
         key=lambda row: (
-            -row[2]["base_alignment"],
+            row[2]["base_alignment"] if opposite_rim else -row[2]["base_alignment"],
             abs(row[2]["table_angle_deg"] - preferred),
             -row[2]["external_approach_alignment"],
             row[0],
@@ -428,12 +430,38 @@ def make_bowl_pregrasp_targets(final: PoseTarget, distance_m: float) -> tuple[Po
     return tuple(targets)
 
 
+def rank_bowl_pad_engagement(proposals, object_pose_world, lip_sectors):
+    """按碗沿扫描高度排序；同方位内优先较大的双指垫最小插入深度。"""
+    lip = np.asarray(lip_sectors, dtype=float)
+    if lip.ndim != 2 or lip.shape[1] != 3 or len(lip) < 3 or not np.isfinite(lip).all():
+        raise ValueError("Bowl lip sectors require finite local height, inner and outer radius")
+    azimuth_order = {}
+    scored = []
+    for proposal in proposals:
+        params = proposal.parameters
+        azimuth = params["azimuth_rad"]
+        azimuth_order.setdefault(azimuth, len(azimuth_order))
+        local = np.linalg.solve(object_pose_world, proposal.tcp_pose_world)
+        pivot = local[:3, 3] + local[:3, :3] @ params["tilt_pivot_tcp_m"]
+        half_opening = local[:3, 0] * (float(params["pregrasp_opening_width_m"]) / 2)
+        faces = np.stack((pivot + half_opening, pivot - half_opening))
+        azimuths = np.arctan2(faces[:, 2], faces[:, 0])
+        sectors = np.rint(azimuths * len(lip) / (2 * np.pi)).astype(int) % len(lip)
+        depths = lip[sectors, 0] - faces[:, 1]
+        scored.append((azimuth_order[azimuth], -float(min(depths)), replace(
+            proposal, parameters={**params, "open_pad_depths_below_lip_m": depths.tolist()},
+        )))
+    return tuple(row[2] for row in sorted(scored, key=lambda row: row[:2]))
+
+
 def plan_bowl_grasp_stages(
     case: PickBowlCase, profile, *, seed: int = 123,
+    opposite_rim: bool = False,
     enforce_table_angle: bool = True,
     proposals: Sequence[GraspProposal] | None = None,
     linear_path_limits: dict | None | str = "default",
     independent_collision_checks: bool = True,
+    lip_sectors=None,
 ) -> BowlGraspStageSelection:
     """从当前 GT、实际开口快照按旧候选顺序筛 grasp 和 pregrasp。
 
@@ -454,12 +482,17 @@ def plan_bowl_grasp_stages(
             base_position_world=base_position,
             table_normal_world=table_normal,
             enforce_table_angle=enforce_table_angle,
+            opposite_rim=opposite_rim,
         )
     else:
-        # 真机显式提供 AffordToolAct 候选；下游仍使用相同 IK、路径和碰撞检查。
+        # 显式候选用于冻结请求重放；常规入口统一使用上面的几何筛选。
         proposals = tuple(proposals)
         if not proposals or any(not isinstance(item, GraspProposal) for item in proposals):
             raise ValueError("抓碗规划必须提供非空 GraspProposal 列表")
+    candidate_groups = None
+    if lip_sectors is not None:
+        proposals = rank_bowl_pad_engagement(proposals, case.bowl_pose, lip_sectors)
+        candidate_groups = {item.candidate_id: item.parameters["azimuth_rad"] for item in proposals}
     # Bowl 的当前 Knowledge 候选共享同一个 pregrasp 开口。若未来的
     # 候选各用不同开口，就必须分批冻结对应快照，不能用第一项代替全部。
     openings = {float(item.parameters.get("pregrasp_opening_width_m", profile.open_width_m))
@@ -530,6 +563,7 @@ def plan_bowl_grasp_stages(
             contact_planner=contact_adapter, contact_scene=contact_scene,
             candidate_postcheck=postgrasp_check if profile.align_before_approach else None,
             pregrasp_request_cache=pregrasp_cache,
+            candidate_priority_groups=candidate_groups,
         )
         stopped_on_pregrasp_batch = (
             profile.pregrasp_search == "first_successful_batch"
@@ -551,6 +585,7 @@ def plan_bowl_grasp_stages(
                 candidate_postcheck=postgrasp_check,
                 final_ik_evidence=evidence,
                 pregrasp_request_cache=pregrasp_cache,
+                candidate_priority_groups=candidate_groups,
             )
             result = replace(alternative, attempts=(
                 *result.attempts,

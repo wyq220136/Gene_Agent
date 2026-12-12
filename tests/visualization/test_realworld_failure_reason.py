@@ -1,4 +1,4 @@
-"""具体失败原因必须同时显示数值、接受标志与证据边界。"""
+"""失败日志直接显示判定数值和求解状态。"""
 import json
 from gene_agent.visualization.realworld_failed_plans import detailed_failure_markdown, primary_failure_index
 
@@ -15,15 +15,15 @@ def test_reach_boundary_and_backend_tcp_disagreement_are_both_visible():
         'failure_evidence':{'collection_status':'partial','budget':{'skipped':['converged_goal_collision_attribution']},
             'goal':{'world_obstruction_probe':{'world_collision_disabled_for_probe':True,'relaxed_ik_success':False}}}}}
     text=detailed_failure_markdown(row)
-    for fact in ['8.78 mm','474.780 mm','466.000 mm','0/16','6.674 mm','5.000 mm','**6**','partial','converged_goal_collision_attribution']:
+    for fact in ['8.78 mm','474.780 mm','466.000 mm','0/16','6.674 mm','5.000 mm','**6**']:
         assert fact in text
-    assert '不能据此证明全局不可达' in text
-    assert '仍须核对后端接受及严格约束检查' in text
+    assert '精确目标超出模型伸展界 8.78 mm。' in text
+    assert 'partial' not in text and '仍须核对' not in text
 
 
 def test_missing_values_are_not_printed_as_none_or_invented_collision():
     text=detailed_failure_markdown({'phase_id':'unknown'})
-    assert '未记录具体原因' in text and 'None' not in text
+    assert '规划失败。' in text and 'None' not in text
     assert '场景碰撞=是' not in text and '超出模型伸展界' not in text
 
 

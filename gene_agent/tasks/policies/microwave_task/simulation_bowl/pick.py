@@ -44,7 +44,7 @@ PICK_EXECUTION_POSITION_KP_SCALE_BY_STAGE = {
 PICK_CLOSE_POSITION_KP_SCALE = 1.0
 from gene_agent.tasks.policies.microwave_task.planning.bowl_candidates import (
     BOWL_AUTO_GRASP_PROFILE, BOWL_AUTO_GRASP_DEPTH_M, BOWL_GRASP_TABLE_ANGLE_RANGE_DEG,
-    BOWL_GRASP_PREFERRED_TABLE_ANGLE_DEG, auto_bowl_grasp_parameters,
+    BOWL_GRASP_PREFERRED_TABLE_ANGLE_DEG, auto_bowl_candidate_banks,
 )
 
 
@@ -190,6 +190,8 @@ def run_experiment(
     if skill_profile not in {"pick_bowl", "pick_bowl_legacy_visual"}:
         raise ValueError(f"未知抓碗 Skill profile: {skill_profile}")
     settings = load_grasp_settings(profile_path, skill_profile)
+    if candidate_id == "auto":
+        settings = replace(settings, align_before_approach=True)
     if retreat_m is not None:
         settings = replace(settings, approach_distance_m=float(retreat_m))
     execute_lift = lift_m is None or float(lift_m) > 0.0
@@ -271,10 +273,12 @@ def run_experiment(
     bowl = selection_input["objects"]["bowl"]["T_world_object"]
     candidate_parameters = {"depth_m": effective_depth_m}
     if candidate_id == "auto":
-        candidate_parameters = auto_bowl_grasp_parameters(
-            model, data, runtime.robot_metadata, depth_m=effective_depth_m,
+        candidate_banks, candidate_parameters = auto_bowl_candidate_banks(
+            model, data, runtime.robot_metadata, bowl, depth_m=effective_depth_m,
         )
-    candidates = bowl_grasp_candidates(np.asarray(bowl), parameters=candidate_parameters)
+        candidates = candidate_banks[0][1]
+    else:
+        candidates = bowl_grasp_candidates(np.asarray(bowl), parameters=candidate_parameters)
     selected_pregrasp_pose = None
     selected_pregrasp_trajectory = None
     selected_approach_trajectory = None
@@ -288,12 +292,29 @@ def run_experiment(
             plan_bowl_grasp_stages,
         )
 
-        selection_case = PickBowlCase(
-            output / "candidate_selection_scene", 0, model, data, metadata,
-            {}, np.asarray(bowl, dtype=float), candidates,
-        )
-        selected = plan_bowl_grasp_stages(selection_case, settings, seed=effective_seed)
+        lip_sectors = metadata.get("objects", {}).get("resolved_config", {}).get(
+            "bowl_proxy", {}).get("lip_sectors_y_inner_outer_m")
+        bank_reports = []
+        for bank_name, candidates in candidate_banks:
+            if not candidates:
+                continue
+            selection_case = PickBowlCase(
+                output / "candidate_selection_scene" / bank_name, 0, model, data, metadata,
+                {}, np.asarray(bowl, dtype=float), candidates,
+            )
+            selected = plan_bowl_grasp_stages(selection_case, settings, seed=effective_seed,
+                opposite_rim=bank_name == "opposite_rim", lip_sectors=lip_sectors)
+            bank_reports.append({"bank": bank_name, "raw_candidate_count": len(candidates),
+                "eligible_candidate_count": len(selected.proposals),
+                "candidate_limit": settings.max_grasp_candidates,
+                "selected": selected.plan.selected_candidate_id})
+            if selected.plan.selected_candidate_id is not None:
+                break
         selected_plan = selected.plan
+        azimuth_reference = dict(candidate_parameters["candidate_azimuth_reference"],
+            candidate_limit_per_bank=settings.max_grasp_candidates,
+            candidate_limit_total=3 * settings.max_grasp_candidates,
+            selected_bank=bank_name if selected_plan.selected_candidate_id else None)
         arm_base_body, arm_base_position = active_arm_base_reference(selection_case)
         selected_candidate = next((item for item in selected.proposals
                                    if item.candidate_id == selected_plan.selected_candidate_id), None)
@@ -306,15 +327,23 @@ def run_experiment(
                 base_position_world=arm_base_position,
                 table_normal_world=table_normal,
             )
+            if lip_sectors is not None:
+                selected_geometry["open_pad_depths_below_lip_m"] = list(
+                    selected_candidate.parameters["open_pad_depths_below_lip_m"])
         selection_summary = {
             "input_state_id": selection_input["state_id"],
             "bowl_pose_world": bowl,
-            "candidate_order_policy": "right_arm_base_side_external_rim_then_45_to_70_deg_table_angle",
+            "candidate_order_policy": candidate_parameters["candidate_order_policy"],
+            "candidate_azimuth_reference": azimuth_reference,
+            "candidate_banks": bank_reports,
+            "within_azimuth_priority": ("minimum_open_pad_depth_below_lip"
+                                        if lip_sectors is not None else "preferred_table_angle"),
             "right_arm_base_reference_body": arm_base_body,
             "right_arm_base_position_world": arm_base_position.tolist(),
             "grasp_table_angle_definition": "acute angle(TCP +Z, actual scene_table plane)",
             "grasp_table_angle_allowed_deg": list(BOWL_GRASP_TABLE_ANGLE_RANGE_DEG),
-            "grasp_table_angle_preferred_deg": BOWL_GRASP_PREFERRED_TABLE_ANGLE_DEG,
+            "grasp_table_angle_preferred_deg": (None if lip_sectors is not None
+                                                else BOWL_GRASP_PREFERRED_TABLE_ANGLE_DEG),
             "selected_grasp_geometry": selected_geometry,
             "pregrasp_joint_travel_limit_rad": settings.max_pregrasp_joint_travel_rad,
             "approach_joint_travel_limit_rad": settings.max_approach_joint_travel_rad,

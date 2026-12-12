@@ -73,7 +73,55 @@ def load_observation(bundle):
         except (ValueError, KeyError, OSError) as cloud_error:
             rgbd = None
             warning = f"原始 RGB-D 对照不可用：{type(cloud_error).__name__}: {cloud_error}"
+    if rgbd is not None and scene["provenance"].get("synthetic_placement_world"):
+        from gene_agent.realworld.scene_archive import verify_scene_archive
+        from PIL import Image
+        archive_root, manifest = verify_scene_archive(bundle)
+        source_paths = scene["provenance"].get("source_paths", {})
+        mask_source = source_paths.get("bowl_mask")
+        mapping = manifest["file_map"]
+        mask_ref = mapping.get(str(Path(mask_source).resolve())) if mask_source else None
+        if mask_ref is None:
+            candidates = [value for original, value in mapping.items()
+                          if original.replace("\\", "/").endswith("/masks/bowl.png")]
+            mask_ref = candidates[0] if len(candidates) == 1 else None
+        if mask_ref is None:
+            raise FileNotFoundError("合成摆位的初始场景包缺少原始 bowl mask")
+        mask = np.asarray(Image.open(archive_root / mask_ref).convert("L")) > 0
+        if mask.shape != rgbd["valid"].shape or not mask.any():
+            raise ValueError("合成摆位回放需要与冻结帧同尺寸的有效 bowl mask")
+        provenance = scene["provenance"]
+        original = np.asarray(provenance["synthetic_placement_original_world"]["bowl"], float)
+        target = np.asarray(provenance["synthetic_placement_world"]["bowl"], float)
+        T_sdk_camera = np.asarray(rgbd["T_sdk_camera"], float)
+        delta_camera = np.linalg.inv(T_sdk_camera) @ target @ np.linalg.inv(original) @ T_sdk_camera
+        selected = mask & rgbd["valid"]
+        cloud = rgbd["cloud"]
+        cloud[selected] = cloud[selected] @ delta_camera[:3, :3].T + delta_camera[:3, 3]
+        rgbd["synthetic_placement"] = {"object": "bowl", "point_count": int(selected.sum()),
+                                       "source": "saved_bowl_mask_and_pose_delta"}
     return scene, model, data, rgbd, warning
+
+
+def load_planning_scene(path, observed_scene):
+    """加载本轮 plan-only 的模型和碰撞快照，保留同帧实测 RGB-D 作为点云。"""
+    scene = json.loads(Path(path).expanduser().resolve().read_text(encoding="utf-8"))
+    observed = observed_scene["provenance"]
+    planned = scene["provenance"]
+    if (planned.get("source_frame_number") != observed.get("source_frame_number")
+            or scene["snapshot"].get("active_group")
+            != observed_scene["snapshot"].get("active_group")):
+        raise ValueError("Viser规划场景与本轮感知帧/活动臂不一致")
+    import mujoco
+    model = mujoco.MjModel.from_xml_path(
+        str(Path(scene["scene_xml_path"]).resolve()))
+    data = mujoco.MjData(model)
+    qpos = np.asarray(scene["snapshot"]["qpos_snapshot"], dtype=float)
+    if qpos.shape != (model.nq,) or not np.isfinite(qpos).all():
+        raise ValueError("Viser规划场景的关节状态与模型不匹配")
+    data.qpos[:] = qpos
+    mujoco.mj_forward(model, data)
+    return scene, model, data
 
 
 def observation_summary(scene, rgbd=None, warning=None):

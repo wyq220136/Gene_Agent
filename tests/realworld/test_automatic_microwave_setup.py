@@ -88,6 +88,21 @@ def test_configuration_requires_no_site_or_state_file(prepared):
     np.testing.assert_allclose(alignment @ inverse, np.eye(4), atol=1e-12)
 
 
+def test_perception_setup_accepts_same_calibration_via_relative_path(prepared):
+    path, record = prepared
+    calibration = Path(record["camera"]["path"])
+    # Store a cwd-relative spelling while retaining the same checked file.
+    import os
+    record["camera"]["path"] = os.path.relpath(calibration, Path.cwd())
+    record["assets"]["sources"] = {
+        os.path.relpath(source, Path.cwd()): digest
+        for source, digest in record["assets"]["sources"].items()
+    }
+    setup.save_json(path, record)
+    _, loaded = setup.load_perception_setup(path)
+    assert loaded["camera"]["path"] == record["camera"]["path"]
+
+
 @pytest.mark.parametrize("flags", [[], ["--no-knob"]])
 def test_static_cli_never_connects_devices(prepared_no_knob, monkeypatch, capsys, flags):
     path, _ = prepared_no_knob
@@ -398,7 +413,7 @@ def test_prepare_pipeline_writes_every_input_without_manual_json(prepared, tmp_p
             return np.asarray(pose), {"applied": True,
                 "normal_sdk": [math.sin(angle), -math.cos(angle), 0.],
                 "yaw_correction_deg": 7.}
-        monkeypatch.setattr(DoorPlaneObserver, "correct", auxiliary)
+        monkeypatch.setattr(DoorPlaneObserver, "measure", auxiliary)
     answers = iter(("CLOSED_ZERO" if include_knob else "CLOSED", "ACCEPT"))
     flags = {"include_knob": True} if include_knob else {}
     path = setup.prepare_perception(camera_params=calibration["path"], output=tmp_path / "generated", ask=lambda _: next(answers), **flags)
@@ -471,7 +486,7 @@ def test_new_run_entry_binds_live_reader_and_never_reads_angle_file(prepared_no_
         return {"status": "validated_prefix", "success": False}
     monkeypatch.setattr("gene_agent.realworld.devices.arms.realman.connection.connect_realman", connect)
     monkeypatch.setattr("gene_agent.realworld.microwave.scene.make_live_microwave_observer", make_observer)
-    monkeypatch.setattr(cli, "run_observed_microwave_subtask", task)
+    monkeypatch.setattr("gene_agent.realworld.microwave.task.run_observed_microwave_subtask", task)
     result = cli.run_site(config, subtask="pick_bowl", output_dir=tmp_path / "run", execute=False)
     assert result["status"] == "validated_prefix"
     assert closed == ["right", "left"]
@@ -807,6 +822,118 @@ def test_scoped_observer_exports_real_scene_with_retained_microwave(prepared_no_
         data = mujoco.MjData(model)
         mujoco.mj_forward(model, data)
         np.testing.assert_allclose(data.body("microwave_support").xpos, old_support[:3,3], atol=1e-12)
+
+
+def test_live_collision_geometry_keeps_committed_object_states_across_operations(prepared, tmp_path, monkeypatch):
+    """真实场景导出与局部 mesh 缓存：未操作的门/碗不能回到初态。"""
+    import time
+    from types import SimpleNamespace
+    from dataclasses import replace
+    from scipy.spatial.transform import Rotation
+    from gene_agent.motion.model import JointState
+    from gene_agent.motion.curobo.scene_mesh_cache import mesh_asset_cache_scope
+    from gene_agent.realworld.microwave import scene
+    from gene_agent.realworld.microwave.operation_perception import OperationPerception
+    from gene_agent.realworld.microwave.strategy_planning import frozen_geometry
+
+    path, record = prepared
+    config = runtime_configuration(perception=path.parent, left_ip="192.168.1.1", right_ip="192.168.1.2", no_knob=False)
+    scope = OperationPerception(record, include_knob=True, sleep=lambda _: None)
+    physical = {"door": 0., "knob": 0., "frame": 0, "tcp": np.eye(4)}
+    joints = {side: json.loads((setup.ROOT / f"config/robots/realman_{side}_default_pose.json").read_text())["joints_rad"]
+              for side in ("left", "right")}
+
+    def capture(**kwargs):
+        folder = kwargs["output_dir"]
+        folder.mkdir(parents=True)
+        physical["frame"] += 1
+        setup.save_json(folder / "camera.json", {"frame_number": physical["frame"],
+                        "captured_at_unix_ms": time.time() * 1000.})
+        return folder
+
+    def track(**kwargs):
+        value = _partial_observation(record, set(kwargs["sessions"]), frame=physical["frame"],
+                                     door=physical["door"], knob=physical["knob"])
+        return replace(value, timestamp_ms=time.time() * 1000.)
+
+    class Robot:
+        def __init__(self, side): self.side = side
+        def read_joint_state(self):
+            return JointState(tuple(f"{self.side}_joint_{i}" for i in range(1, 8)), tuple(joints[self.side]))
+        def tcp_pose_from_sdk_fk(self, values): return physical["tcp"].copy()
+
+    monkeypatch.setattr(scene, "capture_frozen_scene_frame", capture)
+    monkeypatch.setattr(scene, "track_observed_scene_from_capture", track)
+    observer = scene.make_live_microwave_observer(
+        output_dir=tmp_path / "chain", camera_endpoint="tcp://camera", expected_serial="camera-1",
+        pose_client=object(), sessions=record["sessions"], side="right", camera_id="0",
+        T_sdk_camera=np.eye(4), robots={s: Robot(s) for s in joints},
+        grippers={s: SimpleNamespace(read_width_m=lambda: .04) for s in joints},
+        angle_reader=lambda _: pytest.fail("状态应来自当前操作感知"),
+        scene_parameters=config["scene_parameters"], max_age_s=5.,
+        microwave_pose_mesh_path=record["meshes"][setup.MICROWAVE],
+        observation_filter=collision_objects, operation_perception=scope, include_knob=True)
+
+    def read(angle, bowl=None):
+        result = observer()
+        frozen = frozen_geometry(result)
+        model, data = frozen.model, frozen.data
+        assert data.qpos[model.joint("microwave_door_joint").qposadr[0]] == pytest.approx(angle)
+        assert result["provenance"]["door_angle_rad"] == pytest.approx(angle)
+        # 核对导出到 cuRobo 的全部障碍世界变换，而不只核对 qpos/provenance。
+        for row in result["snapshot"]["records"]:
+            gid = row["geom_id"]
+            expected = np.eye(4)
+            expected[:3, :3] = data.geom_xmat[gid].reshape(3, 3)
+            expected[:3, 3] = data.geom_xpos[gid]
+            np.testing.assert_allclose(row["T_world_geom"], expected, atol=1e-10)
+            if row["export_kind"] == "mesh":
+                pose = result["snapshot"]["scene_model"]["mesh"][row["obstacle_name"]]["pose"]
+                transform = np.eye(4)
+                transform[:3, :3] = Rotation.from_quat(np.asarray(pose)[[4, 5, 6, 3]]).as_matrix()
+                transform[:3, 3] = pose[:3]
+                np.testing.assert_allclose(transform, np.asarray(result["snapshot"]["base_from_world"]) @ expected, atol=1e-10)
+        if bowl is not None:
+            np.testing.assert_allclose(data.body("bowl").xpos, bowl, atol=1e-10)
+        return result, data.body("bowl").xpos.copy()
+
+    with mesh_asset_cache_scope() as cache:
+        observer.begin_operation("plan_only")
+        initial, bowl = read(0.)
+        observer.begin_operation("open_door")
+        observer.after_door_phase(SimpleNamespace(name="push_01", phase_id="push_open/intermediate", door_angle_rad=.6))
+        read(.6, bowl)
+        physical["door"] = 1.35
+        observer.after_door_phase("post_contact")
+        opened, _ = read(1.35, bowl)
+        for operation in ("transition", "pick_bowl", "insert_bowl"):
+            observer.begin_operation(operation)
+            read(1.35, bowl)
+        observer.after_interaction("grasp", "grasp")
+        read(1.35, bowl)
+        physical["tcp"][:3, 3] += [.05, 0., .03]
+        moved_bowl = bowl + [.05, 0., .03]
+        read(1.35, moved_bowl)
+        observer.after_interaction("release", "release")
+        read(1.35, moved_bowl)
+        observer.begin_operation("close_door")
+        read(1.35, moved_bowl)
+        physical["door"] = 0.
+        observer.after_door_phase("post_contact")
+        read(0., moved_bowl)
+        observer.begin_operation("rotate_knob")
+        read(0., moved_bowl)
+        observer.begin_operation("open_door")
+        physical["door"] = 1.2
+        observer.after_door_phase("post_contact")
+        read(1.2, moved_bowl)
+        observer.begin_operation("extract_bowl")
+        read(1.2, moved_bowl)
+        assert cache.mesh_export_hits > 0
+        # 回归确实跨过了不同门角，而不是始终沿用同一个静态场景。
+        before = {r["geom_id"]: r for r in initial["snapshot"]["records"]}
+        assert any(not np.allclose(r["T_world_geom"], before[r["geom_id"]]["T_world_geom"])
+                   for r in opened["snapshot"]["records"] if r["body_name"] == "microwave_door")
 
 
 def test_guard_forwards_operation_and_door_phase_hooks():
