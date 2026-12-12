@@ -117,6 +117,7 @@ def test_rebuilt_model_uses_actual_mesh_and_table_without_changing_robot_state(
     assert any(r["geom_name"]=="microwave_support_collision" for r in scene["snapshot"]["records"])
     table_record=next(r for r in scene["snapshot"]["records"] if r["geom_name"]=="scene_table")
     np.testing.assert_allclose(table_record["T_world_geom"],scene["provenance"]["table_pose_world"],atol=1e-8)
+    np.testing.assert_allclose(np.asarray(table_record['T_world_geom'])[:3, :3], np.eye(3), atol=1e-8)
     assert not any(r["geom_name"]=="observed_rgbd_surface" for r in scene["snapshot"]["records"])
     model=mujoco.MjModel.from_xml_path(scene["scene_xml_path"])
     data=mujoco.MjData(model);data.qpos[:]=scene["snapshot"]["qpos_snapshot"];mujoco.mj_forward(model,data)

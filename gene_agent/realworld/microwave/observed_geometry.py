@@ -202,6 +202,8 @@ def reconstruct_plan_scene(initial_scene, *, perception_dir, setup, output_dir, 
     # 拟合前排除物体影像，避免误选微波炉顶面；不再调用分割服务。
     table=fit_observed_table(grid[background],T_world_camera[:3,3],
                             thickness_m=scene["provenance"]["accepted_table_thickness_m"])
+    from .geometry_alignment import horizontal_table
+    table = horizontal_table(table)
     source.update(table=table,source_meshes={k:{"path":str(v),"sha256":_sha(v)} for k,v in mesh_sources.items()})
     source["warnings"] = ([] if table["world_up_consistent"] else
         ["实测桌面朝上法向不满足规划世界 +Z；请核对相机外参与 SDK 坐标，不能自动翻转点云。"])

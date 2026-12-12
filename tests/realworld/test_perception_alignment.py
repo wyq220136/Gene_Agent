@@ -10,7 +10,41 @@ from scipy.spatial.transform import Rotation
 from test_automatic_microwave_setup import prepared, prepared_no_knob
 from gene_agent.realworld.microwave import door_plane
 from gene_agent.realworld.microwave.perception_setup import (
-    MICROWAVE, resolve_closed_reference)
+    MICROWAVE, resolve_closed_reference, load_perception_setup, save_json)
+
+
+def test_loading_tilted_perception_levels_shared_geometry_without_rewriting_inputs(prepared_no_knob):
+    path, setup = prepared_no_knob
+    rotation = Rotation.from_euler('xyz', [-6., -1., 90.], degrees=True).as_matrix()
+    root = np.asarray(setup['closed_reference_poses_sdk'][MICROWAVE]) @ np.asarray(setup['assets']['alignment'])
+    root[:3, :3] = rotation
+    setup['closed_reference_poses_sdk'][MICROWAVE] = (root @ np.linalg.inv(setup['assets']['alignment'])).tolist()
+    table = np.eye(4); table[:3, :3] = rotation
+    table[:3, 3] = [.1, .2, -.25]
+    setup['table']['table_pose_world'] = table.tolist()
+    setup['microwave_pose_disambiguation']['observed_up_sdk'] = rotation[:, 2].tolist()
+    setup['microwave_frame_reconstruction'] = {'applied': True}
+    save_json(path, setup)
+    original_bytes = path.read_bytes()
+    original = deepcopy(setup)
+    _, loaded = load_perception_setup(path)
+    assert path.read_bytes() == original_bytes
+    assert setup == original
+    for key in ('camera', 'assets', 'input_sha256'):
+        assert loaded[key] == original[key]
+    from gene_agent.realworld.microwave.perception_setup import BOWL
+    assert loaded['closed_reference_poses_sdk'][BOWL] == original['closed_reference_poses_sdk'][BOWL]
+    np.testing.assert_allclose(np.asarray(loaded['table']['table_pose_world'])[:3, 2], [0, 0, 1])
+    top = table[:3, 3] + rotation[:, 2] * setup['table']['accepted_table_thickness_m'] / 2
+    assert loaded['table']['table_top_z_m'] == pytest.approx(top[2])
+    from gene_agent.realworld.microwave.operation_perception import OperationPerception
+    # 现场和冻结预览使用同一个操作感知构造器；直接内存输入也不能重新带入倾角。
+    for source in (loaded, original):
+        runtime = OperationPerception(source)
+        np.testing.assert_allclose(runtime.reader.root[:3, 2], [0, 0, 1], atol=1e-12)
+        np.testing.assert_allclose(runtime.reader.root[:3, 3], root[:3, 3], atol=1e-12)
+        assert runtime.reader.setup['table'] == loaded['table']
+    assert resolve_closed_reference(loaded, path.parent / 'capture') == loaded
 
 
 def test_initial_frame_uses_absolute_plane_while_tracking_keeps_increment_limit(
@@ -66,14 +100,22 @@ def test_shared_reference_repairs_old_record_without_rewriting_it(prepared_no_kn
 
 
 @pytest.mark.parametrize('runtime_translation', [0., .01])
+@pytest.mark.parametrize('tilt_deg', [0., 6.])
 def test_frozen_scene_and_planner_use_configured_initial_state_without_sdk(
-        prepared_no_knob, tmp_path, monkeypatch, runtime_translation):
+        prepared_no_knob, tmp_path, monkeypatch, runtime_translation, tilt_deg):
     from gene_agent.realworld.microwave import frozen_preview as preview
     _, setup = prepared_no_knob
     capture = tmp_path / 'capture'
     capture.mkdir()
     setup['reference_frame'] = {'frame_number': 73, 'captured_at_unix_ms': 12345.}
     setup['microwave_frame_reconstruction'] = {'applied': True}
+    rotation = Rotation.from_euler('x', tilt_deg, degrees=True).as_matrix()
+    table = np.asarray(setup['table']['table_pose_world']); table[:3, :3] = rotation
+    setup['table']['table_pose_world'] = table.tolist()
+    root = np.asarray(setup['closed_reference_poses_sdk'][MICROWAVE]) @ np.asarray(setup['assets']['alignment'])
+    root[:3, :3] = rotation
+    setup['closed_reference_poses_sdk'][MICROWAVE] = (root @ np.linalg.inv(setup['assets']['alignment'])).tolist()
+    setup = resolve_closed_reference(setup, capture)
     actual_initial = preview.OperationPerception(setup)
     # 模拟真机初始化返回了修正后的参考，确保离线端不绕过它重读原注册 pose。
     actual_initial.poses[MICROWAVE][0, 3] += runtime_translation
@@ -111,6 +153,9 @@ def test_frozen_scene_and_planner_use_configured_initial_state_without_sdk(
         np.testing.assert_allclose(scene['provenance']['aligned_object_poses_world'][MICROWAVE],
                                    actual_initial.reader.root, atol=1e-12)
         assert scene['provenance']['microwave_root_anchor'] == actual_initial.anchor
+        np.testing.assert_allclose(actual_initial.reader.root[:3, 2], [0, 0, 1], atol=1e-12)
+        table_record = next(row for row in scene['snapshot']['records'] if row['geom_name'] == 'scene_table')
+        np.testing.assert_allclose(np.asarray(table_record['T_world_geom'])[:3, :3], np.eye(3), atol=1e-8)
         assert scene['provenance']['robot_state_source'] == 'configured_initial_pose'
         assert not list(capture.glob('*state*.json'))
         return {'status': 'wiring_verified_not_a_planning_success'}
