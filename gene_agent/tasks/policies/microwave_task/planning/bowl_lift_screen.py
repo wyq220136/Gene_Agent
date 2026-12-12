@@ -1,4 +1,4 @@
-"""候选筛选时预测闭爪后的 lift 可行性；执行仍消费实测闭爪状态。"""
+"""候选筛选预测闭爪后的 lift，并可把 insert 失败回传到原搜索循环。"""
 from pathlib import Path
 import json
 
@@ -17,7 +17,7 @@ from .bowl_lift import make_bowl_lift_candidates
 def screen_bowl_lift(case, proposal, approach_result, *, fk, distance_m,
                      base_position_world, attachment_profile, pool, seed, output,
                      linear_path_limits: dict | None | str = "default",
-                     independent_collision_checks: bool = True):
+                     independent_collision_checks: bool = True, downstream_check=None):
     """用预测 approach 终点检查下一阶段合同，不声明物理夹持成功。"""
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
@@ -78,13 +78,19 @@ def screen_bowl_lift(case, proposal, approach_result, *, fk, distance_m,
         rows.append({"index": index, "request": request.to_dict(),
                      "result": result.to_dict()})
         if result.success and result.trajectory is not None:
+            if downstream_check is not None:
+                downstream = downstream_check(proposal, request, result, frozen, tcp,
+                                              object_pose, output / f"insert_{index:02d}")
+                rows[-1]["downstream"] = downstream
+                if not downstream["success"]:
+                    continue
             selected = index
             break
     evidence = {
         "success": selected is not None,
         "source": "predicted_approach_endpoint_and_current_object_pose",
         "claim": "候选前瞻；未验证闭爪接触、实际抬升或后续完整任务",
-        "execution_must_reobserve_and_replan": True,
+        "execution_must_reobserve_and_replan": downstream_check is None,
         "selected_index": selected,
         "attempts": rows,
         "planner_pool": lease.to_dict(),
@@ -97,5 +103,6 @@ def screen_bowl_lift(case, proposal, approach_result, *, fk, distance_m,
         "success": evidence["success"], "evidence_ref": str(path),
         "selected_index": selected, "candidates_checked": len(rows),
         "source": evidence["source"], "claim": evidence["claim"],
-        "execution_must_reobserve_and_replan": True,
+        "execution_must_reobserve_and_replan": downstream_check is None,
+        "selected_lift": rows[-1] if selected is not None else None,
     }

@@ -626,6 +626,11 @@ def run_observed_microwave_task1(
                 row["door_angle_context"]=angle_deviation(angle,math.radians(open_target_deg))
             options = dict(subtask_options.get(
                 "door" if kind == "transition" else kind, {}))
+            if kind == "pick":
+                from .plan_only import _options
+                from .insert_planning import plan_observed_bowl_insert_prefix
+                options["insert_lookahead_options"] = _options(
+                    plan_observed_bowl_insert_prefix, subtask_options.get("insert", {}))
             if kind == "transition":
                 # 抓把手的力只属于门 Skill；回默认 TCP 的 Task 过渡段
                 # 复用门场景容差，但绝不能收到夹爪接触参数。

@@ -295,7 +295,8 @@ class PlanOnlyWorld:
                         "joint": joint_name, "model_range_rad": [float(lo), float(hi)],
                         "trajectory_range_rad": [float(positions[:,index].min()),
                                                  float(positions[:,index].max())]})
-        collision_ref = collision_ref or self.collision_ref(request.scene.snapshot_sha256)
+        collision_ref = (collision_ref or stage.details.get("screened_collision_snapshot_ref")
+                         or self.collision_ref(request.scene.snapshot_sha256))
         if json.loads(Path(collision_ref).read_text(encoding="utf-8"))["snapshot_sha256"] != request.scene.snapshot_sha256:
             raise ValueError("预览碰撞显示层与本阶段实际规划请求不一致")
         samples = []

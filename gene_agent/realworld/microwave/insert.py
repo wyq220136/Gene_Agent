@@ -89,6 +89,11 @@ def run_observed_bowl_insert(
         if not planned["success"]:
             row["status"] = "failed"
             return row, scene, stop("motion_planning_failed", f"{name} 未获得可执行轨迹")
+        from .insert_lookahead import validate_retained_stage
+        validate_retained_stage(scene, stage, max_start_error_rad=max_start_error_rad,
+            max_width_error_m=max_gripper_width_error_m,
+            max_bowl_translation_m=max_hold_translation_m,
+            max_bowl_rotation_rad=max_hold_rotation_rad)
         runtime = make_runtime(planned[scene_hash_key])
         if execute:
             observed = _command_end_state({}, name)

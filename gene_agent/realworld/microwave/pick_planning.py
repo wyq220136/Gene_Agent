@@ -165,12 +165,14 @@ def plan_observed_bowl_grasp_stages(
     collision_scene: Mapping, *, output_dir: str | Path,
     profile_name: str = "pick_bowl_legacy_visual", seed: int = 123,
     frozen_candidates=None, frozen_parameters=None, profile_path=None,
+    insert_lookahead_options=None,
 ) -> dict:
-    """现场抓碗只规划前缀，直接调用原物理探针所用 PickSkill 入口。
+    """现场抓碗调用共享 PickSkill；可在候选搜索中前瞻完整 insert。
 
     返回的 pregrasp/approach 是预测轨迹。真机实际执行每段后须再读
     现场状态；闭爪、接触、抬升和 hold 尚未执行，因此不能报告 Pick
-    成功。当前旧入口仅支持右臂，左臂必须另做等价验收后开放。
+    成功。启用 insert 前瞻时保留完整选中路径，执行只核对前提，不再次求解。
+    当前旧入口仅支持右臂，左臂必须另做等价验收后开放。
     """
     started = time.perf_counter()
     output = Path(output_dir).resolve()
@@ -241,6 +243,11 @@ def plan_observed_bowl_grasp_stages(
                              candidate_limit_total=3 * settings.max_grasp_candidates)
     evidence["candidate_azimuth_reference"] = azimuth_reference
     evidence["candidate_banks"] = []
+    downstream_pool = None
+    if insert_lookahead_options is not None:
+        from gene_agent.motion.curobo import create_planner
+        from gene_agent.motion.curobo.session import CuroboPlannerPool
+        downstream_pool = CuroboPlannerPool(planner_factory=create_planner, max_entries=4)
 
     try:
         for bank_name, candidates in banks:
@@ -248,8 +255,14 @@ def plan_observed_bowl_grasp_stages(
                 continue
             case = replace(case, candidates=candidates, output_dir=output/"candidate_banks"/bank_name)
             bank_started = time.perf_counter()
+            downstream = None
+            if downstream_pool is not None:
+                from .insert_lookahead import make_insert_check
+                downstream = make_insert_check(collision_scene, case,
+                    insert_lookahead_options, downstream_pool)
             selected = plan_bowl_grasp_stages(case, settings, seed=seed,
-                opposite_rim=bank_name == "opposite_rim", lip_sectors=lip_sectors)
+                opposite_rim=bank_name == "opposite_rim", lip_sectors=lip_sectors,
+                **({"downstream_check": downstream} if downstream is not None else {}))
             candidate_order = [item.candidate_id for item in selected.proposals]
             inventory = write_candidate_inventory(case.output_dir, candidates,
                 selected.plan.to_dict(), candidate_order=candidate_order)
@@ -278,6 +291,9 @@ def plan_observed_bowl_grasp_stages(
                                              allow_nan=False) + "\n",
                                  encoding="utf-8")
         raise
+    finally:
+        if downstream_pool is not None:
+            downstream_pool.clear()
     selected_proposal = next((proposal for proposal in selected.proposals
                               if proposal.candidate_id == selected.plan.selected_candidate_id), None)
     selected_geometry = None
@@ -356,6 +372,15 @@ def plan_observed_bowl_grasp_stages(
         "approach": collision_geometry_identity(selected.contact_snapshot),
     }
     report["planning_work_summary"] = summarize_selection(report["plan"])
+    if insert_lookahead_options is not None:
+        report["exact_screened_plan"] = True
+        accepted = [row["result"]["selected_lift"]["downstream"]
+            for row in selected.plan.attempts if row.get("stage") == "postgrasp_feasibility"
+            and row["result"].get("success")]
+        if planned_prefix and not accepted:
+            raise RuntimeError("已选抓取缺少完整 insert 前瞻，停止执行")
+        if accepted:
+            report["insert_lookahead_ref"] = accepted[-1]["insert_lookahead_ref"]
     (output / "planning_work_summary.json").write_text(
         json.dumps(report["planning_work_summary"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     write_selection_report(output / "selection.json", report)
@@ -522,6 +547,8 @@ def plan_observed_bowl_motion_stage(
         strict_snapshot_sha256=strict["snapshot_sha256"],
         geometry_identities=geometry_identities, max_start_error_rad=max_start_error_rad)
     strict_context = None
+    if result is None and selection_report.get("exact_screened_plan"):
+        raise ValueError(f"{stage_name} 筛选轨迹复用失败：{reuse_reason}；停止，不二次规划")
     if result is not None:
         request = replace(request, start=original.start)
     elif stage_name == "approach":
@@ -555,6 +582,9 @@ def plan_observed_bowl_motion_stage(
          "target_contact_postcheck": postcheck,
          "derived_from_collision_snapshot_sha256": source["snapshot_sha256"]},
     )
+    if selection_report.get("exact_screened_plan"):
+        from .insert_lookahead import stage_anchor
+        stage.details.update(exact_screened_plan=True, screened_anchor=stage_anchor(stage_scene))
     report = {
         "schema_version": 1,
         "kind": "observed_bowl_motion_stage_plan_only",
@@ -598,7 +628,7 @@ def plan_observed_bowl_lift(
     attachment: dict, *, planner_pool, output_dir: str | Path,
     scene_revision: int = 5,
 ) -> dict:
-    """从实际闭爪终态筛旧 post-pick 候选，再做 TCP 直线 lift。
+    """有完整前瞻时直接消费所选 lift；旧调用保留实测终态规划接口。
 
     附着代理必须来自新实测场景和已通过的夹持检查。原抓碗选中目标和
     旋转候选顺序保持不变；唯一替换的是 approach 的预测 goal_state，
@@ -648,6 +678,18 @@ def plan_observed_bowl_lift(
     old_result = motion_result_from_dict(actual_row["result"])
     if not old_result.success or old_result.trajectory is None or old_request.operation.value != "linear_tcp":
         raise ValueError("已执行 approach 的原始直线规划事实不完整")
+    if selection_report.get("insert_lookahead_ref"):
+        from .insert_lookahead import retained_stage, validate_retained_stage
+        bundle = json.loads(Path(selection_report["insert_lookahead_ref"]).read_text())
+        lift = retained_stage(bundle["lift_stage"])
+        validate_retained_stage(collision_scene, lift)
+        report = {"success": True, "lift_stage": lift.to_dict(),
+            "attached_collision_snapshot_sha256": lift.request.scene.snapshot_sha256,
+            "insert_lookahead_ref": selection_report["insert_lookahead_ref"],
+            "trajectory_reused": True, "planning_wall_s": 0.}
+        from .strategy_planning import write_report
+        write_report(Path(output_dir) / "lift_plan.json", report)
+        return {**report, "lift_stage": lift}
     output = Path(output_dir).resolve()
     started = time.perf_counter()
     context = prepare_plan_only_context(

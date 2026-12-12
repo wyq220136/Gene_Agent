@@ -38,6 +38,14 @@ python tools/run/run_microwave_task1_realworld.py \
 | `unload_bowl` | Extract → Table Place |
 | `all` | 默认跳过旋钮，保留第二次开门前的过渡动作 |
 
+抓取候选现在先做完整前瞻：pregrasp → approach → 闭爪预测 → lift →
+preplace/insert → 松爪预测 → 三段撤离。下游失败时，先尝试下一条 lift，
+再沿原 pregrasp、grasp 和候选组顺序回溯；只有完整分支通过才选定并进入执行。
+选中分支保存在 `insert_lookahead_ref` 指向的 `accepted_plan.json` 中，后续 Pick、
+Insert 宏预览和执行直接复用其中的原始轨迹，不再重新求解。实际起点、夹爪开口、
+场景几何或持物关系超出允许范围时停止本次方案；现场夹持、释放及任务后置检查仍须通过。
+独立人工持碗的 Insert 从当前观测筛选完整序列，同样保留所选撤离轨迹。
+
 准备和运行均默认不感知、不操作旋钮，可省略 `--no-knob`，对单个子任务也生效。以后若启用旋钮，需在准备和运行两处显式使用 `--with-knob`，并单独完成接触验收。当前使用右臂 SDK base、标准夹爪和对应任务资产；两臂 IP 不能相同。
 
 ## 力控闭爪与状态交接
@@ -103,7 +111,7 @@ MUJOCO_GL=egl "$PY" tools/viewers/recording/record_skill_run_video.py \
 
 旋钮仅在准备及运行均显式 `--with-knob` 时纳入；若所用 profile 包含未经轨迹规划的
 直接末关节 SDK 命令，预览会报告 `unplanned_direct_joint_command` 并停在该处，
-不能把未规划路径说成完整碰撞规划通过。实际执行仍逐段读取现场、重规划和验证接触，
+不能把未规划路径说成完整碰撞规划通过。Pick/Insert 实际执行逐段读取现场，核对已选路径前提并验证接触，
 不能将预览预测状态、夹持假设或历史轨迹直接作为执行证据。
 
 

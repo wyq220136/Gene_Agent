@@ -164,7 +164,11 @@ class TaskPreview:
     def plan_pick(self, spec, folder):
         w = self.world
         selection = self.call(pick.plan_observed_bowl_grasp_stages, w.scene(),
-            folder=folder/"selection", kind="pick")
+            folder=folder/"selection", kind="pick",
+            insert_lookahead_options=(_options(insert.plan_observed_bowl_insert_prefix,
+                self.options["insert"]) if "insert" in self.options and
+                "microwave_frame_alignment" in self.options["insert"] else
+                self.options["pick"].get("insert_lookahead_options")))
         if not selection["grasp_prefix_planned"]:
             raise PlanningFailed("grasp_selection_failed", "抓碗候选未通过", selection)
         plan_rows = {r["name"]: r for r in selection["plan"]["stages"]}
@@ -197,6 +201,8 @@ class TaskPreview:
         w.event(spec.name+"/hold", duration_s=settings.hold_duration_s,
                 assumption="假定抬升后碗仍被稳定夹持")
         self.pick_report = {**w.hold_report(selection["selected_candidate_id"]), "grasp": grasp}
+        if selection.get("insert_lookahead_ref"):
+            self.pick_report["insert_lookahead_ref"] = selection["insert_lookahead_ref"]
 
     def release(self, name, width, duration):
         maximum = self.world.robot["grippers"][self.world.group]["width_range_m"][1]

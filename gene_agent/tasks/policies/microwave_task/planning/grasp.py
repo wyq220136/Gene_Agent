@@ -462,6 +462,7 @@ def plan_bowl_grasp_stages(
     linear_path_limits: dict | None | str = "default",
     independent_collision_checks: bool = True,
     lip_sectors=None,
+    downstream_check=None,
 ) -> BowlGraspStageSelection:
     """从当前 GT、实际开口快照按旧候选顺序筛 grasp 和 pregrasp。
 
@@ -553,6 +554,7 @@ def plan_bowl_grasp_stages(
             output=case.output_dir / "predicted_lift" / f"{check_index:03d}_{proposal.candidate_id}",
             linear_path_limits=linear_path_limits,
             independent_collision_checks=independent_collision_checks,
+            downstream_check=downstream_check,
         )
 
     from gene_agent.skills.library.pick.pregrasp_search import PregraspRequestCache

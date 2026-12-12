@@ -154,6 +154,13 @@ def plan_observed_bowl_insert_prefix(
     """按持物进入与开爪撤出全序列筛选；前瞻只使用运动学状态。"""
     output = Path(output_dir).resolve()
     started = time.perf_counter()
+    if pick_report.get("insert_lookahead_ref"):
+        from .insert_lookahead import reuse_insert_prefix
+        return reuse_insert_prefix(collision_scene, pick_report,
+            microwave_frame_alignment=microwave_frame_alignment,
+            current_hold_check=current_hold_check, output=output,
+            insert_depth_offset_m=insert_depth_offset_m,
+            retreat_rotation_local_deg=retreat_rotation_local_deg)
     targets_report = build_observed_bowl_insert_targets(
         collision_scene, pick_report,
         microwave_frame_alignment=microwave_frame_alignment,
@@ -190,13 +197,23 @@ def plan_observed_bowl_insert_prefix(
             logs.resolve_successful_selection({"success": True,
                 "screen_contract": "full_insert_release_retreat"})
         family = screen["family"]; stages = screen["held_stages"]
+        from .insert_lookahead import stage_anchor
+        anchor = stage_anchor(collision_scene, tcp_bowl=targets_report["T_tcp_bowl_from_actual_hold"])
+        for stage in stages.values():
+            stage.details.update(exact_screened_plan=True, screened_anchor=anchor)
         targets_report.update(selected_candidate_index=screen["index"],
             keyposes_world_tcp={n: np.asarray(p).tolist() for n, p in family["targets"].items()},
             desired_placed_object_world=np.asarray(family["object_goal"]).tolist(),
             held_turn_world_tcp=(np.asarray(family["held_turn"]).tolist()
                                 if "held_turn" in family else None),
             screened_held_trajectories={n: s.result.trajectory.to_dict() for n, s in stages.items()},
+            screened_held_stages={n: s.to_dict() for n, s in stages.items()},
+            screened_retreat_stages={n: s.to_dict() for n, s in screen["retreat_stages"].items()},
+            screened_retreat_targets={n: np.asarray(p).tolist() for n, p in screen["retreat_targets"].items()},
             release_retreat_preflight=screen["retreat_evidence"])
+        from .insert_lookahead import bind_snapshot_refs
+        bind_snapshot_refs(output, [*targets_report["screened_retreat_stages"].values(),
+                                   *targets_report["screened_held_stages"].values()])
     write_report(output/"insert_plan.json", report)
     return {**report, "preplace_stage": stages.get("preplace"),
             "held_turn_stage": stages.get("held_turn"), "insert_stage": stages.get("insert")}
@@ -244,6 +261,15 @@ def plan_observed_bowl_insert_linear(
         raise ValueError("Bowl 与 TCP 的持碗关系在 preplace 后已改变")
     if collision_scene["snapshot"]["active_group"] != "right":
         raise NotImplementedError("原 task_1 Bowl insert 当前只验收右臂")
+    if initial_targets.get("screened_held_stages"):
+        from .insert_lookahead import retained_stage, validate_retained_stage
+        stage = retained_stage(initial_targets["screened_held_stages"]["insert"])
+        validate_retained_stage(collision_scene, stage,
+            max_bowl_translation_m=max_hold_translation_m,
+            max_bowl_rotation_rad=max_hold_rotation_rad)
+        return {"success": True, "stage": stage, "trajectory_reused": True,
+            "stage_collision_snapshot_sha256": stage.request.scene.snapshot_sha256,
+            "microwave_anchor_error_m_rad": microwave_delta, "hold_relation_error_m_rad": hold_delta}
     output = Path(output_dir).resolve()
     started = time.perf_counter()
     grasp = (pick_report if pick_report.get("source_format") == "manual_prepared_held_bowl"
@@ -322,6 +348,13 @@ def plan_observed_bowl_detached_retreat_stage(
         raise ValueError("Bowl 在松爪后发生明显位移，停止撤离")
     output = Path(output_dir).resolve()
     started = time.perf_counter()
+
+    if targets_report.get("screened_retreat_stages"):
+        from .insert_lookahead import retained_stage, validate_retained_stage
+        stage = retained_stage(targets_report["screened_retreat_stages"][stage_name])
+        validate_retained_stage(collision_scene, stage)
+        return {"success": True, "stage": stage, "trajectory_reused": True,
+                "stage_collision_snapshot_sha256": stage.request.scene.snapshot_sha256}
 
     from .strategy_planning import (plan_stage, plan_sequence, frozen_geometry,
         strategy_settings, RETREAT_FRACTIONS, write_report)

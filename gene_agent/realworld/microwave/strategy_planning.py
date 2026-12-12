@@ -212,10 +212,13 @@ def screen_insert(scene, attachment, families, *, planner_pool, output, seed=123
         released = released_planning_geometry(frozen, endpoint, tcp_bowl, width)
         row["release_state_source"] = "insert_endpoint_fk_and_observed_attachment"
         release_scene = predicted_scene(scene, released, folder/"release_scene")
+        from .insert_lookahead import stage_anchor
+        release_anchor = stage_anchor(release_scene)
         release_snapshot = released_ceiling_clearance_snapshot(
             release_scene["snapshot"], settings["retreat_clearance_margin_m"])
         release_scene["snapshot"] = release_snapshot
         release_scene["provenance"]["collision_snapshot_sha256"] = release_snapshot["snapshot_sha256"]
+        write_report(folder/"release_clearance/collision_snapshot.json", release_snapshot)
         retreat_rows = []
         for fraction in RETREAT_FRACTIONS:
             targets, evidence = raise_retreat_for_released_pad_clearance(
@@ -229,6 +232,8 @@ def screen_insert(scene, attachment, families, *, planner_pool, output, seed=123
                 planner_pool=planner_pool, output=folder/f"retreat_{fraction}", seed=seed)
             retreat_rows.append({"adjustment": evidence, "result": retreat["rows"]})
             if retreat["success"]:
+                for stage in retreat["stages"].values():
+                    stage.details.update(exact_screened_plan=True, screened_anchor=release_anchor)
                 row.update(success=True, retreat_candidates=retreat_rows)
                 rows.append(row)
                 summary = [{"index": r["index"], "success": r["success"],
@@ -240,6 +245,7 @@ def screen_insert(scene, attachment, families, *, planner_pool, output, seed=123
                     {"success": True, "selected_candidate_index": index, "candidate_screen": summary})
                 return {"success": True, "index": index, "family": family,
                     "held_stages": held["stages"], "retreat_targets": targets,
+                    "retreat_stages": retreat["stages"],
                     "retreat_evidence": evidence, "candidate_screen": summary}
         row["retreat_candidates"] = retreat_rows; rows.append(row)
     failed_stages = [s for r in rows for s in r["held"] if not s["success"]]

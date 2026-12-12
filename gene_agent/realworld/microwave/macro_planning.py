@@ -18,6 +18,13 @@ _ACTIVE=ContextVar('approved_macro_planning',default=None)
 _STANDALONE_PICK=ContextVar('standalone_pick_preview',default=False)
 
 @contextmanager
+def candidate_planning_scope():
+    """候选分支不写审批缓存；只有选中的正式阶段随后进入 capture。"""
+    token=_ACTIVE.set(None)
+    try:yield
+    finally:_ACTIVE.reset(token)
+
+@contextmanager
 def standalone_pick_preview():
     """只由独立 pick_bowl 入口启用，退出/取消/异常时均恢复原作用域。"""
     token=_STANDALONE_PICK.set(True)
@@ -167,6 +174,8 @@ def _plan_skill(kind,scene,options,active):
         # explicit hold assumption, never a physical report bound to an older scene.
         # The original runner still receives and checks the original real report.
         planner.pick_report={**held,'grasp':held}
+        if kind=='insert' and options.get('pick_report',{}).get('insert_lookahead_ref'):
+            planner.pick_report['insert_lookahead_ref']=options['pick_report']['insert_lookahead_ref']
         planner.grasp_report=held
     try:
         if kind=='before_knob':

@@ -72,13 +72,15 @@ def build_real_door_skill_targets(collision_scene, **kwargs):
 def plan_real_bowl_grasp_stages(
     collision_scene, *, output_dir, profile_name="pick_bowl_legacy_visual", seed=123,
     frozen_candidates=None, frozen_parameters=None, profile_path=None,
+    insert_lookahead_options=None,
 ):
     """复用原候选筛选/规划；先按碗局部坐标补偿每个 TCP，再检查可行性。
 
     已审批宏直接复用本函数的结果，不重读配置、不再叠加偏移。
     frozen_candidates 已包含原运行的补偿，直接消费，不重复施加。
     """
-    common = dict(profile_name=profile_name, seed=seed, profile_path=profile_path)
+    common = dict(profile_name=profile_name, seed=seed, profile_path=profile_path,
+                  insert_lookahead_options=insert_lookahead_options)
     if frozen_candidates is not None:
         return pick_planning.plan_observed_bowl_grasp_stages(
             collision_scene, output_dir=output_dir, frozen_candidates=frozen_candidates,

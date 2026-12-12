@@ -164,6 +164,7 @@ def run_observed_bowl_grasp(
     check_grasp: Callable[[dict], CheckResult] | None = None,
     ask_manual: Callable[[str], str] | None = None,
     seed: int = 123, grasp_force: float = 0.5,
+    insert_lookahead_options: dict | None = None,
 ) -> dict:
     """按原 PickSkill 抓取前缀运行；夹持成功必须另有现场证据。
 
@@ -200,9 +201,12 @@ def run_observed_bowl_grasp(
         scene = observe_collision_scene()
         selection = plan_observed_bowl_grasp_stages(
             scene, output_dir=output / "selection", seed=seed,
+            insert_lookahead_options=insert_lookahead_options,
         )
         report["selection_ref"] = selection.get("selection_ref", str(output / "selection/selection.json"))
         report["selected_candidate_id"] = selection.get("selected_candidate_id")
+        if selection.get("insert_lookahead_ref"):
+            report["insert_lookahead_ref"] = selection["insert_lookahead_ref"]
         if not selection.get("grasp_prefix_planned"):
             report.update(status="failed", first_failure=_grasp_selection_failure(selection))
             return save()
@@ -266,6 +270,12 @@ def run_observed_bowl_grasp(
                     max_start_error_rad=max_start_error_rad,
                 )
                 row["plan"] = {**planned, "stage": planned["stage"].to_dict()}
+                from .insert_lookahead import validate_retained_stage
+                validate_retained_stage(scene, planned["stage"],
+                    max_start_error_rad=max_start_error_rad,
+                    max_width_error_m=max_gripper_width_error_m,
+                    max_bowl_translation_m=max_bowl_translation_m,
+                    max_bowl_rotation_rad=max_bowl_rotation_rad)
                 if not planned["success"]:
                     row["status"] = "failed"
                     report.update(status="failed", first_failure={
@@ -369,6 +379,7 @@ def run_observed_bowl_pick(
     check_pick: Callable[[dict], CheckResult] | None = None,
     ask_manual: Callable[[str], str] | None = None,
     seed: int = 123, grasp_force: float = 0.5,
+    insert_lookahead_options: dict | None = None,
 ) -> dict:
     """单独或由完整 Task 调用同一 Pick；每段消费新的实测状态。
 
@@ -407,8 +418,11 @@ def run_observed_bowl_pick(
             max_gripper_width_error_m=max_gripper_width_error_m,
             check_grasp=grasp_check, ask_manual=ask_manual,
             seed=seed, grasp_force=grasp_force,
+            insert_lookahead_options=insert_lookahead_options,
         )
         report["grasp"] = grasp
+        if grasp.get("insert_lookahead_ref"):
+            report["insert_lookahead_ref"] = grasp["insert_lookahead_ref"]
         report["grasp_result_ref"] = str(output / "grasp/grasp_result.json")
         if not grasp.get("grasp_success"):
             report.update(status=grasp.get("status", "failed"),
@@ -458,6 +472,12 @@ def run_observed_bowl_pick(
                     })
                     return {'success': False}
                 runtime = make_runtime(lift["attached_collision_snapshot_sha256"])
+                from .insert_lookahead import validate_retained_stage
+                validate_retained_stage(scene, lift["lift_stage"],
+                    max_start_error_rad=max_start_error_rad,
+                    max_width_error_m=max_gripper_width_error_m,
+                    max_bowl_translation_m=max_bowl_translation_m,
+                    max_bowl_rotation_rad=max_bowl_rotation_rad)
                 if execute:
                     observed = _command_end_state({}, 'lift')
                 execution = runtime.run_motion_stage(lift["lift_stage"], execute=execute)

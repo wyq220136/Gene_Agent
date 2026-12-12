@@ -58,6 +58,7 @@ def planning_options(setup, source, *, include_knob=False):
     }
     if not include_knob:
         options.pop("knob")
+    options["pick"]["insert_lookahead_options"] = {"microwave_frame_alignment": frame_alignment}
     return options
 
 
