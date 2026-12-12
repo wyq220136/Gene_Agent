@@ -13,6 +13,37 @@ def chessboard_points(pattern_size, square_size, board_frame="opencv_rows_positi
     return points
 
 
+def fit_board_to_sdk(board_points_m, sdk_points_m):
+    """由对应 TCP 测点最小二乘求 T_SDK_BOARD；允许共面，但不能共线。"""
+    board = np.asarray(board_points_m, dtype=float)
+    sdk = np.asarray(sdk_points_m, dtype=float)
+    if (board.ndim != 2 or board.shape[1:] != (3,) or len(board) < 3
+            or sdk.shape != board.shape
+            or not np.isfinite(board).all() or not np.isfinite(sdk).all()):
+        raise ValueError("板和 SDK 测点必须是对应的有限 Nx3 米坐标，且至少 3 点")
+    a = board - board.mean(axis=0)
+    b = sdk - sdk.mean(axis=0)
+    for points in (a, b):
+        singular = np.linalg.svd(points, compute_uv=False)
+        if singular[1] <= max(1e-9, singular[0] * 1e-6):
+            raise ValueError("板和 SDK 测点必须至少包含 3 个不共线点，请分散选点")
+    u, singular, vt = np.linalg.svd(a.T @ b)
+    if singular[1] <= max(1e-18, singular[0] * 1e-6):
+        raise ValueError("测点对应关系退化，请核对板点与 SDK 点的顺序")
+    # 列向量约定 p_SDK = R @ p_BOARD + t；排除反射，保留右手旋转。
+    correction = np.eye(3)
+    correction[2, 2] = 1. if np.linalg.det(vt.T @ u.T) > 0 else -1.
+    pose = np.eye(4)
+    pose[:3, :3] = vt.T @ correction @ u.T
+    pose[:3, 3] = sdk.mean(axis=0) - pose[:3, :3] @ board.mean(axis=0)
+    residuals = np.linalg.norm(board @ pose[:3, :3].T + pose[:3, 3] - sdk, axis=1)
+    return pose, {
+        "point_count": len(board), "residuals_m": residuals.tolist(),
+        "rms_m": float(np.sqrt(np.mean(residuals**2))),
+        "max_error_m": float(residuals.max()),
+    }
+
+
 def validate_manual_up(camera_to_board, board_to_sdk):
     """人工板轴与 SDK 同向的前提必须与相机观察侧相容，不能自动翻转外参。"""
     camera_to_board = np.asarray(camera_to_board, dtype=float)

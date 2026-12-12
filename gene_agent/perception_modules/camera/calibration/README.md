@@ -3,7 +3,7 @@
 | 路线 | 怎么做 | 适用情况 |
 |---|---|---|
 | **B：手眼＋移板（2＋5）** | 先固定板、移动机械臂求手眼；再固定机器人与双相机、只移动板 | 已有手腕相机，减少量尺操作；已有有效手眼时直接做第二步 |
-| **A：量尺＋板相机（1＋3）** | 人工对齐板与基座，API读TCP并量尺；相机拍板后组合外参 | 不依赖手腕手眼变换，保留最初的人工方法 |
+| **A：测点/量尺＋板相机（1＋3）** | 多点实测板到基座的旋转和平移，或保留单点对轴量尺；相机拍板后组合外参 | 不依赖手腕手眼变换 |
 
 **统一命令：** `python -m gene_agent.perception_modules.camera.calibration --help`。
 以下在仓库根目录运行。长度单位米，`T_A_B` 把B中的点变换到A。
@@ -101,10 +101,13 @@ conda activate zehao
 python -m gene_agent.perception_modules.camera.calibration manual \
   --side right --robot-ip 192.168.1.18 \
   --camera-endpoint tcp://127.0.0.1:18083 \
-  --pattern-size 11 8 --square-size 0.015
+  --pattern-size 11 8 --square-size 0.015 \
+  --board-point-count 6
 ```
 
-向导已包含人工对齐、API读取TCP、量尺、相机拍板和外参组合，不必重复运行一次板相机标定。板在测量到拍照之间必须不动；默认结果在 `data/calibration/runs/manual/`，最终外参在 `cam_param.json`。
+增加 `--board-point-count 6` 后，操作者逐点手动摆放已校准的 TCP/探针，输入已知板坐标并确认 `POINT_READY`；程序只读 SDK 位置，用至少 3 个不共线点求板的旋转和平移，不要求人工对轴。建议采 6～10 个分散点，并用额外未参与拟合的点检查。相机采集、Open3D 和最终 `ACCEPT` 发布步骤不变，不必重复运行板相机标定。
+
+省略该参数则保留原单点对轴量尺流程。两种模式下板和相机在测量到拍照之间必须不动；默认结果在 `data/calibration/runs/manual/`，最终外参在 `cam_param.json`。详细坐标、采点和原始记录说明见[人工标定流程](single_arm/README.md#多点测量板旋转推荐)。
 
 只需单独拍板时用 `python -m gene_agent.perception_modules.camera.calibration board-camera --help`；额外提供**当前有效的**板→基座矩阵，可组合固定相机基座外参。详情：[人工量尺流程](single_arm/README.md)、[板相机流程](third_view/README.md)。
 

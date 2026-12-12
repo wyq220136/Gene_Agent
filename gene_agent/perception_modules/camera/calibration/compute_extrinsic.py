@@ -288,16 +288,22 @@ def compute_extrinsic(data_dir: str) -> dict:
     )
     robot_tcp_position = np.asarray(btr_data["robot_tcp_position"], dtype=float)
 
-    # 允许直接编辑 board_to_robot.json 中的 board_tcp_position，重新推导
-    # board_to_robot；机器人 TCP 在 SDK base 中的位置保持不变。
-    board_to_robot = _recompute_board_to_robot(
-        old_board_to_robot,
-        new_board_tcp_position,
-        robot_tcp_position=robot_tcp_position,
-        robot_tcp_pose=btr_data.get("robot_tcp_pose"),
-        board_tcp_rotation=btr_data.get("board_tcp_rotation"),
-        board_axes_aligned_to_sdk=btr_data.get("board_axes_aligned_to_sdk") is True,
-    )
+    if btr_data.get("calibration_method") == "point_correspondences":
+        # 多点记录必须由原始对应点重算，不能落回单点/单位旋转分支。
+        from .board_axes import fit_board_to_sdk
+        board_to_robot, fit = fit_board_to_sdk(
+            btr_data["board_points_m"], btr_data["sdk_points_m"])
+        btr_data["point_fit"] = fit
+    else:
+        # 旧单点记录仍允许编辑板中的 TCP 位置，保留原有计算方式。
+        board_to_robot = _recompute_board_to_robot(
+            old_board_to_robot,
+            new_board_tcp_position,
+            robot_tcp_position=robot_tcp_position,
+            robot_tcp_pose=btr_data.get("robot_tcp_pose"),
+            board_tcp_rotation=btr_data.get("board_tcp_rotation"),
+            board_axes_aligned_to_sdk=btr_data.get("board_axes_aligned_to_sdk") is True,
+        )
     from .board_axes import validate_manual_up
     validate_manual_up(camera_to_board, board_to_robot)
     # 候选微调是 SDK 中的附加平移；每次先由原始测量重建，再应用一次，避免重复叠加。
@@ -336,7 +342,9 @@ def compute_extrinsic(data_dir: str) -> dict:
     cam_param["board_to_robot"] = board_to_robot.tolist()
     cam_param["note"] = (
         "extrinsic_matrix = board_to_robot @ camera_to_board; "
-        "board orientation was confirmed interactively in step 2"
+        + ("board orientation measured from corresponding board/SDK TCP points"
+           if btr_data.get("calibration_method") == "point_correspondences"
+           else "board orientation was confirmed interactively in step 2")
     )
 
     with open(cam_param_path, "w") as f:

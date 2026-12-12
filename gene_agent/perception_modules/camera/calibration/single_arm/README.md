@@ -4,7 +4,47 @@
 
 优先使用下面的**终端向导**，它按摆板、自动读取机械臂 TCP、相机采集与 Open3D 检查、量尺、外参复核依次提示。后面的分步命令用于离线重跑单个环节。
 
+## 多点测量板旋转（推荐）
+
+在原向导命令中增加 `--board-point-count 6`，即可由实测对应点求完整
+`T_SDK_BOARD`，不再假设其旋转为单位阵。省略该参数仍是下文的旧单点对轴流程。
+
+```bash
+python -m gene_agent.perception_modules.camera.calibration manual \
+  --side right --robot-ip 192.168.1.18 \
+  --camera-endpoint tcp://127.0.0.1:18083 \
+  --pattern-size 11 8 --square-size 0.015 \
+  --board-point-count 6
+```
+
+相机服务需事先启动，IP、endpoint、板尺寸请按现场配置。向导仍只读机器人状态，
+不会发送运动命令；每一点都由操作者手动摆放 TCP 并停稳。
+
+1. 固定板和相机，标记物理内角点 0，输入 `BOARD_FIXED`。板无需水平或与 SDK 对轴；
+   沿用 `surface_up`：+X 沿列、+Y 逆行、+Z 朝可见面。
+2. 选择至少 3 个不共线点，建议 6～10 个并覆盖板面两方向。每点先输入板坐标
+   `x y z`（米），再把已校准的 TCP/探针对准该位置并输入 `POINT_READY`，程序读取
+   SDK TCP 位置。内角点的零起始列行 `(c,r)` 对应 `(c*s,-r*s,0)`，`s` 为格宽；
+   若 TCP 在板上方，必须输入真实板坐标中的高度，不能一律填 0。
+3. 采点后沿用相机拍板和 Open3D 检查，确认 `CAMERA_OK`、`BOARD_UNCHANGED`。
+   测点到拍照全程不能移动板或相机，红圈 0 必须与测点原点相同。
+4. 程序用刚体最小二乘同时求旋转和平移，打印旋转矩阵、RMS 和最大测点误差。
+   让 TCP 回到**最后一个测点**，确认 `TCP_VISIBLE` 后检查黄色位置标记；最终
+   `ACCEPT` 才发布结果。额外用未参与拟合的点检查，拟合残差小不等于绝对精度合格。
+
+`board_point_readings.json` 逐点保存原始 SDK TCP、关节、板坐标和时间；
+`board_to_robot.json` 保存对应点、实测变换及逐点残差，`cam_param.json` 格式不变。
+现有 `compute_extrinsic` 可从保存的对应点离线重算，保留测出的旋转；多点模式应修改
+对应点数据后重算，而不是只编辑旧单点字段 `board_tcp_position`。
+`--board-point-count` 不能与 `--tcp-pose-json` 或 `--sdk-tcp-position` 同用。
+
+TCP/探针的实际接触点必须与 SDK TCP 定义一致。更换探针后先校准 TCP；否则采得的
+并不是输入的板点，特别是各点夹爪朝向不同时会产生系统误差。多点模式不要求 TCP
+具有固定向下姿态，也不会把 TCP 朝向当作板朝向。
+
 ## 坐标和前提
+
+以下对轴、单点量尺及 `R_SDK_BOARD = I` 的要求仅适用于**不传 `--board-point-count`** 的旧流程。
 
 - 长度单位为**米**。在线向导会自动读取这只机械臂的七轴关节角，并通过 RealMan SDK FK 和当前夹爪安装配置求 SDK base 中的 TCP 位姿；用户无需抄示教器数值。不能把规划器、MuJoCo 或另一个机器人的 base 坐标当作本次标定数据。
 - 棋盘格原点是有物理标记的左上角**内角点**；人工路线使用 `surface_up` 右手板坐标：+X 沿角点列递增，+Y 逆角点行递增，+Z 朝向可见上表面；这三轴分别沿 SDK base +X/+Y/+Z。旧的“X 向右、Y 沿行向下”点序的 Z 指向板背面，不能当作向上。若提供完整 TCP 位姿做额外检查，其目标姿态为 +X 沿 SDK +X、+Y 沿 SDK −Y、+Z 向下，允许角度误差最多 2°。此处的 180° 翻转是**向下 TCP 对向上板轴**的关系，和旧安装的 45° 无关。

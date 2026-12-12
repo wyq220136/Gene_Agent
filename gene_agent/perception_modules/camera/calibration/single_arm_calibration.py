@@ -11,6 +11,7 @@ from scipy.spatial.transform import Rotation
 
 from gene_agent.knowledge.geometry.transforms import validate_pose
 from .board_to_robot import _board_to_robot_from_tcp
+from .board_axes import fit_board_to_sdk
 from .compute_extrinsic import compute_extrinsic
 
 
@@ -104,6 +105,50 @@ def calibrate_single_arm_from_positions(
         "camera_board_captured_at_ns": capture_ns,
         "side": side,
     }
+    return _finish_calibration(directory, side, board_record, task_camera_parameters)
+
+
+def calibrate_single_arm_from_points(
+    data_dir: str | Path,
+    side: str,
+    board_points_m,
+    sdk_points_m,
+    *,
+    board_unchanged_confirmed: bool,
+    task_camera_parameters: str | Path | None = None,
+) -> np.ndarray:
+    """多点实测板的旋转和平移，不要求板轴与 SDK 对齐，也不使用 TCP 朝向。"""
+    if side not in {"left", "right"}:
+        raise ValueError("side 必须是 left 或 right")
+    if not board_unchanged_confirmed:
+        raise ValueError("必须确认多点测量至相机采集期间标定板未移动")
+    board, fit = fit_board_to_sdk(board_points_m, sdk_points_m)
+    directory = Path(data_dir)
+    camera_record = json.loads((directory / "camera_to_board.json").read_text(encoding="utf-8"))
+    if camera_record.get("board_frame") != "surface_up":
+        raise ValueError("多点测量必须与相机共用 surface_up 板坐标，沿角点行是负 Y")
+    if not camera_record.get("origin_confirmed"):
+        raise ValueError("相机记录未确认棋盘格物理角点 0")
+    capture_ns = int(camera_record.get("captured_at_ns", 0))
+    if capture_ns <= 0:
+        raise ValueError("相机记录缺少有效 captured_at_ns")
+    board_record = {
+        "board_to_robot": board.tolist(),
+        "robot_to_board": np.linalg.inv(board).tolist(),
+        "calibration_method": "point_correspondences",
+        "board_frame": "surface_up",
+        "board_points_m": np.asarray(board_points_m, dtype=float).tolist(),
+        "sdk_points_m": np.asarray(sdk_points_m, dtype=float).tolist(),
+        "point_fit": fit,
+        # 现有 Open3D 检查使用最后一个实测 TCP 点作黄色位置标记。
+        "robot_tcp_position": np.asarray(sdk_points_m, dtype=float)[-1].tolist(),
+        "board_tcp_position": np.asarray(board_points_m, dtype=float)[-1].tolist(),
+        "camera_board_captured_at_ns": capture_ns,
+        "side": side,
+    }
+    print("实测 R_SDK_BOARD：\n", board[:3, :3])
+    print(f"多点拟合 RMS：{fit['rms_m']*1000:.3f} mm；"
+          f"最大误差：{fit['max_error_m']*1000:.3f} mm（拟合残差，不是独立验收）")
     return _finish_calibration(directory, side, board_record, task_camera_parameters)
 
 
