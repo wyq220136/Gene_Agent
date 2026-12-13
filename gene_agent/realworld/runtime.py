@@ -111,7 +111,7 @@ class RealWorldRuntime:
     def _approve_command(self,stage,payload):
         if self.stage_approval is None:return None
         if not self.stage_approval(self,stage,payload):
-            return self._failed(stage,"operator_rejected","Open3D stage was not approved")
+            return self._failed(stage,"operator_rejected","Viser stage was not approved")
         return None
 
     @staticmethod
@@ -225,7 +225,8 @@ class RealWorldRuntime:
         }
         if not execute:
             return record
-        denied = self._approve_command(stage.name,{**record,"trajectory":trajectory})
+        denied = self._approve_command(stage.name,{**record,"trajectory":trajectory,
+            "source_phase_ids":stage.details.get("source_phase_ids", ())})
         if denied is not None:return denied
         if not checked_early:
             failure, recheck = self._check_live_scene(stage.name)

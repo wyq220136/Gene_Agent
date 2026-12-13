@@ -175,10 +175,18 @@ def run_observed_door_skill(
             if approval is not None:
                 from .door_macro import macro_name, plan_door_macro
                 if approved_macro is None or approved_macro["macro"] != macro_name(phase):
+                    label = destination.parent.name + "/" + macro_name(phase)
+                    begin = getattr(approval, "begin", None)
+                    if begin is not None:
+                        begin(scene, label)
                     approved_macro = plan_door_macro(scene, targets, index, planner_pool=planner_pool,
                         output_dir=destination/"macro_plans"/macro_name(phase)/f"from_{index:02d}", seed=seed,
                         planner_mode=planner_mode)
                     if not approved_macro["success"]:
+                        failed = getattr(approval, "failed", None)
+                        if failed is not None:
+                            failed(scene, label, approved_macro,
+                                   samples=approved_macro.get("samples", ()))
                         report.update(status="failed", first_failure={
                             "phase_id": approved_macro["failure_phase"],
                             "code": approved_macro.get("failure_category"),
@@ -187,7 +195,7 @@ def run_observed_door_skill(
                     label = destination.parent.name + "/" + approved_macro["macro"]
                     if not approval(scene, label, approved_macro["samples"]):
                         report.update(status="cancelled", first_failure={"code":"operator_rejected",
-                            "phase_id":phase.phase_id,"message":"Open3D macro was not approved"})
+                            "phase_id":phase.phase_id,"message":"Viser macro was not approved"})
                         return save()
                     report.setdefault("macro_approvals", []).append({"macro":label,"approved":True})
                 targets = approved_macro["targets"]

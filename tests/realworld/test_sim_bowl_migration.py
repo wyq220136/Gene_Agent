@@ -262,7 +262,9 @@ def test_insert_release_fk_uses_dispatched_last_sample(scene, tmp_path, monkeypa
     def plan(current_scene, sequence, **kwargs):
         if sequence[0][0] == "retreat_lift":
             captured_bowl.append(current_scene["provenance"]["aligned_object_poses_world"]["Bowl/Bowl_0"])
-        return {"success":True, "rows":[], "stages":{name: SimpleNamespace(result=result) for name,_ in sequence}}
+        # 与已保存筛选路径的阶段合同一致，供撤离阶段写入复用前提。
+        return {"success":True, "rows":[], "stages":{
+            name: SimpleNamespace(result=result, details={}) for name,_ in sequence}}
     monkeypatch.setattr(strategy_planning, "plan_sequence", plan)
     monkeypatch.setattr(strategy_planning, "raise_retreat_for_released_pad_clearance", lambda *a, **kw: (
         {**family["targets"], "retreat_lift":np.eye(4)}, {}))

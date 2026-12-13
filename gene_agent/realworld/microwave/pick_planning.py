@@ -23,6 +23,7 @@ from gene_agent.tasks.policies.microwave_task.planning.bowl import PickBowlCase,
 from gene_agent.tasks.policies.microwave_task.planning.grasp import (
     active_arm_base_reference, bowl_grasp_geometry_metrics,
     plan_bowl_grasp_stages, base_side_bowl_proposals, rank_bowl_pad_engagement,
+    NoBowlGraspCandidates,
 )
 from gene_agent.tasks.policies.microwave_task.planning.bowl_candidates import (
     BOWL_AUTO_GRASP_PROFILE,
@@ -249,6 +250,9 @@ def plan_observed_bowl_grasp_stages(
         from gene_agent.motion.curobo.session import CuroboPlannerPool
         downstream_pool = CuroboPlannerPool(planner_factory=create_planner, max_entries=4)
 
+    selected = None
+    selected_case = None
+    selected_bank = None
     try:
         for bank_name, candidates in banks:
             if not candidates:
@@ -260,9 +264,20 @@ def plan_observed_bowl_grasp_stages(
                 from .insert_lookahead import make_insert_check
                 downstream = make_insert_check(collision_scene, case,
                     insert_lookahead_options, downstream_pool)
-            selected = plan_bowl_grasp_stages(case, settings, seed=seed,
-                opposite_rim=bank_name == "opposite_rim", lip_sectors=lip_sectors,
-                **({"downstream_check": downstream} if downstream is not None else {}))
+            try:
+                selected = plan_bowl_grasp_stages(case, settings, seed=seed,
+                    opposite_rim=bank_name == "opposite_rim", lip_sectors=lip_sectors,
+                    **({"downstream_check": downstream} if downstream is not None else {}))
+            except NoBowlGraspCandidates as error:
+                inventory = write_candidate_inventory(case.output_dir, candidates,
+                    error={"type": type(error).__name__, "message": str(error)})
+                evidence["candidate_banks"].append({"bank": bank_name,
+                    "raw_candidate_count": len(candidates), "eligible_candidate_count": 0,
+                    "selected": None, "failure_stage": "grasp_geometry",
+                    "reason": str(error), "diagnostics_ref": str(inventory),
+                    "wall_time_s": time.perf_counter()-bank_started})
+                continue
+            selected_case, selected_bank = case, bank_name
             candidate_order = [item.candidate_id for item in selected.proposals]
             inventory = write_candidate_inventory(case.output_dir, candidates,
                 selected.plan.to_dict(), candidate_order=candidate_order)
@@ -275,6 +290,11 @@ def plan_observed_bowl_grasp_stages(
                 "wall_time_s": time.perf_counter()-bank_started})
             if selected.plan.selected_candidate_id is not None:
                 break
+        if selected is None:
+            raise NoBowlGraspCandidates("全部候选组均无满足接触几何约束的 Bowl 候选",
+                                       candidate_banks=evidence["candidate_banks"])
+        # 后面的组可能只在几何层淘汰，报告必须对应最后实际规划过的组。
+        case, bank_name = selected_case, selected_bank
         azimuth_reference["selected_bank"] = bank_name if selected.plan.selected_candidate_id else None
         target["candidate_parameters"] = {**target["candidate_parameters"], "candidate_bank": bank_name}
         evidence.update(candidate_parameters=target["candidate_parameters"],

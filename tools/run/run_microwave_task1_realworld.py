@@ -886,9 +886,17 @@ def run_site(config: dict, *, subtask: str, output_dir: str | Path,
             return runtime
 
         if execute:
-            from gene_agent.visualization.open3d_macro import Open3DMacroApproval
-            stage_approval = Open3DMacroApproval(output / "stage_approvals")
+            from gene_agent.visualization.realworld_macro import ViserMacroApproval
+            stage_approval = ViserMacroApproval(output / "stage_approvals",
+                host=viser_host, port=viser_port)
+            stack.callback(stage_approval.close)
             observer.approve_macro = stage_approval
+
+        def finish(report):
+            result = diagnostics.finish(report)
+            if execute:
+                stage_approval.finish(result)
+            return result
 
         pool = CuroboPlannerPool(
             planner_factory=create_planner,
@@ -925,10 +933,10 @@ def run_site(config: dict, *, subtask: str, output_dir: str | Path,
                     subtask_options=options, include_knob=config.get("include_knob", False))
                 if on_preview_ready is not None:
                     plan_arguments["on_preview_ready"] = on_preview_ready
-                return diagnostics.finish(plan_microwave_task1(initial_scene, **plan_arguments))
+                return finish(plan_microwave_task1(initial_scene, **plan_arguments))
             if subtask == "all":
                 from gene_agent.realworld.microwave.task import run_observed_microwave_task1
-                return diagnostics.finish(run_observed_microwave_task1(
+                return finish(run_observed_microwave_task1(
                     observe_collision_scene=observer, make_runtime=make_runtime,
                     planner_pool=pool, output_dir=output, subtask_options=options,
                     execute=execute, scene_drift_limits=config["scene_drift_limits"],
@@ -958,13 +966,19 @@ def run_site(config: dict, *, subtask: str, output_dir: str | Path,
                 forward_observation_hooks(live_observer, observe_first_then_live)
                 observer = observe_first_then_live
             from gene_agent.realworld.microwave.task import run_observed_microwave_subtask
-            return diagnostics.finish(run_observed_microwave_subtask(
+            return finish(run_observed_microwave_subtask(
                 name=subtask, observe_collision_scene=observer,
                 make_runtime=make_runtime, planner_pool=pool,
                 output_dir=output, options=options if subtask in _COMBO_KINDS else options[_OPTION_KEY[subtask]],
                 execute=execute, prepared_hold_report=prepared,
                 scene_drift_limits=config["scene_drift_limits"],
             ))
+        except BaseException as error:
+            if execute:
+                stage_approval.finish({"status": "failed", "success": False,
+                    "failure": {"message": f"{type(error).__name__}: {error}",
+                                "traceback": traceback.format_exc()}})
+            raise
         finally:
             pool.clear()
 
@@ -1002,8 +1016,8 @@ def _main(argv: list[str] | None = None) -> int:
                       help="完整 Task1 预测规划与回放；只读取初始现场，不发送运动或夹爪命令")
     mode.add_argument("--viser-preview", dest="viser_preview", action="store_true",
                       help="感知后模拟规划完整 Task1 并启动实时 Viser；不执行真机动作")
-    parser.add_argument("--viser-host", default="127.0.0.1", help="--viser-preview 服务绑定地址")
-    parser.add_argument("--viser-port", type=int, default=8120, help="--viser-preview 服务端口")
+    parser.add_argument("--viser-host", default="127.0.0.1", help="纯视觉预览/真机执行前审批的 Viser 绑定地址")
+    parser.add_argument("--viser-port", type=int, default=8120, help="纯视觉预览/真机执行前审批的 Viser 端口")
     parser.add_argument("--placement-json", help="纯视觉预览可用旧 run 的 resolved_settings.json 覆盖物体 world 位姿")
     parser.add_argument("--video", action="store_true", help="plan_only 后导出 planned 预览 MP4")
     parser.add_argument("--yes", action="store_true", help="确认执行模式；仍需现场后置检查")
@@ -1095,7 +1109,9 @@ def _main(argv: list[str] | None = None) -> int:
                                   **({"plan_only": True} if plan_only else {}),
                                   **({"viser_preview": True, "viser_host": args.viser_host,
                                       "viser_port": args.viser_port}
-                                     if args.viser_preview else {}))
+                                     if args.viser_preview else
+                                     {"viser_host": args.viser_host, "viser_port": args.viser_port}
+                                     if args.execute else {}))
         finally:
             if bootstrap is not None and bootstrap_output_available and output.is_dir():
                 (output / "planning_bootstrap.json").write_text(

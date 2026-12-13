@@ -55,6 +55,7 @@ class MacroPlans:
     stages:dict=field(default_factory=dict)
     hits:list=field(default_factory=list)
     standalone_pick_preview:bool=False
+    preview_samples:list=field(default_factory=list)
 
 def approved_plan(fn):
     """Capture the formal planner result; execution never re-solves it."""
@@ -112,6 +113,8 @@ def approved_skill(kind):
                 'table':'place_bowl_on_table','knob':'rotate_knob','before_knob':'transition'}[kind]
             begin_observation_operation(observe,operation)
             scene=observe()
+            begin=getattr(approval,'begin',None)
+            if begin is not None:begin(scene,kind)
             active=MacroPlans(standalone_pick_preview=(kind=='pick' and _STANDALONE_PICK.get()))
             token=_ACTIVE.set(active)
             try:
@@ -120,6 +123,8 @@ def approved_skill(kind):
                 failure=getattr(error,'failure',None) or {'code':'macro_planning_failed',
                     'message':f'{type(error).__name__}: {error}'}
                 failure={**failure,'traceback':traceback.format_exc()}
+                failed=getattr(approval,'failed',None)
+                if failed is not None:failed(scene,kind,failure,samples=active.preview_samples)
                 folder=Path(options['output_dir'])/'approved_macro';folder.mkdir(parents=True,exist_ok=True)
                 (folder/'macro_failure.json').write_text(json.dumps(failure,indent=2,default=str),encoding='utf-8')
                 return {'success':False,'status':'failed','first_failure':failure,
@@ -127,7 +132,7 @@ def approved_skill(kind):
             finally:_ACTIVE.reset(token)
             if not approval(scene,kind,samples):
                 return {'success':False,'status':'cancelled','first_failure':{
-                    'code':'operator_rejected','message':'Open3D macro was not approved'}}
+                    'code':'operator_rejected','message':'Viser macro was not approved'}}
             active.mode='consume'
             # The planning input was already observed. Do not collect it a second time.
             first=[scene]
@@ -151,6 +156,11 @@ def approved_skill(kind):
 def _plan_skill(kind,scene,options,active):
     from .plan_only_world import PlanOnlyWorld
     from .contact_offsets import real_task_preview
+    approval=getattr(options.get('observe_collision_scene'),'approve_macro',None)
+    def update(world):
+        active.preview_samples=_preview_samples(world)
+        callback=getattr(approval,'update_preview',None)
+        if callback is not None:callback(scene,kind,active.preview_samples)
     class ExecutionMacroWorld(PlanOnlyWorld):
         def motion(self,name,stage,**kwargs):
             if (stage.name=='approach' and stage.status=='planned'
@@ -160,7 +170,13 @@ def _plan_skill(kind,scene,options,active):
                 stage,_=prepare_approach_preview(stage)
             # Keep the formal contract, not the execution-forbidden replay row.
             active.stages[stage.name]=stage
-            return super().motion(name,stage,**kwargs)
+            result=super().motion(name,stage,**kwargs)
+            update(self)
+            return result
+        def event(self,*args,**kwargs):
+            result=super().event(*args,**kwargs)
+            update(self)
+            return result
     output=Path(options['output_dir'])/'approved_macro'
     world=ExecutionMacroWorld(scene,output,max_start_error_rad=options.get('max_start_error_rad',.02))
     scope={name:dict(options) for name in ('pick','insert','extract','table','knob','door')}
@@ -188,7 +204,11 @@ def _plan_skill(kind,scene,options,active):
                 world.motion(pid,result['stage'])
         else:getattr(planner,'plan_'+kind)(SimpleNamespace(name=kind),output/kind)
     finally:
+        active.preview_samples=_preview_samples(world)
         world.save_replay()
+    return active.preview_samples
+
+def _preview_samples(world):
     return [{'qpos':row['qpos'],'group':row['robot_group'],'phase_id':stage['name']} for stage in world.stages
         for index,row in enumerate(stage.get('planned_replay_samples',()))
         # 与共享组合轨迹一致，只在相邻子段交界处去掉重复首帧。

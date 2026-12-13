@@ -1,4 +1,4 @@
-"""真机与 Viser 局部接触补偿；几何/接线替身，不调用 SDK 或 GPU 规划。"""
+"""真机与 Viser 补偿、生产几何筛选和回溯；不调用 SDK 或 GPU 规划。"""
 
 from copy import deepcopy
 from types import SimpleNamespace
@@ -12,6 +12,8 @@ from scipy.spatial.transform import Rotation
 from gene_agent.realworld.microwave import contact_offsets as offsets
 from gene_agent.realworld.microwave import door_planning, macro_planning, pick_planning
 from gene_agent.realworld.microwave.plan_only import TaskPreview
+from gene_agent.knowledge.geometry import load_concept
+from gene_agent.tasks.policies.microwave_task.planning import grasp
 from test_microwave_plan_only import observed_scene
 from test_sim_door_knob_migration import door_at
 
@@ -129,6 +131,7 @@ def test_all_bowl_banks_keep_policy_and_local_offset_without_changing_scene(
     assert [c[3] for c in calls] == [False, False, True]
     assert all(c[2].max_grasp_candidates == 40 for c in calls)
     world_delta = case.bowl_pose[:3, :3] @ np.array([.002, -.003, .005])
+    ring = load_concept("assets/objects/bowl_concept.json", part_name="bowl_rim").concept
     assert not np.allclose(world_delta, [.002, -.003, .005])
     for (_, before), (after, bowl_pose, _, _) in zip(baseline, calls, strict=True):
         np.testing.assert_array_equal(bowl_pose, case.bowl_pose)
@@ -137,6 +140,12 @@ def test_all_bowl_banks_keep_policy_and_local_offset_without_changing_scene(
             np.testing.assert_allclose(np.array(b["T_world_tcp"])[:3, 3]-np.array(a["T_world_tcp"])[:3, 3],
                                        world_delta, atol=1e-12)
             np.testing.assert_array_equal(np.array(a["T_world_tcp"])[:3, :3], np.array(b["T_world_tcp"])[:3, :3])
+            np.testing.assert_allclose(case.bowl_pose @ b["T_object_tcp"], b["T_world_tcp"], atol=1e-12)
+            np.testing.assert_allclose(case.bowl_pose @ ring.pose_in_object @ b["T_primitive_tcp"],
+                                       b["T_world_tcp"], atol=1e-12)
+            assert a["parameters"] == {k: v for k, v in b["parameters"].items()
+                                       if k != "contact_azimuth_rad"}
+            assert "contact_azimuth_rad" in b["parameters"]
     saved = json.loads((tmp_path/"selection/selection.json").read_text())
     assert saved["contact_offset"]["frame"] == "bowl_local"
     assert observed_scene == original_scene
@@ -224,3 +233,140 @@ def test_bowl_stops_at_same_first_successful_bank(monkeypatch, tmp_path, offset_
     assert called == list(names[:selected_bank+1])
     assert result["grasp_prefix_planned"]
     assert result["selected_candidate_id"] == names[selected_bank]
+
+
+def _plan_entry(mode, scene, output):
+    if mode == "viser":
+        return TaskPreview(None, None, {"pick": {}}).call(
+            pick_planning.plan_observed_bowl_grasp_stages, scene, folder=output, kind="pick")
+    if mode == "uncompensated":
+        return pick_planning.plan_observed_bowl_grasp_stages(scene, output_dir=output)
+    return offsets.plan_real_bowl_grasp_stages(scene, output_dir=output)
+
+
+def test_zero_offset_preserves_original_geometry_order(observed_scene, tmp_path):
+    case, target = pick_planning._observed_case(observed_scene, tmp_path)
+    _, base, normal = pick_planning._selection_geometry(case)
+    for name, candidates in target["candidate_banks"]:
+        options = dict(object_pose_world=case.bowl_pose, base_position_world=base,
+                       table_normal_world=normal, opposite_rim=name == "opposite_rim")
+        expected = grasp.base_side_bowl_proposals(candidates, **options)
+        unchanged = offsets._compensated_bowl_candidates(candidates, case.bowl_pose, np.zeros(3))
+        actual = grasp.base_side_bowl_proposals(unchanged, **options)
+        assert [p.candidate_id for p in actual] == [p.candidate_id for p in expected]
+        assert all(a["parameters"] == b["parameters"] for a, b in zip(candidates, unchanged))
+
+
+@pytest.mark.parametrize("mode", ["real", "viser", "uncompensated"])
+@pytest.mark.parametrize("all_empty", [False, True])
+def test_empty_geometry_bank_backtracks_with_production_screen(
+        observed_scene, tmp_path, monkeypatch, mode, all_empty):
+    original_case = pick_planning._observed_case
+    visited = []
+    actual_select = pick_planning.plan_bowl_grasp_stages
+
+    def case_with_empty_bank(*args, **kwargs):
+        case, target = original_case(*args, **kwargs)
+        if kwargs.get("generate_candidates", True):
+            banks = []
+            for index, (name, candidates) in enumerate(target["candidate_banks"]):
+                # 实际目标远离碗沿；让生产几何筛选淘汰，不伪造筛选返回值。
+                if all_empty or index == 0:
+                    candidates = offsets._compensated_bowl_candidates(
+                        candidates, case.bowl_pose, np.array([0., 0., 1.]))
+                banks.append((name, candidates))
+            target["candidate_banks"] = tuple(banks)
+        return case, target
+
+    def observe_selection(case, *args, **kwargs):
+        visited.append(case.output_dir.name)
+        return actual_select(case, *args, **kwargs)
+
+    class ReachedPlanner(Exception):
+        pass
+
+    def stop_at_planner(**kwargs):
+        if all_empty:
+            pytest.fail("全几何淘汰时不应构造规划器")
+        raise ReachedPlanner()
+
+    monkeypatch.setattr(pick_planning, "_observed_case", case_with_empty_bank)
+    monkeypatch.setattr(pick_planning, "plan_bowl_grasp_stages", observe_selection)
+    monkeypatch.setattr(grasp, "create_planner", stop_at_planner)
+    output = tmp_path / mode
+    expected_error = grasp.NoBowlGraspCandidates if all_empty else ReachedPlanner
+    with pytest.raises(expected_error):
+        _plan_entry(mode, observed_scene, output)
+    assert visited == (["object_grid", "shoulder_grid", "opposite_rim"]
+                       if all_empty else ["object_grid", "shoulder_grid"])
+    if all_empty:
+        evidence = json.loads((output / "candidate_selection.json").read_text())
+        assert len(evidence["candidate_banks"]) == 3
+        assert all(b["eligible_candidate_count"] == 0 for b in evidence["candidate_banks"])
+        assert all(b["failure_stage"] == "grasp_geometry" for b in evidence["candidate_banks"])
+
+
+@pytest.mark.parametrize("mode", ["real", "viser"])
+def test_offset_entry_reaches_planner_through_actual_geometry(
+        observed_scene, tmp_path, monkeypatch, mode):
+    class ReachedPlanner(Exception):
+        pass
+
+    def stop_at_planner(**kwargs):
+        raise ReachedPlanner()
+
+    # 只在GPU构造边界中止；候选生成、补偿、几何筛选及快照全部保留生产实现。
+    monkeypatch.setattr(grasp, "create_planner", stop_at_planner)
+    with pytest.raises(ReachedPlanner):
+        _plan_entry(mode, observed_scene, tmp_path / mode)
+
+
+@pytest.mark.parametrize("mode", ["real", "viser", "uncompensated"])
+def test_invalid_geometry_configuration_is_not_swallowed(
+        observed_scene, tmp_path, monkeypatch, mode):
+    def invalid(*args, **kwargs):
+        raise ValueError("Bowl 候选接触支点必须是有限三维向量")
+
+    monkeypatch.setattr(pick_planning, "plan_bowl_grasp_stages", invalid)
+    with pytest.raises(ValueError, match="接触支点"):
+        _plan_entry(mode, observed_scene, tmp_path / mode)
+
+
+@pytest.mark.parametrize("tangent_m,radial_m,height_m,accepted", [
+    (.005, 0., 0., True), (-.005, 0., 0., True),
+    (0., .015, 0., False), (0., -.015, 0., False),
+    (.04, 0., 0., False), (0., 0., .04, False),
+])
+def test_actual_contact_geometry_after_offset_keeps_physical_limits(
+        observed_scene, tmp_path, tangent_m, radial_m, height_m, accepted):
+    case, _ = pick_planning._observed_case(observed_scene, tmp_path)
+    _, base, normal = pick_planning._selection_geometry(case)
+    original = pick_planning._bowl_proposals(case)[0]
+    ring = load_concept("assets/objects/bowl_concept.json", part_name="bowl_rim").concept
+    ring_world = case.bowl_pose @ ring.pose_in_object
+    contact = original.tcp_pose_world[:3, 3] + original.tcp_pose_world[:3, :3] @ np.asarray(
+        original.parameters["tilt_pivot_tcp_m"])
+    axis = ring_world[:3, 2]
+    radial = contact - ring_world[:3, 3]
+    radial -= float(radial @ axis) * axis
+    radial /= np.linalg.norm(radial)
+    tangent = np.cross(axis, radial)
+    delta = tangent_m * tangent + radial_m * radial + height_m * axis
+    candidate, = offsets._compensated_bowl_candidates(({
+        "candidate_id": original.candidate_id, "T_world_tcp": original.tcp_pose_world.tolist(),
+        "parameters": dict(original.parameters)},), case.bowl_pose, delta)
+    options = dict(object_pose_world=case.bowl_pose, base_position_world=base, table_normal_world=normal)
+    if not accepted:
+        with pytest.raises(grasp.NoBowlGraspCandidates):
+            grasp.base_side_bowl_proposals((candidate,), **options)
+        return
+    proposal, = grasp.base_side_bowl_proposals((candidate,), **options)
+    metrics = grasp.bowl_grasp_geometry_metrics(proposal, **options)
+    np.testing.assert_allclose(proposal.tcp_pose_world[:3, 3], original.tcp_pose_world[:3, 3] + delta)
+    assert metrics["rim_straddled"]
+    assert metrics["contact_tangent_error_m"] < 1e-12
+    assert metrics["contact_radius_m"] == pytest.approx(np.linalg.norm(
+        contact - ring_world[:3, 3] + delta -
+        float((contact - ring_world[:3, 3] + delta) @ axis) * axis))
+    # azimuth 是生成标签；实际接触方位已改变，仍从新TCP而非旧标签计算证据。
+    assert metrics["contact_azimuth_rad"] != pytest.approx(proposal.parameters["azimuth_rad"], abs=.01)

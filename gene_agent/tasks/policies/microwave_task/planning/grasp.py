@@ -37,6 +37,14 @@ from gene_agent.tasks.policies.microwave_task.planning.bowl_candidates import (
 ROOT = Path(__file__).resolve().parents[5]
 
 
+class NoBowlGraspCandidates(ValueError):
+    """当前候选组没有合法接触几何；调用方可继续下一组，不能吞其他异常。"""
+
+    def __init__(self, message, *, candidate_banks=()):
+        super().__init__(message)
+        self.candidate_banks = tuple(candidate_banks)
+
+
 @dataclass(frozen=True)
 class BowlGraspStageSelection:
     """同一 Bowl GT 状态下，视觉和在线物理共用的候选筛选事实。"""
@@ -194,10 +202,7 @@ def base_side_bowl_proposals(
 
     def candidate_metrics(item: GraspProposal) -> dict[str, float]:
         """返回筛选与日志共享的抓取几何量。"""
-        azimuth = float(item.parameters["azimuth_rad"])
-        radial = ring_world[:3, :3] @ np.array(
-            [np.cos(azimuth), np.sin(azimuth), 0.0], dtype=float,
-        )
+        contact_delta, radial = _bowl_contact_radial(item, ring_world)
         radial_norm = float(np.linalg.norm(radial))
         approach = np.asarray(item.tcp_pose_world[:3, 2], dtype=float).copy()
         approach_norm = float(np.linalg.norm(approach))
@@ -218,12 +223,6 @@ def base_side_bowl_proposals(
                 "contact_radius_m", "contact_height_m", "contact_tangent_error_m",
                 "inner_pad_contact_radius_m", "outer_pad_contact_radius_m",
             )}
-        pivot = np.asarray(item.parameters.get("tilt_pivot_tcp_m", [0.0, 0.0, 0.0]),
-                           dtype=float)
-        if pivot.shape != (3,) or not np.isfinite(pivot).all():
-            raise ValueError("Bowl 候选接触支点必须是有限三维向量")
-        contact = item.tcp_pose_world[:3, 3] + item.tcp_pose_world[:3, :3] @ pivot
-        contact_delta = contact - center
         opening_axis = np.asarray(item.tcp_pose_world[:3, 0], dtype=float).copy()
         opening_axis /= np.linalg.norm(opening_axis)
         half_width = float(item.closing_width_m) / 2.0
@@ -267,7 +266,7 @@ def base_side_bowl_proposals(
             eligible.append((index, item, metrics))
     if not eligible:
         constraints = "右臂基座侧、外侧碗沿" + ("和桌面角度" if enforce_table_angle else "")
-        raise ValueError(f"没有满足{constraints}约束的 Bowl 候选")
+        raise NoBowlGraspCandidates(f"没有满足{constraints}约束的 Bowl 候选")
 
     return tuple(item for index, item, metrics in sorted(
         eligible,
@@ -281,19 +280,36 @@ def base_side_bowl_proposals(
     ))
 
 
+def _bowl_contact_radial(candidate, ring_world):
+    """补偿候选使用同步后的接触方位，未补偿候选保留原生成合同。
+
+    现场 offset 会移动接触点，不能再沿生成时的 azimuth 测切向误差；
+    补偿入口因此另存 contact_azimuth_rad，原 azimuth 仍用于采样分组。
+    接触点始终来自实际 TCP，不移动碗、不改指垫支点或闭爪宽度。
+    """
+    pivot = np.asarray(candidate.parameters.get("tilt_pivot_tcp_m", [0., 0., 0.]), dtype=float)
+    if pivot.shape != (3,) or not np.isfinite(pivot).all():
+        raise ValueError("Bowl 候选接触支点必须是有限三维向量")
+    pose = candidate.tcp_pose_world
+    delta = pose[:3, 3] + pose[:3, :3] @ pivot - ring_world[:3, 3]
+    azimuth = float(candidate.parameters.get("contact_azimuth_rad", candidate.parameters["azimuth_rad"]))
+    radial = ring_world[:3, :3] @ np.array([np.cos(azimuth), np.sin(azimuth), 0.])
+    return delta, radial
+
+
 def bowl_grasp_geometry_metrics(
     candidate: GraspProposal, *, object_pose_world: np.ndarray,
     base_position_world: np.ndarray, table_normal_world: np.ndarray,
 ) -> dict[str, float | bool | None]:
     """公开单候选几何证据，和筛选器使用相同定义。"""
-    # 证据计算不再偷偷筛选候选；真机可采用不同于仿真接触代理的抓取输入。
+    # 证据与筛选共用实际接触点和同步后的接触方位。
     object_pose = validate_pose(object_pose_world, field_name="object_pose_world")
     ring = load_concept(ROOT / "assets/objects/bowl_concept.json", part_name="bowl_rim").concept
     ring_world = object_pose @ ring.pose_in_object
     center = ring_world[:3, 3]
-    azimuth = float(candidate.parameters["azimuth_rad"])
-    radial = ring_world[:3, :3] @ np.array([np.cos(azimuth), np.sin(azimuth), 0.0])
-    radial /= np.linalg.norm(radial)
+    delta, radial = _bowl_contact_radial(candidate, ring_world)
+    radial_length = float(np.linalg.norm(radial))
+    radial = radial / radial_length if radial_length > 1e-9 else np.full(3, np.nan)
     approach = candidate.tcp_pose_world[:3, 2].copy()
     approach /= np.linalg.norm(approach)
     normal = np.asarray(table_normal_world, dtype=float).copy()
@@ -307,14 +323,9 @@ def bowl_grasp_geometry_metrics(
     base_delta = base[:2] - center[:2]
     base_norm = float(np.linalg.norm(base_delta))
     radial_norm_xy = float(np.linalg.norm(radial[:2]))
-    # 真机不要求近基座侧，退化的平面投影只记为未定义，不以诊断拒绝合法 pose。
+    # 诊断不额外筛候选；退化的平面投影记为未定义。
     base_alignment = (float(radial[:2] @ base_delta / (radial_norm_xy * base_norm))
                       if min(base_norm, radial_norm_xy) > 1e-9 else None)
-    pivot = np.asarray(candidate.parameters.get("tilt_pivot_tcp_m", [0.0, 0.0, 0.0]), dtype=float)
-    if pivot.shape != (3,) or not np.isfinite(pivot).all():
-        raise ValueError("Bowl 候选接触支点必须是有限三维向量")
-    contact = candidate.tcp_pose_world[:3, 3] + candidate.tcp_pose_world[:3, :3] @ pivot
-    delta = contact - center
     opening_axis = candidate.tcp_pose_world[:3, 0].copy()
     opening_axis /= np.linalg.norm(opening_axis)
     half_width = float(candidate.closing_width_m) / 2.0
@@ -326,6 +337,8 @@ def bowl_grasp_geometry_metrics(
     tangent = np.cross(ring_axis, radial)
     tangent /= np.linalg.norm(tangent)
     return {
+        "contact_azimuth_rad": float(np.arctan2(radial @ ring_world[:3, 1],
+                                                radial @ ring_world[:3, 0])),
         "base_alignment": base_alignment,
         "table_angle_deg": float(np.rad2deg(np.arcsin(np.clip(abs(approach @ normal), 0., 1.)))),
         "external_approach_alignment": float(-approach @ radial),

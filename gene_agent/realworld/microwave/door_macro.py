@@ -1,4 +1,4 @@
-"""Plan a complete door macro once before Open3D approval; FK prediction only."""
+"""Plan a complete door macro once before Viser approval; FK prediction only."""
 from dataclasses import replace
 from pathlib import Path
 import json
@@ -50,6 +50,10 @@ def _plan_door_candidate(scene,targets,start_index,*,planner_pool,output_dir,see
     frozen=frozen_geometry(scene);model,data=frozen.model,frozen.data
     group=scene['snapshot']['active_group'];samples=[{'qpos':data.qpos.tolist(),'group':group}]
     plans={};wrap=None;clearance=None;selection={}
+    def failed(result):
+        # 失败前缀直接交给 Viser，不增加异常路径上的文件写入依赖。
+        return {**result,'macro':label,'samples':samples,'prediction_only':True,
+                'physics_stepped':False}
     def advance(phase,planned=None):
         nonlocal current
         before=data.qpos.copy()
@@ -95,21 +99,21 @@ def _plan_door_candidate(scene,targets,start_index,*,planner_pool,output_dir,see
         if choice is not None:
             selection[phase.phase_id]=choice
             if not choice['success']:
-                return {'success':False,'failure_phase':phase.phase_id,'failure_category':'goal_ik_no_solution','selection':choice}
+                return failed({'success':False,'failure_phase':phase.phase_id,'failure_category':'goal_ik_no_solution','selection':choice})
         phase=targets['phases'][index]
         if phase.skill_id=='push_open' and phase.name=='pre_contact':
             from .door_wrap import plan_push_open_wrap
             wrap=plan_push_open_wrap(current,targets,planner_pool=planner_pool,
                 output_dir=output/'wrap',seed=seed,planner_mode=planner_mode)
-            if not wrap['success']:return {'success':False,'failure_phase':phase.phase_id,'failure_category':'door_wrap_failed'}
+            if not wrap['success']:return failed({'success':False,'failure_phase':phase.phase_id,'failure_category':'door_wrap_failed','plan':wrap})
             for item in wrap['steps']:advance(item['phase'],item['plan'])
             planned=wrap['precontact_plan']
         else:
             planned=plan_observed_door_stage(current,targets,phase_id=phase.phase_id,
                 planner_pool=planner_pool,output_dir=output/f'{index:02d}',seed=seed,planner_mode=planner_mode)
         if not planned['success']:
-            return {'success':False,'failure_phase':phase.phase_id,'failure_category':planned.get('failure_category'),
-                'message':planned.get('message'),'plan':planned}
+            return failed({'success':False,'failure_phase':phase.phase_id,'failure_category':planned.get('failure_category'),
+                'message':planned.get('message'),'plan':planned})
         plans[phase.phase_id]=planned;advance(phase,planned)
         if checkpoint is not None and phase.phase_id==checkpoint.phase_id:
             break

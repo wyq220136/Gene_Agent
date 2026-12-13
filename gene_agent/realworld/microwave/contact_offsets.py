@@ -8,9 +8,11 @@ import time
 import numpy as np
 import yaml
 from scipy.spatial.transform import Rotation
+from gene_agent.knowledge.geometry import load_concept
 
 from . import door_planning, pick_planning
 from .macro_planning import approved_plan
+from gene_agent.tasks.policies.microwave_task.planning.grasp import NoBowlGraspCandidates
 
 
 OFFSET_PATH = Path("gene_agent/realworld/offset.yml")
@@ -36,6 +38,33 @@ def _translated(pose, delta):
     result = np.array(pose, dtype=float, copy=True)
     result[:3, 3] += delta
     return result
+
+
+def _compensated_bowl_candidates(candidates, bowl_pose, delta):
+    """同步候选的三个坐标表达；指垫支点仍是夹爪中的物理支点。"""
+    root = Path(__file__).resolve().parents[3]
+    ring = load_concept(root / "assets/objects/bowl_concept.json", part_name="bowl_rim").concept
+    ring_world = bowl_pose @ ring.pose_in_object
+    result = []
+    for original in candidates:
+        candidate = deepcopy(original)
+        tcp = _translated(candidate["T_world_tcp"], delta)
+        candidate["T_world_tcp"] = tcp.tolist()
+        if "T_object_tcp" in candidate:
+            candidate["T_object_tcp"] = np.linalg.solve(bowl_pose, tcp).tolist()
+        if "T_primitive_tcp" in candidate:
+            candidate["T_primitive_tcp"] = np.linalg.solve(ring_world, tcp).tolist()
+        if "parameters" in candidate and np.any(np.asarray(delta) != 0.):
+            parameters = candidate["parameters"]
+            pivot = np.asarray(parameters.get("tilt_pivot_tcp_m", [0., 0., 0.]), dtype=float)
+            if pivot.shape != (3,) or not np.isfinite(pivot).all():
+                raise ValueError("Bowl 候选接触支点必须是有限三维向量")
+            contact = tcp[:3, 3] + tcp[:3, :3] @ pivot
+            local_contact = ring_world[:3, :3].T @ (contact - ring_world[:3, 3])
+            # azimuth_rad 保留原采样分组；接触判据使用补偿后的实际方位。
+            parameters["contact_azimuth_rad"] = float(np.arctan2(local_contact[1], local_contact[0]))
+        result.append(candidate)
+    return tuple(result)
 
 
 def build_real_door_skill_targets(collision_scene, **kwargs):
@@ -93,25 +122,39 @@ def plan_real_bowl_grasp_stages(
               "world_xyz_m": delta.tolist()}
     output = Path(output_dir)
     banks = []
+    report = None
     # 原三组的顺序、每组预算、对侧碗沿规则及停止条件均不变。
     for bank_name, candidates in target["candidate_banks"]:
         if not candidates:
             continue
-        compensated = tuple({**deepcopy(c), "T_world_tcp": _translated(c["T_world_tcp"], delta).tolist()}
-                            for c in candidates)
+        compensated = _compensated_bowl_candidates(candidates, case.bowl_pose, delta)
         parameters = {**target["candidate_parameters"], "candidate_bank": bank_name,
                       "real_contact_offset": offset}
-        report = pick_planning.plan_observed_bowl_grasp_stages(
-            collision_scene, output_dir=output/"offset_banks"/bank_name,
-            frozen_candidates=compensated, frozen_parameters=parameters, **common)
+        try:
+            current = pick_planning.plan_observed_bowl_grasp_stages(
+                collision_scene, output_dir=output/"offset_banks"/bank_name,
+                frozen_candidates=compensated, frozen_parameters=parameters, **common)
+        except NoBowlGraspCandidates as error:
+            banks.extend(error.candidate_banks)
+            continue
+        report = current
         banks.extend(report["candidate_banks"])
         if report["selected_candidate_id"] is not None:
             break
+    from gene_agent.feedback.curobo_log_policy import write_selection_report
+    if report is None:
+        failure = {"type": "NoBowlGraspCandidates", "stage": "grasp_geometry",
+                   "message": "全部补偿候选组均无满足接触几何约束的 Bowl 候选"}
+        failed_report = {
+            "candidate_banks": banks, "contact_offset": offset, "failure": failure,
+            "selected_candidate_id": None, "planning_wall_s": time.perf_counter()-started}
+        write_selection_report(output/"candidate_selection.json", failed_report)
+        write_selection_report(output/"selection.json", failed_report)
+        raise NoBowlGraspCandidates(failure["message"], candidate_banks=banks)
     report = {**report, "candidate_banks": banks, "contact_offset": offset,
               "planning_wall_s": time.perf_counter()-started,
               "candidate_selection_ref": str(output/"candidate_selection.json"),
               "selection_ref": str(output/"selection.json")}
-    from gene_agent.feedback.curobo_log_policy import write_selection_report
     write_selection_report(output/"candidate_selection.json", report)
     write_selection_report(output/"selection.json", report)
     return report
