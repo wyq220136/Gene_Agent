@@ -51,7 +51,7 @@
   "runtime": {
     "max_start_error_rad": 0.02,
     "min_tcp_z_m": 0.08,
-    "motion_speed_scale": 0.1,
+    "motion_speed_scale": 0.6,
     "max_tcp_speed_mps": 0.1,
     "canfd_frequency_hz": 100.0
   },

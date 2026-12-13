@@ -590,7 +590,7 @@ def test_full_task_failure_closes_both_arms_and_planner_pool(
         events.append(("task", "all"))
         raise RuntimeError("synthetic planning failure")
 
-    monkeypatch.setattr(cli, "run_observed_microwave_task1", task)
+    monkeypatch.setattr("gene_agent.realworld.microwave.task.run_observed_microwave_task1", task)
     output = tmp_path / "full_run"
     with pytest.raises(RuntimeError, match="synthetic planning failure"):
         run_site(loaded, subtask="all", output_dir=output, execute=False)
@@ -792,7 +792,7 @@ def test_standalone_insert_can_prepare_hold_from_current_observation(tmp_path, m
     monkeypatch.setattr("gene_agent.perception_modules.pose_est.pose_client.PoseClient",
                         lambda _server: object())
     monkeypatch.setattr("gene_agent.motion.curobo.session.CuroboPlannerPool", Pool)
-    monkeypatch.setattr(cli, "run_observed_microwave_subtask", subtask)
+    monkeypatch.setattr("gene_agent.realworld.microwave.task.run_observed_microwave_subtask", subtask)
     monkeypatch.setattr("builtins.input", lambda _prompt: "y")
 
     output = tmp_path / "run"
@@ -945,7 +945,7 @@ def test_plan_only_with_saved_hold_file_can_request_fresh_manual_recheck(
         events.append("subtask")
         return {"status": "validated_prefix", "success": False}
 
-    monkeypatch.setattr(cli, "run_observed_microwave_subtask", subtask)
+    monkeypatch.setattr("gene_agent.realworld.microwave.task.run_observed_microwave_subtask", subtask)
     run_site(loaded, subtask="insert_bowl", output_dir=tmp_path / "run",
              execute=False)
     assert events == ["subtask", "pool_closed", "closed", "closed"]

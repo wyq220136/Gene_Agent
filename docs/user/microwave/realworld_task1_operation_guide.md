@@ -8,6 +8,41 @@
 
 `run_microwave_task1_physical.py` 是 MuJoCo 仿真入口。真机概览见[真机微波炉任务入口](realworld_microwave_entry.md)。
 
+## 快速运行（默认不操作旋钮）
+
+在远程机器的 Bash 终端中执行。下列两条路线共用感知准备结果，任选所需入口。省略 `--output` 会自动新建目录，日常运行无需手工创建日志目录、执行额外预检或填写阶段文件。
+
+```bash
+cd /data1/yuquan/Gene_agent
+PY=/data1/yuquan/miniconda3/envs/gene_agent/bin/python
+TASK=tools/run/run_microwave_task1_realworld.py
+```
+
+**已有感知记录，做纯视觉预览**。将 `PERCEPTION` 设为本次感知目录。下面用仓库内冻结样例演示。样例仅供离线排查，不能作为当前现场的执行输入。
+
+```bash
+PERCEPTION=runs/tmp/insert_audit_20261212/perception
+MUJOCO_GL=egl "$PY" "$TASK" --perception "$PERCEPTION" --subtask all --viser-preview
+```
+
+**从现场开始**。先按第 3 节启动相机、Pose、SAM3 服务。需要现场相机序列号、匹配分辨率的右臂标定文件和两臂 IP，已有有效标定可跳过第 4 节的采样。使用交互终端，按提示依次输入标定路径和 IP。
+
+```bash
+read -r -p '右臂标定 cam_param.json 路径 > ' CAMERA_PARAMS
+read -r -p '左臂 IP > ' LEFT_IP
+read -r -p '右臂 IP > ' RIGHT_IP
+PERCEPTION="runs/realworld/perception_$(date +%Y%m%d_%H%M%S)"
+"$PY" tools/run/prepare_microwave_realworld.py --camera-params "$CAMERA_PARAMS" --output "$PERCEPTION"
+COMMON=(--perception "$PERCEPTION" --left-ip "$LEFT_IP" --right-ip "$RIGHT_IP")
+```
+
+关好门、固定相机与柜体后按提示输入 `CLOSED`，检查 `masks_preview.png`、标定和桌面后输入 `ACCEPT`。只有感知准备成功后才能继续。保留原始感知目录、标定文件和资产，单独复制 `perception_setup.json` 无法复用。启用旋钮时准备和运行都加 `--with-knob`，确认门关闭和旋钮零位时输入 `CLOSED_ZERO`。
+
+- 用本轮感知运行离线预览时，复用上面设置的 `PERCEPTION`，不要再赋值为样例。用现场机器人初态进行只读规划时，运行 `"$PY" "$TASK" "${COMMON[@]}" --subtask all --plan-only`。后者需要在线双臂、SDK 和感知服务。
+- 准备实际执行前确认右夹爪可安全打开、现场安全且急停可用。第 8 节的 `--execute --yes` 会在首次审批前发送一次右夹爪 800 初始化。之后跟随 Viser 逐大阶段批准或取消。默认速度系数 0.6，TCP 平移限速 0.06 m/s。完整任务内部自动交接持碗状态，无需人工提供抓取结果。
+- 远程访问可在本机执行 `ssh -N -L 8120:127.0.0.1:8120 58.220.16.98`，打开 `http://127.0.0.1:8120`。若服务自动更换端口，转发目标改为终端实际显示的端口。
+- `--check-config`、相机客户端、健康查询、校准诊断和视频导出均为可选排查步骤。运行中无需复制 `skill_stage.json`、`selection.json`、`accepted_plan.json` 或碰撞快照。输出目录仍须可写，场景 XML、碰撞网格以及供独立 Viser 进程读取的回放文件需要正常生成。
+
 ## 1. 使用前提
 
 - 操作 Skill、Knowledge、阶段顺序及操作 profile 沿用原实现，本流程只调整配置与感知接线。
@@ -15,7 +50,7 @@
 - 当前使用右臂 SDK base 作为场景参考，柜体和相机在本次运行期间必须固定。
 - 使用任务对应的微波炉、碗和标准夹爪资产；标准夹爪 TCP、开口范围必须与规划模型一致。
 - 正式使用 `--collision-mode full`，不能用 `robot_only` 掩盖场景碰撞问题。当前没有任意阶段停止的 `--stop-after-stage` 参数。
-- 当前流程只分割和跟踪碗、把手，实时测量门角；桌面按已有矩形范围和场景深度直接计算，不分割、不做 pose estimation。完整任务跳过旋钮，保留第二次开门前的过渡动作。
+- 默认流程只分割和跟踪碗、把手，实时测量门角；桌面按已有矩形范围和场景深度直接计算，不分割、不做 pose estimation。完整任务跳过旋钮，保留第二次开门前的过渡动作。
 
 ### 真机接触点偏移
 
@@ -33,10 +68,11 @@
 以下为 Linux 真机的 Bash 命令。按实际安装位置设置解释器和两臂 IP：
 
 ```bash
-cd /home/ubuntu/yuquanwang/Gene_Agent
-PY=/home/ubuntu/anaconda3/envs/curobo/bin/python
-PY_FP=/home/ubuntu/anaconda3/envs/foundationpose/bin/python
-PY_SAM3=/home/ubuntu/anaconda3/envs/sam3/bin/python
+cd /data1/yuquan/Gene_agent
+PY=/data1/yuquan/miniconda3/envs/gene_agent/bin/python
+# 仅启动相应服务的终端需要该服务的 Python，按实际安装位置填写。
+read -r -p 'FoundationPose 环境的 Python 绝对路径 > ' PY_FP
+read -r -p 'SAM3 环境的 Python 绝对路径 > ' PY_SAM3
 LEFT_IP=169.254.128.18
 RIGHT_IP=169.254.128.19
 
@@ -75,7 +111,7 @@ export PYTHONPATH="$CUROBO_SRC${PYTHONPATH:+:$PYTHONPATH}"
 rs-enumerate-devices -s
 ```
 
-分别在独立终端启动服务。相机分辨率必须与标定一致：
+各服务使用独立终端，每个终端先进入 /data1/yuquan/Gene_agent 并设置相应解释器变量（新终端不会自动继承第 2 节的变量）。示例 SERIAL 须换为标定对应的相机序列号，相机分辨率必须与标定一致。
 
 ```bash
 SERIAL=323522063015
@@ -99,9 +135,10 @@ CUDA_VISIBLE_DEVICES="$GPU_FP" "$PY_FP" -m gene_agent.perception_modules.pose_es
 
 ```bash
 GPU_SAM3=0
+SAM3_CHECKPOINT="${SAM3_CHECKPOINT:-$PWD/../storage/ckpts/SAM3/sam3.pt}"
 CUDA_VISIBLE_DEVICES="$GPU_SAM3" "$PY_SAM3" -m gene_agent.perception_modules.segmentation.seg_server \
   --host 127.0.0.1 --port 18080 --device cuda \
-  --checkpoint /data1/yuquan/Gene_agentckpts/SAM3/sam3.pt
+  --checkpoint "$SAM3_CHECKPOINT"
 ```
 
 ```bash
@@ -109,7 +146,7 @@ curl http://127.0.0.1:18081/health
 curl http://127.0.0.1:18080/health
 ```
 
-GPU 编号按现场资源选择。准备流程先运行 SAM3，再卸载其模型并注册 FoundationPose。
+SAM3 默认权重路径与服务端一致，若安装在其他目录，先设置 SAM3_CHECKPOINT 为实际 sam3.pt 路径。GPU 编号按现场资源选择。准备流程先运行 SAM3，再卸载其模型并注册 FoundationPose。
 Pose session 保存在服务内存中；重启 Pose 服务后需要重新准备感知。
 
 ## 4. 提供已有相机标定
@@ -352,6 +389,8 @@ ssh -N -L 8120:127.0.0.1:8120 -p 23400 yuquan@58.220.16.98
 
 浏览器打开 **http://127.0.0.1:8120**。服务器上的显示命令保持运行，`Ctrl+C` 退出。若在真机主机本地启动，只需浏览器打开对应本地端口。
 
+真机 `--execute` 的 Viser 审批默认监听 `127.0.0.1:8120`，可通过 `--viser-host`、`--viser-port` 指定地址和首选端口。首选端口被占用时，与纯视觉预览一样自动选择空闲端口。以终端打印的实际 URL 为准；真机审批目录中的 `viser_server.json` 同时记录 `requested_port`、实际 `port` 和 `url`。通过 SSH 访问时，将转发目标端口改为该实际端口。
+
 也支持 `--run /实际路径/initial_scene`、`manifest.json` 或含唯一 `initial_scene` 的完整日志 `.tar.gz`。完整日志压缩包会把该轮的观测和报告一起安全提取到临时目录，退出时清理。只有 `initial_scene` 的包只提供静态部分，界面明确报告缺少动态帧；需要多帧播放时一并复制 `observations/` 和阶段报告。显示解释器需要 `viser`、`mujoco`、`numpy`、`scipy`、`trimesh`、`Pillow`。
 
 ### 初始标定与规划核对
@@ -385,7 +424,7 @@ plan-only 的点云和 RGB 固定为初始感知参照；机器人、夹爪、�
 
 “运行日志（只读）”按 `[INFO]`、`[WARN]`、`[ERROR]` 打印保存的阶段、失败原因和异常堆栈；跟随刷新不会重复刷同一条错误。外层 Python 异常也会在阶段列表显示“异常停止状态（非轨迹）”，可选择查看最后保存的机械臂和物体状态，失败点旁显示原始报错。该状态不补造轨迹，不能点击播放。
 
-`--viser-preview --subtask all` 按完整 Task 持续规划到最后一次关门；闭爪夹持、开门接触和松爪释放均按理想运动学交互处理，无须真机 SDK 或人工确认交互结果。对每条通过抓取前缀的分支，先筛完 lift 候选，将通过集合及完整轨迹写入 `predicted_lift/<分支>/lift_screen.json`；再仅对该集合逐条筛完整 insert/松爪/撤离，保存各条通过方案。两轮完成后，按原候选优先级从完整通过集合中选择，`result.json` 分别记录 `lift_passed_indices`、`insert_passed_indices` 和 `selected_index`。完整通过集合为空才沿原 pregrasp/grasp 搜索回溯；各段候选生成、规划和碰撞判据保持原合同。选定后直接使用保存的 lift 和 insert/撤离轨迹，从 Pick 的 `hold` 继续播放，不再二次规划。筛选尚未通过时，回放停留在上一条已提交轨迹，运行日志显示正在求解的 Task 阶段、候选序号和运动阶段；不能把暂时没有新轨迹理解为任务完成。cuRobo 规划失败仍报告失败，不生成虚构轨迹。Ctrl+C 中断会保存 `planning_interrupted` 状态及已有回放，再退出进程。
+`--viser-preview --subtask all` 按完整 Task 持续规划到最后一次关门；闭爪夹持、开门接触和松爪释放均按理想运动学交互处理，无须真机 SDK 或人工确认交互结果。真机与该预览共用候选搜索：对每条通过抓取前缀的分支，按优先级逐条规划 lift，某条 lift 通过后立即用其原轨迹终点筛完整 insert/松爪/撤离。首条完整通过即选定，不再计算剩余 lift 及其 insert 前瞻；失败才尝试下一条 lift，全部失败才沿原 pregrasp/grasp 搜索回溯。`predicted_lift/<分支>/lift_screen.json` 保存实际检查过的 lift 前缀及轨迹，`result.json` 的 `lift_passed_indices`、`insert_passed_indices` 和 `selected_index` 也仅描述已检查部分，不代表穷举全部可行候选。各段候选生成、规划和碰撞判据保持原合同。选定后直接使用保存的 lift 和 insert/撤离轨迹，从 Pick 的 `hold` 继续播放，不再二次规划。筛选尚未通过时，回放停留在上一条已提交轨迹，运行日志显示正在求解的 Task 阶段、候选序号和运动阶段；不能把暂时没有新轨迹理解为任务完成。cuRobo 规划失败仍报告失败，不生成虚构轨迹。Ctrl+C 中断会保存 `planning_interrupted` 状态及已有回放，再退出进程。
 
 真机与 Viser 纯视觉规划的进炉方向，统一使用微波炉局部 Y 轴在世界 XY 平面的归一化投影；不修改感知到的柜体姿态或碰撞几何。`preplace → insert` 在候选筛选和真机现场规划中均使用普通 cuRobo `PLAN`，不强制 TCP 直线，允许中间绕行；插入终点位置/姿态、持碗附着、碰撞检查及松爪撤出筛选保持不变。抓碗接近和其他原有直线阶段不受此修改影响。
 
@@ -445,7 +484,7 @@ Viser 完整纯视觉预览只在任务实际停止失败后显示报错、失�
 | 门角 | 当前帧把手 pose 相对固定门轴的圆周投影 |
 | 旋钮 | 不感知、不操作；碰撞模型保留资产零角的静态代理，标为未观测，不代表实际旋钮角 |
 | 柜体 pose | 关闭参考与资产 frame 配对；每帧核对把手中心的门轴圆轨道一致性 |
-| 桌面高度 | 同帧深度经标定转换到右臂 SDK base，在固定矩形范围内计算最密集水平高度带 |
+| 桌面高度 | 同帧深度经标定转换到右臂 SDK base，在固定矩形范围内拟合三维桌面平面，保留倾角 |
 | 桌面 XY、厚度 | 已迁移的 AffordToolAct Task1 桌面几何，自动读取；不依赖桌面 mask 或可见边界 |
 | 资产 frame、关节轴、限位 | 已有场景配置和 URDF，自动读取 |
 | TCP、开口范围 | 标准夹爪 profile，并与规划模型校验 |
@@ -457,13 +496,9 @@ Viser 完整纯视觉预览只在任务实际停止失败后显示报错、失�
 每次测角通过或圆轨道校验失败，均自动保存 `observations/<观测序号>/door_handle_diagnostics.json`，
 其中包含中心误差、半径差、轴向差、朝向差及参考/当前 pose；这是运行输出，不需手填。
 桌面默认中心 XY 为 `[0.1, 0.3] m`、尺寸为 `0.6 × 0.6 m`、碰撞厚度为 `0.02 m`，位于右臂 SDK base；来自已有 `data/task_1/knowledge/legacy_extract_visual_table.json` 的 Task1 几何，不需另填文件。
-只复用该文件的 XY 和厚度，旧 Z 高度不参与计算；本次桌面顶高来自深度，碰撞盒中心放在顶高下方 `0.01 m`。
-这与 AffordToolAct 的微波炉桌面处理一致：假设桌面水平，范围固定，高度由场景点云计算。桌面 XY、厚度和微波炉支撑代理均不是本次自动测得的尺寸。
-plan-only 时核对碰撞模型与现场一致，更换支撑尺寸时不能直接沿用。
+旧 Z 高度不参与计算。本次桌面顶高和法向来自深度，碰撞盒中心沿法向向下偏移半个厚度。固定 XY 范围、厚度和微波炉支撑代理需与现场相符。
 
-角度和 pose 使用同一采集帧的真实时间戳，不会再因忘记更新门角 JSON 而过期。
-但采集、tracking 或场景导出超过 `--max-age-s`（默认 5 秒）时，仍会拒绝过期观测；
-应检查服务延迟或相机状态，不能伪造新时间戳。默认 `no_knob` 只关闭旋钮感知。物体按下文“关键帧感知与遮挡状态估计”调度。热会话复用 tracking；冷注册若已耗尽帧有效期，先保存注册证据，再重新采帧、跟踪和同步采样 SDK，最多重试一次，旧帧不交给执行器；不改写采集时间。
+当前关键帧保留采集时间，帧龄只记录，不因规划或感知耗时再次拒绝。缓存复用、相机身份、快照来源与数据完整性按实际入口校验，详见下文“帧龄检查与进度耗时字段”。
 
 ## 7. 配置检查、首段预检与完整规划预览
 
@@ -508,7 +543,7 @@ IK、碰撞、关节行程和发令前复核仍保留；候选生成或前缀规
 
 真机与纯视觉 `pick_bowl` 使用仿真的 `batch_all` IK 策略，沿用 `pick_bowl_legacy_visual` profile 的每组最多 40 个候选预算，不使用旧的首个成功 IK 批次提前截止。几何筛选后，组内候选按仿真规则排序；同方位优先桌面夹角接近 55°，若场景包含实测碗沿分段信息则使用仿真的指垫插入深度排序。
 
-当前候选组没有可规划前缀时，按仿真顺序继续下一组；首个获得已检查前缀的候选组即结束选择。pregrasp、原位对齐、直线 approach、碰撞和预测 lift 仍须通过原有检查，才可交给执行流程。是否真机发令仍由 `--execute --yes` 控制。
+当前候选组没有可规划前缀时，按仿真顺序继续下一组；完整任务中的候选还要通过持碗进入、释放后起点和 retreat_lift、retreat_1、retreat_2 全段筛选，首个通过的分支结束搜索。pregrasp、原位对齐、直线 approach、碰撞和预测 lift 仍须通过原有检查，才可交给执行流程。是否真机发令仍由 `--execute --yes` 控制。
 
 物体网格生成 48 个原始候选；肩侧网格去除与物体网格等价的几何，必要时沿用仿真的桌面角度边界候选；对侧组复用物体网格并切换侧向筛选。每组预算仍为 40，不增加单次 cuRobo 求解预算。
 
@@ -544,7 +579,7 @@ MUJOCO_GL=egl "$PY" "$PWD/tools/run/run_microwave_task1_realworld.py" \
 `camera.json` 与 `perception_setup.json` 的相机标定，重建带原始 RGB 颜色的米制点云。
 坐标只按 `T_world_camera = T_world_sdk @ T_sdk_camera` 转换一次，
 不使用历史仿真相机位姿、名义桌面中心或名义物体摆位替代本次观测。
-桌面的中心、倾角和可见范围由点云平面拟合；厚度沿用已确认值，遮挡和视野外边界仍属未知。
+桌面的高度和倾角由点云平面拟合，XY 范围沿用任务配置；厚度沿用已确认值，遮挡和视野外边界仍属未知。
 碗、微波炉机身、门板和把手显示读取 `data/task_1/objs/.../meshes` 下的实际 mesh，
 按本次感知 pose 与原资产 frame 对齐，门板和把手随原门轴运动，不重新分割或生成 mesh。
 
@@ -694,7 +729,7 @@ OUT=runs/realworld/task1_no_knob_$(date +%Y%m%d-%H%M%S)
   --execute --yes
 ```
 
-省略旋钮参数或显式加 `--no-knob` 的效果相同，单个子任务也使用该默认配置。
+启用旋钮还需要在准备时确认 CLOSED_ZERO。省略旋钮参数或显式加 `--no-knob` 的效果相同，单个子任务也使用该默认配置。
 默认模式会直接拒绝 `--subtask rotate_knob`。现有旋钮实现保留为可选能力；以后需要启用时，必须在准备感知和运行命令中都显式加 `--with-knob`，并另行完成旋钮接触验收，不属于本文当前流程。
 结束或中断后按实物状态检查和复位，不能假定机器人已经回 home。
 
@@ -707,7 +742,7 @@ OUT=runs/realworld/task1_no_knob_$(date +%Y%m%d-%H%M%S)
 | 相机序列号、内参或标定不一致 | 修正相机配置或重新标定，再准备感知 |
 | tracking session 不存在 | 检查 Pose 服务是否重启，重新准备感知 |
 | 把手中心偏离固定门轴圆轨道 | 查看报错的毫米误差和同帧 `door_handle_diagnostics.json`，结合 `capture/`、`tracked/` 检查关门参考、mask、标定和 tracking；若柜体或相机已移动，关门后用新目录重新准备，不手改角度或阈值 |
-| 门角或观测过期 | 检查采集与计算延迟，取得新帧，不修改记录时间 |
+| 门角或观测来源异常 | 检查相机、标定和服务状态，取得新帧，不修改记录时间 |
 | 阶段失败或夹持不可靠 | 停止后按实物状态复位，保留记录 |
 
 `Ctrl+C` 不能替代机械急停。异常时按现场停机流程处理，确认机械臂和夹爪状态后再恢复。
@@ -811,9 +846,7 @@ Gene_Agent_new仿真没有固定“感知Hz”：候选/规划检查、执行前
 | 门Skill最终撤离（两次开门/关门共用） | 等2秒稳定后重新分割、注册并实测门角；拉门→推门的必要交接也做一次；相邻post_contact复用这次结果 |
 | 可选旋钮操作 | 接近、夹紧、各旋转指令、松爪期间采用执行角度估计；最终撤离后重新感知旋钮和微波炉，检查角度和锚点 |
 
-以完整交互阶段完成、需要判断成功的边界重新感知，不以每条机器人指令为刷新单位。只有交互后用于终态判断的关键帧执行当前RGB-D的SAM3分割和FoundationPose独立注册，不从动作前的旧pose做一次局部track来代替重新感知。独立注册若使帧龄超过现有上限，仅补采一次新RGB-D并跟踪刚注册的状态，同时重读SDK；不重复注册，也不发布过期帧。
-
-操作范围内的快照在导出输入处验证帧龄、来源和SDK采样；通过后，同步FK及碰撞文件导出的计算耗时不再触发第二次过期判定。原始测量时间保持不变，live_state记录object_age_at_input_s和object_age_at_export_s。下一条命令仍执行现场守卫及SDK起点核对；输入时已经过期的数据仍拒绝。非操作范围入口保持原校验。
+以完整交互阶段完成、需要判断成功的边界重新感知，不以每条机器人指令为刷新单位。只有交互后用于终态判断的关键帧执行当前RGB-D的SAM3分割和FoundationPose独立注册，不从动作前的旧pose做一次局部track来代替重新感知。注册、跟踪和导出保留原始采集时间，耗时记入诊断。新采集帧不会仅因为处理耗时而触发额外补采。缓存复用规则见下文。
 
 相机帧和机械臂SDK状态仍按阶段读取，夹爪终点反馈保留既有完成确认。只有成功执行且确认完成的SDK命令才提交夹持/释放事件；仅预检、规划失败或执行失败不能创建成功的夹持估计。关键帧真实测不到或发现碗没有跟随移动时，继续保留失败/未知，不把丢失物体自动判成成功。
 
@@ -853,8 +886,20 @@ Gene_Agent_new仿真没有固定“感知Hz”：候选/规划检查、执行前
 gene_agent/tasks/policies/microwave_task/operations/transfer_scene.py 中按同源规则迁移；
 真机适配负责实际状态来源、设备执行和现场后置证据。
 
-- 放入：必要预倾斜、炉顶净空和持碗转向候选；采纳首个同时通过持碗进入、
-  开爪撤离 cuRobo 规划的完整序列。松爪落稳后用提交的释放位置估计重新筛撤离，增加 retreat_lift；炉内遮挡不强制重感知。
+- 抓碗后，Viser、真机和物理仿真都从当前场景的碗壁盒和碗底圆柱生成持碗碰撞球。
+  现有模型使用 128 个碗壁外接球及 81 个碗底球。球体最高点约比模型碗沿高 3.7 mm。
+  lift 阶段将碗底球上移半个底板厚度，为起抓时的桌面接触留出空间，底板下半部不保证完全覆盖。
+  从持碗转向和 preplace 开始恢复整块底板覆盖。可在 attachment.json 的 proxy_stage、
+  spheres_world_m 和 spheres_tool_m 中检查阶段及实际球体。取碗后撤离和回桌仍使用独立的 32 球模型。
+- 放碗时，Viser 和真机都按释放开口构建腕部、相机、夹爪底座和双指的碰撞球。
+  持碗规划前按预计净空排序，保留原目标和原外移采样点，新增完整末端修正目标。
+  预计净空不足仍可回选，实际轨迹必须通过炉顶 5 mm 净空检查。转盘支撑约束不变。
+  持碗轨迹通过后，用 insert 轨迹末帧预测松爪状态，检查带炉顶余量的场景。
+  共用起点无效就换候选，方向相关失败才尝试其他方向。
+  只有持碗进入及 retreat_lift、retreat_1、retreat_2 全部通过才能选中。
+  执行前核对现场状态与轨迹锚点，复用已选轨迹。炉内遮挡时不强制重感知。
+  可在 insert_sequence_screen.json 查看淘汰原因。到达松爪检查的候选还会保存
+  release_clearance/start_check.json 和对应的 collision_snapshot.json。
 - 取碗：按当前碗缘和实际夹持关系生成目标；撤出用完整碗碰撞包络与炉口5mm净空。
 - 桌面放置：直立碗的目标由显式工作区和真实桌面顶高决定，按当前夹持关系反算TCP；
   下降保持TCP直线，不自动改成绕行。
@@ -977,7 +1022,8 @@ cuRobo 子段展示（必要的腕部对齐、直线接近），回放记录保�
 抓碗、插入、取出、放回和旋钮分别作为完整阶段。已有独立阶段交接动作也会在执行前预览。
 不会在8°、17°、25°或每个内部轨迹点重新询问。完整阶段规划失败时不开始该阶段。
 
-- 默认浏览器地址为 `http://127.0.0.1:8120`；可用 `--viser-host`、`--viser-port` 调整。远程机器可通过 SSH 转发该端口，无需桌面或 `DISPLAY`。
+- 默认浏览器地址为 `http://127.0.0.1:8120`；可用 `--viser-host`、`--viser-port` 调整，占用时自动避让并打印实际地址。远程机器通过 SSH 转发实际端口，无需桌面或 `DISPLAY`。同一轮执行只启动一个 Viser 服务，浏览器打开一次即可；后续全部阶段的规划、审批和回放自动更新在同一页面，不必重新打开地址或重新建立转发。
+- 当前阶段规划完成后，执行线程阻塞等待人工决定，没有审批超时。尚未打开浏览器、未点击按钮或暂时断开浏览器连接，都不会自动判为失败或取消；重新连接原地址可继续审批。旧阶段或不完整的决定消息会被忽略。只有当前阶段明确的批准或取消才结束等待；规划本身失败或显示服务进程退出仍会停止执行。
 - 点击“批准执行当前完整阶段”：执行所展示的大阶段，直接复用该段已选的正式规划结果，不在批准后重新求解。推门连续链复用已批准的原始分段，不再重复批准。
 - 点击“取消当前阶段”：不执行该阶段并结束流程。关闭浏览器或断线不代表批准；重新打开同一地址可继续查看、决定。显示进程退出则本段不获批准。
 - “完整阶段采样帧”可拖动查看；播放到末帧自动暂停，不循环。速度倍率和显示 FPS 独立调节。
@@ -988,17 +1034,32 @@ cuRobo 子段展示（必要的腕部对齐、直线接近），回放记录保�
   人工等待单独记录为 `manual_wait/viser_macro_approval`，轨迹复用不重复累计原规划耗时。
 - Viser 通过本地进程管道直接接收内存中的规划，不依赖 `plan_preview.json` 等规划文件的实时写入。执行进程结束后，Viser 显示进程仍保留成功/失败阶段供回放；PID 见 `$OUT/stage_approvals/viser_server.json`，结束查看后可用 `kill <PID>` 关闭。
 
-默认 `--speed-scale` 从0.1调整为0.2，保持AffordToolAct的100 Hz发送频率和0.10 m/s TCP上限及相同重定时规则；
-未单独指定绝对TCP速度时，默认平移限速为0.02 m/s。显式指定的速度参数仍优先。
-若 `COMMON` 里已有0.1，下列命令末尾的0.2会覆盖它：
+真机的门阶段、抓取选择以及 lift/insert 前瞻结果直接在内存中交接，不靠重新读取刚生成的 `skill_stage.json`、`selection.json` 或 `accepted_plan.json` 来执行。Viser 审批记录、预览回放归档和右夹爪初始化日志写入失败会打印 `[archive]`，不覆盖已有结果。历史记录的显式加载，以及感知输入、模型和碰撞网格仍需要对应文件。
+
+默认 `--speed-scale` 为 0.6，保持AffordToolAct的100 Hz发送频率和0.10 m/s TCP上限及相同重定时规则；
+未单独指定绝对TCP速度时，默认平移限速为 0.06 m/s。显式指定的速度参数仍优先。
+省略速度参数即可使用默认值。以下示例显式指定同一速度系数。
 
 ```bash
 "$PY" "$PWD/tools/run/run_microwave_task1_realworld.py" \
   "${COMMON[@]}" --subtask all --collision-mode full --output "$OUT" \
-  --speed-scale 0.2 --execute --yes --viser-port 8120
+  --speed-scale 0.6 --execute --yes --viser-port 8120
 ```
 
 仅预检或 `--plan-only` 仍不进入真机审批、不发送运动；独立 `--viser-preview` 的纯视觉模式保持原用法，不需要 SDK。此改动不改变候选、操作顺序、分段、规划或后置判定，没有恢复已删除的过期、帧递增或外部碰撞否决。
+
+## 真机连续相机录像（2026-12-13）
+
+`--execute --yes` 默认开启真实 RGB 相机录像，不需要额外加参数。从连接机械臂及初始化夹爪之前开始，覆盖感知、规划、Viser 审批等待和实际运动，直到本次运行结束。成功、失败、取消或 Ctrl+C 都会收尾保存已录制的视频。仅预检、`--plan-only` 和独立 `--viser-preview` 不录制真实相机。
+
+- `$OUT/video/execution_rgb.mp4`：真实相机连续画面，默认目标帧率 15 FPS，可用 `--record-video-fps 30` 调整；实际新画面频率受相机采集流和编码性能限制。
+- `$OUT/video/frames.jsonl`：每个视频帧的相机帧号、设备时间戳、主机 Unix 时间和视频时间，可与本次执行日志的阶段时间对照。采集间隔或编码队列丢帧时用上一画面保持时间长度，索引明确标记 `repeated=true`。
+- `$OUT/video/recording.json`：相机服务端的编码状态、帧数、重复帧与队列丢帧统计。`recording_client.json` 记录执行端的启动/收尾结果。
+- 不需要录制时添加 `--no-record-video`。原 `--video` 仍只用于 plan-only 的三维规划预览视频，与真实相机录像分开。
+
+首次使用必须**重启 camera server 以加载新版录像接口**，保持原启动命令。相机服务所在环境需要 OpenCV（`cv2`）及可用的 MP4 编码器；录像复用该服务已经打开的相机，不要另开 `record_dual_frames` 争用设备。当前服务按执行端提供的本次输出路径写入，相机服务与执行端应位于同一机器或共享同一输出目录。
+
+编码和文件写入在后台线程进行，有界队列不阻塞 RGB-D 采集，不改变感知、场景初始化、规划或操作判定。录像错误单独打印并记录，不覆盖任务原始结果；启动时请确认终端显示 `[video] 真实相机录像已开始`。断电、`kill -9` 等强制终止不能保证 MP4 完成收尾。
 
 ## Viser失败路径和失败点（2026-12-03）
 

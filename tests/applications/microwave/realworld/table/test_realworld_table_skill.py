@@ -8,6 +8,16 @@ from gene_agent.skills.runtime.planning import SkillStage
 from gene_agent.tasks.checks import CheckResult
 
 
+from types import SimpleNamespace
+
+
+def _planned(name):
+    # 当前前缀一次返回各段的正式请求，各段按自己的碰撞快照执行。
+    request = SimpleNamespace(scene=SimpleNamespace(snapshot_sha256=f"planned-{name}"))
+    return SimpleNamespace(name=name, request=request, details={},
+                           to_dict=lambda: {"name": name, "status": "planned"})
+
+
 def _scene(frame, width):
     return {"snapshot": {"snapshot_sha256": f"scene-{frame}",
                          "active_group": "right"},
@@ -74,7 +84,7 @@ def test_table_place_plan_only_validates_first_motion_without_release(tmp_path, 
                         lambda scene, grasp, **kwargs: {
                             "success": True, "targets": {},
                             "stage_collision_snapshot_sha256": "planned",
-                            "preplace_stage": SkillStage(
+                            "place_stage": _planned("place"), "preplace_stage": SkillStage(
                                 "preplace", "planned", details={"operation": "linear_tcp"})})
     report = module.run_observed_table_place(
         **_kwargs(tmp_path, observe, lambda hash: _Runtime(actions, False), False),
@@ -113,7 +123,7 @@ def test_table_place_executes_release_and_retreat_from_new_scene(
         assert current_hold_check.evidence["source_frame_number"] == 30
         return {"success": True, "targets": targets,
                 "stage_collision_snapshot_sha256": "attached-body",
-                "preplace_stage": SkillStage(
+                "place_stage": _planned("place"), "preplace_stage": SkillStage(
                     "preplace", "planned", details={"operation": "linear_tcp"})}
 
     def descent(scene, initial, grasp, *, current_hold_check, **kwargs):
@@ -144,6 +154,7 @@ def test_table_place_executes_release_and_retreat_from_new_scene(
         # 通过结果，不能据此报告桌面 Place 成功。
         return CheckResult("pass", "vision", {
             "source_frame_number": final_evidence_frame,
+            "collision_snapshot_sha256": f"scene-{final_evidence_frame}",
         })
     report = module.run_observed_table_place(
         **_kwargs(tmp_path, observe, lambda hash: _Runtime(actions, True), True),
@@ -165,7 +176,7 @@ def test_table_settle_observation_failure_does_not_reuse_release_frame(tmp_path,
     stage = lambda name: SkillStage(name, 'planned', details={'operation': 'linear_tcp'})
     monkeypatch.setattr(module, 'plan_observed_table_place_prefix', lambda *args, **kwargs: {
         'success': True, 'targets': {}, 'stage_collision_snapshot_sha256': 'pre',
-        'preplace_stage': stage('preplace')})
+        'preplace_stage': stage('preplace'), 'place_stage': _planned('place')})
     monkeypatch.setattr(module, 'plan_observed_table_descent', lambda *args, **kwargs: {
         'success': True, 'stage_collision_snapshot_sha256': 'descent', 'stage': stage('place')})
     monkeypatch.setattr(module.time, 'sleep', lambda duration: None)

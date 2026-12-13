@@ -10,9 +10,9 @@ from functools import wraps
 from inspect import signature
 from pathlib import Path
 from types import SimpleNamespace
-import json
 import traceback
 import numpy as np
+from gene_agent.realworld.reporting import save_optional_json
 
 _ACTIVE=ContextVar('approved_macro_planning',default=None)
 _STANDALONE_PICK=ContextVar('standalone_pick_preview',default=False)
@@ -125,8 +125,8 @@ def approved_skill(kind):
                 failure={**failure,'traceback':traceback.format_exc()}
                 failed=getattr(approval,'failed',None)
                 if failed is not None:failed(scene,kind,failure,samples=active.preview_samples)
-                folder=Path(options['output_dir'])/'approved_macro';folder.mkdir(parents=True,exist_ok=True)
-                (folder/'macro_failure.json').write_text(json.dumps(failure,indent=2,default=str),encoding='utf-8')
+                folder=Path(options['output_dir'])/'approved_macro'
+                save_optional_json(folder/'macro_failure.json',failure,default=str)
                 return {'success':False,'status':'failed','first_failure':failure,
                     'macro_approval':{'macro':kind,'approved':False,'hardware_commands':0}}
             finally:_ACTIVE.reset(token)
@@ -146,8 +146,8 @@ def approved_skill(kind):
                 result=fn(**options)
                 result['macro_approval']={'macro':kind,'approved':True,'complete_preview':True,
                     'reused_planner_results':len(active.hits),'prediction_is_not_physical_success':True}
-                folder=Path(options['output_dir'])/'approved_macro';folder.mkdir(parents=True,exist_ok=True)
-                (folder/'execution_cache.json').write_text(json.dumps(result['macro_approval'],indent=2),encoding='utf-8')
+                folder=Path(options['output_dir'])/'approved_macro'
+                save_optional_json(folder/'execution_cache.json',result['macro_approval'])
                 return result
             finally:_ACTIVE.reset(token)
         return call
@@ -162,6 +162,12 @@ def _plan_skill(kind,scene,options,active):
         callback=getattr(approval,'update_preview',None)
         if callback is not None:callback(scene,kind,active.preview_samples)
     class ExecutionMacroWorld(PlanOnlyWorld):
+        def save_replay(self):
+            # 实时预览通过 IPC 传递，回放归档失败不改变已生成的内存轨迹。
+            try:super().save_replay()
+            except OSError as error:
+                print(f'[archive] 真机预览归档写入失败：{error}',flush=True)
+
         def motion(self,name,stage,**kwargs):
             if (stage.name=='approach' and stage.status=='planned'
                     and stage.result is not None and stage.result.success
@@ -190,8 +196,10 @@ def _plan_skill(kind,scene,options,active):
         # explicit hold assumption, never a physical report bound to an older scene.
         # The original runner still receives and checks the original real report.
         planner.pick_report={**held,'grasp':held}
-        if kind=='insert' and options.get('pick_report',{}).get('insert_lookahead_ref'):
-            planner.pick_report['insert_lookahead_ref']=options['pick_report']['insert_lookahead_ref']
+        if kind == "insert":
+            for key in ("insert_lookahead", "insert_lookahead_ref"):
+                if key in options.get("pick_report", {}):
+                    planner.pick_report[key] = options["pick_report"][key]
         planner.grasp_report=held
     try:
         if kind=='before_knob':
@@ -202,7 +210,9 @@ def _plan_skill(kind,scene,options,active):
                     output=output/str(i),joint_target=joint_target,seed=options.get('seed',123))
                 if not result['success']:raise RuntimeError(f'Macro planning failed: {pid}')
                 world.motion(pid,result['stage'])
-        else:getattr(planner,'plan_'+kind)(SimpleNamespace(name=kind),output/kind)
+        else:
+            with world.capture_snapshots():
+                getattr(planner, 'plan_'+kind)(SimpleNamespace(name=kind), output/kind)
     finally:
         active.preview_samples=_preview_samples(world)
         world.save_replay()

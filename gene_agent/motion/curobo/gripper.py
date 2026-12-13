@@ -65,12 +65,8 @@ def _source_config(group):
     return load_robot_yaml(path)
 
 
-def _legacy_tool_spheres_tcp(group,robot_metadata,spheres):
-    """覆盖审计包括原末端所有球，不能只检查某根手指就断言整个旧配置漏检。
-
-    只读冻结URDF的link_7固定后代，变换来源仍为原资产与已有link_from_tcp；
-    该链只用于旧球覆盖审计，新增pad球frame来自机器人metadata。
-    """
+def tool_spheres_tcp(group, robot_metadata, spheres):
+    """将 link_7 及其固定后代的球转到 TCP，包含传入配置中的动态指垫球。"""
     from pathlib import Path
     import xml.etree.ElementTree as ET
     from scipy.spatial.transform import Rotation
@@ -124,7 +120,7 @@ def export_gripper_snapshot(model,data,robot_metadata,group):
     world_tcp=_transform(tcp.xpos,tcp.xmat)
     config,config_hash=_source_config(group)
     original_spheres=config['kinematics']['collision_spheres']
-    legacy_tool=_legacy_tool_spheres_tcp(group,robot_metadata,original_spheres)
+    legacy_tool=tool_spheres_tcp(group,robot_metadata,original_spheres)
     references={finger['source_fixed_link_name']:world_tcp@np.asarray(finger['T_tcp_source_fixed_link'])
                 for finger in gripper['fingers'].values()}
     geometries=[];uncovered=0;probe_count=0;worst_clearance=-np.inf

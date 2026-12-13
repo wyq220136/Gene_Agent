@@ -14,7 +14,7 @@ from gene_agent.motion.model import (CollisionPolicy, JointState, MotionOperatio
 from gene_agent.realworld.planning import prepare_plan_only_context, trajectory_end_state
 from gene_agent.skills.runtime.planning import SkillStage
 from gene_agent.tasks.policies.microwave_task.operations.transfer_scene import (
-    FrozenGeometry,
+    FrozenGeometry, InsufficientRetreatClearance,
     raise_retreat_for_released_pad_clearance, released_ceiling_clearance_snapshot)
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -24,9 +24,8 @@ def strategy_settings():
     return json.loads((ROOT / "data/task_1/realworld/operation_strategy.json").read_text())
 
 def write_report(path, value):
-    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)+"\n",
-                    encoding="utf-8")
+    from gene_agent.realworld.reporting import save_optional_json
+    save_optional_json(path, value, allow_nan=False)
 
 def frozen_geometry(scene):
     """仅把已感知/SDK记录装入几何模型；绝不调用 mj_step。"""
@@ -185,17 +184,68 @@ def released_planning_geometry(frozen, end, tcp_bowl, width):
     return FrozenGeometry(model, data, frozen.robot_metadata)
 
 
+def release_width(robot):
+    from gene_agent.realworld.devices.grippers.realman.adapter import bounded_opening_width
+    maximum = robot["grippers"]["right"]["width_range_m"][1]
+    return bounded_opening_width(maximum, maximum)
+
+
+def check_release_start(scene, *, planner_pool, seed):
+    """所有外撤方向共享松爪后的同一关节状态和完整碰撞场景，只检查一次。"""
+    context = prepare_plan_only_context(scene, group="right", planner_pool=planner_pool, seed=seed)
+    start = context["start"]
+    check = context["planner"].planner.validate_start_configuration(
+        start.joint_names, start.positions_rad)
+    return {**check, "snapshot_sha256": scene["snapshot"]["snapshot_sha256"],
+            "start_joint_positions_rad": list(start.positions_rad)}
+
+
+def preflight_released_scene(scene, margin, *, planner_pool, seed, output):
+    snapshot = released_ceiling_clearance_snapshot(scene["snapshot"], margin)
+    expanded = {**scene, "snapshot": snapshot, "provenance": {
+        **scene["provenance"], "collision_snapshot_sha256": snapshot["snapshot_sha256"]}}
+    from gene_agent.motion.curobo.scene import write_collision_snapshot
+    output.mkdir(parents=True, exist_ok=True)
+    write_collision_snapshot(output, snapshot)
+    check = check_release_start(expanded, planner_pool=planner_pool, seed=seed)
+    write_report(output/"start_check.json", check)
+    return expanded, check
+
+
+def invalid_retreat_start(plan):
+    # 只有第一段起点是各方向共用的。后续两段起点会随方向变化。
+    if plan.get("failure_stage") != "retreat_lift":
+        return False
+    metrics = plan["rows"][-1]["stage"]["result"].get("metrics") or {}
+    return (metrics.get("failure_evidence") or {}).get("classification") == "confirmed_invalid_start"
+
+
+def _screen_summary(row):
+    attempts = [*row["held"], *(stage for candidate in row.get("retreat_candidates", ())
+                                  for stage in candidate["result"])]
+    failures = [{"name": stage["stage"]["name"], "failure": stage["stage"]["result"].get("failure")}
+                for stage in attempts if not stage["success"]]
+    if "rejection" in row:
+        failures.append(row["rejection"])
+    return {"index": row["index"], "success": row["success"], "failure_stages": failures,
+            "held_stages": [{"name": stage["stage"]["name"], "success": stage["success"],
+                             "duration_s": stage.get("planning_wall_s")} for stage in row["held"]],
+            "release_state_source": row.get("release_state_source"),
+            "retreat_candidate_count": len(row.get("retreat_candidates", ()))}
+
+
 def screen_insert(scene, attachment, families, *, planner_pool, output, seed=123):
     """采纳首个持物进入与开爪撤出全序列均由 cuRobo 规划成功的候选。"""
-    from gene_agent.realworld.devices.grippers.realman.adapter import bounded_opening_width
     settings = strategy_settings(); rows = []
     frozen = frozen_geometry(scene)
-    width_max = frozen.robot_metadata["grippers"]["right"]["width_range_m"][1]
-    width = bounded_opening_width(width_max, width_max)
+    width = release_width(frozen.robot_metadata)
     from gene_agent.realworld.scene import observed_tcp_pose
     tcp_bowl = np.linalg.inv(observed_tcp_pose(scene)) @ np.asarray(
         scene["provenance"]["aligned_object_poses_world"]["Bowl/Bowl_0"])
-    for index, family in enumerate(families):
+    # 目标净空仅用于排序。IK 终点有误差，必须以实际轨迹末帧为准。
+    ordered = sorted(enumerate(families),
+                     key=lambda item: not item[1].get("clearance_policy", {}).get("feasible", True))
+    for index, family in ordered:
         from .plan_only_world import report_preview_progress
         report_preview_progress(candidate_index=index, candidate_count=len(families),
                                 stage=None, stage_status="screening", failure=None)
@@ -214,38 +264,48 @@ def screen_insert(scene, attachment, families, *, planner_pool, output, seed=123
         release_scene = predicted_scene(scene, released, folder/"release_scene")
         from .insert_lookahead import stage_anchor
         release_anchor = stage_anchor(release_scene)
-        release_snapshot = released_ceiling_clearance_snapshot(
-            release_scene["snapshot"], settings["retreat_clearance_margin_m"])
-        release_scene["snapshot"] = release_snapshot
-        release_scene["provenance"]["collision_snapshot_sha256"] = release_snapshot["snapshot_sha256"]
-        write_report(folder/"release_clearance/collision_snapshot.json", release_snapshot)
+        release_scene, check = preflight_released_scene(
+            release_scene, settings["retreat_clearance_margin_m"], planner_pool=planner_pool,
+            seed=seed, output=folder/"release_clearance")
+        if not check["valid"]:
+            detail = check.get("collision_diagnostic", {})
+            row["rejection"] = {"name": "retreat_lift", "failure": {
+                "kind": "confirmed_invalid_start", "colliding_obstacles": detail.get("colliding_obstacles"),
+                "evidence_ref": str(folder/"release_clearance/start_check.json")}}
+            rows.append(row)
+            continue
         retreat_rows = []
         for fraction in RETREAT_FRACTIONS:
-            targets, evidence = raise_retreat_for_released_pad_clearance(
-                released.model, released.data, released.robot_metadata,
-                family["targets"], np.asarray(scene["provenance"]["aligned_object_poses_world"][
-                    "Microwave/Microwave_0"])[:3, 1],
-                clearance_margin_m=settings["retreat_clearance_margin_m"],
-                minimum_lift_m=settings["retreat_minimum_lift_m"], outward_fraction=fraction)
+            try:
+                targets, evidence = raise_retreat_for_released_pad_clearance(
+                    released.model, released.data, released.robot_metadata,
+                    family["targets"], np.asarray(scene["provenance"]["aligned_object_poses_world"][
+                        "Microwave/Microwave_0"])[:3, 1],
+                    clearance_margin_m=settings["retreat_clearance_margin_m"],
+                    minimum_lift_m=settings["retreat_minimum_lift_m"], outward_fraction=fraction)
+            except InsufficientRetreatClearance as error:
+                row["rejection"] = {"name": "retreat_lift", "failure": {
+                    "kind": "insufficient_retreat_clearance", "message": str(error)}}
+                break
             retreat = plan_sequence(release_scene, [(n, targets[n]) for n in
                 ("retreat_lift", "retreat_1", "retreat_2")],
                 planner_pool=planner_pool, output=folder/f"retreat_{fraction}", seed=seed)
             retreat_rows.append({"adjustment": evidence, "result": retreat["rows"]})
+            if invalid_retreat_start(retreat):
+                break
             if retreat["success"]:
                 for stage in retreat["stages"].values():
                     stage.details.update(exact_screened_plan=True, screened_anchor=release_anchor)
                 row.update(success=True, retreat_candidates=retreat_rows)
                 rows.append(row)
-                summary = [{"index": r["index"], "success": r["success"],
-                    "held_stages": [{"name": s["stage"]["name"], "success": s["success"],
-                        "duration_s": s.get("planning_wall_s")} for s in r["held"]],
-                    "release_state_source": r.get("release_state_source"),
-                    "retreat_candidate_count": len(r.get("retreat_candidates",()))} for r in rows]
+                summary = [_screen_summary(r) for r in rows]
                 write_report(Path(output)/"insert_sequence_screen.json",
                     {"success": True, "selected_candidate_index": index, "candidate_screen": summary})
                 return {"success": True, "index": index, "family": family,
                     "held_stages": held["stages"], "retreat_targets": targets,
                     "retreat_stages": retreat["stages"],
+                    "release_snapshot_sha256": release_scene["snapshot"]["snapshot_sha256"],
+                    "release_snapshot_ref": folder/"release_clearance/collision_snapshot.json",
                     "retreat_evidence": evidence, "candidate_screen": summary}
         row["retreat_candidates"] = retreat_rows; rows.append(row)
     failed_stages = [s for r in rows for s in r["held"] if not s["success"]]
@@ -253,11 +313,7 @@ def screen_insert(scene, attachment, families, *, planner_pool, output, seed=123
                      for s in c["result"] if not s["success"]]
     domain = ("curobo" if any(s["stage"]["details"].get("failure_domain")=="curobo"
                              for s in failed_stages) else "geometry_postcheck")
-    summary = [{"index":r["index"],"success":False,
-        "failure_stages":[{"name":s["stage"]["name"],"failure":s["stage"]["result"].get("failure")}
-                          for s in r["held"] if not s["success"]],
-        "release_state_source": r.get("release_state_source"),
-        "retreat_candidate_count":len(r.get("retreat_candidates",()))} for r in rows]
+    summary = [_screen_summary(r) for r in rows]
     write_report(Path(output)/"insert_sequence_screen.json",
         {"success": False, "failure_domain":domain, "candidate_screen":summary})
     return {"success": False, "failure_domain":domain, "candidate_screen":summary}

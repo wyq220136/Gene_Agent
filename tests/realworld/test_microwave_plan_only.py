@@ -85,8 +85,9 @@ def test_visual_pick_does_not_inherit_sdk_start_reuse_tolerance(tmp_path, monkey
     assert tolerances == [0., 0.]
 
 
+@pytest.mark.parametrize("start_valid", [True, False])
 def test_visual_released_retreat_keeps_original_cabinet_y_direction(
-        observed_scene, tmp_path, monkeypatch):
+        observed_scene, tmp_path, monkeypatch, start_valid):
     from scipy.spatial.transform import Rotation
     from gene_agent.realworld.microwave import insert_planning
     from gene_agent.tasks.policies.microwave_task.operations import transfer_scene
@@ -113,7 +114,10 @@ def test_visual_released_retreat_keeps_original_cabinet_y_direction(
         raise AtClearance()
 
     monkeypatch.setattr(transfer_scene, "raise_retreat_for_released_pad_clearance", clearance)
-    with pytest.raises(AtClearance):
+    from gene_agent.realworld.microwave import strategy_planning
+    monkeypatch.setattr(strategy_planning, "check_release_start", lambda *a, **kw: {"valid": start_valid})
+    with pytest.raises(AtClearance if start_valid else ValueError,
+                       match=None if start_valid else "开爪撤离起点"):
         insert_planning.plan_observed_bowl_detached_retreat_stage(
             scene, targets, world.release_report(), stage_name="retreat_lift",
             microwave_frame_alignment=alignment, planner_pool=object(),
@@ -638,7 +642,8 @@ def test_shared_hold_geometry_accepts_prediction_without_physical_success(observ
     attachment=prepare_observed_bowl_attachment(scene,hold,output_dir=tmp_path/"attachment")
     assert attachment["hold_origin"]=="planned_grasp_assumption"
     assert attachment["physical_hold_evidence"]["evidence"]["predicted"]
-    assert len(attachment["spheres_tool_m"])==5
+    assert len(attachment["spheres_tool_m"]) == 209
+    assert attachment["proxy_stage"] == "lift"
     targets=build_observed_bowl_insert_targets(scene,hold,
         microwave_frame_alignment={"accepted_for_planning":True,"source":"test",
                                    "T_scene_asset_profile":np.eye(4).tolist()})

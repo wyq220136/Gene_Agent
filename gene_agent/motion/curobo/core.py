@@ -1349,6 +1349,19 @@ class SynchronousPlanner:
             result["source"] = "current_scene_continuous_collision_validation"
         return result
 
+    def validate_start_configuration(self, joint_names, positions) -> dict:
+        """显式检查共用起点，不触发 IK 或路径搜索，也不改变其它阶段的求解策略。"""
+        ordered = ordered_positions(joint_names, positions, self.joint_names)
+        check = self._start_configuration_check(ordered)
+        if not check["valid"] and not self.independent_collision_checks:
+            # solver-only 模式下默认诊断不查碰撞对；这里只为失败起点补充证据。
+            try:
+                check["collision_diagnostic"] = self._collision_diagnostic(
+                    ordered, context_label="start_state", diagnostic_only=True)
+            except Exception as error:
+                check["collision_diagnostic_error"] = str(error)
+        return check
+
     def _start_configuration_check(self, positions) -> dict:
         """缓存严格起点复核，避免 optimizer 的宽泛 mounting mask 漏掉外物。
 

@@ -1,7 +1,6 @@
 """真机 Task1 的完整 plan_only；复用真机各阶段的目标、候选和 cuRobo 入口。"""
 from __future__ import annotations
 
-import hashlib
 import inspect
 import json
 from pathlib import Path
@@ -10,7 +9,7 @@ import traceback
 from gene_agent.feedback.failure_location import exception_origin
 
 from gene_agent.tasks.policies.microwave_task.policy import (
-    MicrowaveTaskPolicy, microwave_task_steps, default_tcp_transition)
+    MicrowaveTaskPolicy, microwave_task_steps)
 from gene_agent.skills.library.door.sequence import door_skill_sequence
 from gene_agent.skills import load_grasp_settings
 from .prediction import assumption_check
@@ -23,7 +22,8 @@ from . import extract_planning as extract
 from . import place_planning as place
 from . import knob_planning as knob
 from .attachment import prepare_observed_bowl_attachment
-from .task import _home_tcp_pose
+from .task import _transition_targets, _BEFORE_REOPEN_PHASE_ID, _PHASE_ID
+from gene_agent.realworld.reporting import save_optional_json
 from gene_agent.realworld.devices.grippers.realman.adapter import bounded_opening_width
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -70,11 +70,11 @@ class TaskPreview:
         report = self.call(door.plan_observed_door_stage,
             w.scene(), targets, folder=folder, kind="door",
             phase_id=phase.phase_id, scene_revision=w.revision)
-        write_json(folder / "preview_plan_result.json", report)
+        save_optional_json(folder / "preview_plan_result.json", report)
         if not report["success"]:
             raise PlanningFailed(report.get("failure_category") or "door_planning_failed",
                                  report.get("message") or phase.phase_id, report)
-        stage = door.load_planned_door_skill_stage(report["skill_stage_ref"])
+        stage = door.load_planned_door_skill_stage(report.get("skill_stage", report.get("skill_stage_ref")))
         moving = phase.name.startswith(("pull_", "swing_", "push_"))
         w.motion(prefix + "/" + phase.phase_id, stage,
             collision_ref=report["stage_collision_snapshot_ref"],
@@ -117,7 +117,7 @@ class TaskPreview:
                                 w.motion(spec.name+"/"+step["phase"].phase_id, step["stage"],
                                     collision_ref=step["plan"]["stage_collision_snapshot_ref"])
                         planned = macro["plans"][phase.phase_id]
-                        stage = door.load_planned_door_skill_stage(planned["skill_stage_ref"])
+                        stage = door.load_planned_door_skill_stage(planned.get("skill_stage", planned.get("skill_stage_ref")))
                         moving = phase.name.startswith(("pull_", "swing_", "push_"))
                         w.motion(spec.name+"/"+phase.phase_id, stage,
                             collision_ref=planned["stage_collision_snapshot_ref"],
@@ -129,18 +129,11 @@ class TaskPreview:
 
     def plan_transition(self, spec, folder):
         w, options = self.world, self.options["door"]
-        config_path = Path(options["config_path"]).resolve()
-        config_bytes = config_path.read_bytes()
-        config = json.loads(config_bytes)
-        if config.get("schema_version") != 1:
-            raise ValueError("门 Task 过渡配置版本必须为 1")
-        pid = ("task/before_reopen/return_default_tcp" if spec.name == "before_reopen_transition"
-               else "task/open_to_close/return_default_tcp")
+        pid = (_BEFORE_REOPEN_PHASE_ID if spec.name == "before_reopen_transition"
+               else _PHASE_ID)
         scene = w.scene()
-        override = (config.get("task_transition_overrides_world") or {}).get(pid)
-        phase = default_tcp_transition(_home_tcp_pose(scene) if override is None else override,
-            phase_id=pid, door_angle_rad=scene["provenance"]["door_angle_rad"],
-            gripper_width_m=w.width())
+        targets, clearance, _ = _transition_targets(scene, options["config_path"], pid)
+        phase = targets["phases"][0]
         if spec.name == "before_reopen_transition":
             from .strategy_planning import plan_stage
             from gene_agent.realworld.scene import observed_tcp_pose
@@ -148,22 +141,22 @@ class TaskPreview:
             retreat = observed_tcp_pose(scene).copy(); retreat[2,3] += .02
             lifted = plan_stage(scene, "task/before_reopen/retreat_from_door", retreat,
                 planner_pool=self.pool, output=folder/"retreat_from_door",
-                linear=True, hold_orientation=True,
+                seed=options.get("seed", 123), linear=True, hold_orientation=True,
                 geometry_check=lambda raw: {"success": True, "source": "curobo_full_world_validation"})
             self.motion(spec.name+"/retreat_from_door", lifted)
             scene = w.scene()
             names = tuple(scene["robot_metadata"]["joint_groups"][w.group])
             home = scene["robot_metadata"]["home_joint_positions"]
             planned = plan_stage(scene, pid, phase.tcp_pose_world, planner_pool=self.pool,
-                output=folder/"return_home", joint_target=JointState(names,
+                output=folder/"return_home", seed=options.get("seed", 123), joint_target=JointState(names,
                     tuple(float(home[n]) for n in names)),
                 geometry_check=lambda raw: {"success": True, "source": "curobo_full_world_validation"})
             self.motion(spec.name+"/return_home", planned)
             return
-        targets = {"skill_id": "task_transition", "phases": (phase,),
-            "collision_snapshot_sha256": scene["snapshot"]["snapshot_sha256"],
-            "config_path": str(config_path),
-            "config_sha256": hashlib.sha256(config_bytes).hexdigest()}
+        if clearance is not None:
+            self.door_stage(folder/"clearance_outward", {**targets, "phases": (clearance,)},
+                            clearance, spec.name)
+            targets = {**targets, "collision_snapshot_sha256": w.scene()["snapshot"]["snapshot_sha256"]}
         self.door_stage(folder, targets, phase, spec.name)
 
     def plan_pick(self, spec, folder):
@@ -206,8 +199,9 @@ class TaskPreview:
         w.event(spec.name+"/hold", duration_s=settings.hold_duration_s,
                 assumption="假定抬升后碗仍被稳定夹持")
         self.pick_report = {**w.hold_report(selection["selected_candidate_id"]), "grasp": grasp}
-        if selection.get("insert_lookahead_ref"):
-            self.pick_report["insert_lookahead_ref"] = selection["insert_lookahead_ref"]
+        for key in ("insert_lookahead", "insert_lookahead_ref"):
+            if key in selection:
+                self.pick_report[key] = selection[key]
 
     def release(self, name, width, duration):
         maximum = self.world.robot["grippers"][self.world.group]["width_range_m"][1]
@@ -364,7 +358,7 @@ def plan_microwave_task1(initial_scene, *, planner_pool, output_dir,
                 completed_steps=sum(r["status"] == "planned" for r in report["steps"]),
                 total_steps=len(specs), stage=None, stage_status=None,
                 candidate_index=None, candidate_count=None, failure=None)
-            with preview_progress_scope(world.update_progress):
+            with world.capture_snapshots(), preview_progress_scope(world.update_progress):
                 getattr(planner, "plan_"+spec.kind)(spec, output/spec.name)
             row.update(status="planned", predicted_end=world.state(),
                        last_stage=len(world.stages)-1, wall_time_s=perf_counter()-started)

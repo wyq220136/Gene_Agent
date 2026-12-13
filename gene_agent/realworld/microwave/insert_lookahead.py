@@ -9,6 +9,7 @@ import numpy as np
 
 from gene_agent.motion.model import motion_request_from_dict, motion_result_from_dict
 from gene_agent.skills.runtime.planning import SkillStage
+from gene_agent.realworld.reporting import save_optional_json
 from gene_agent.tasks.policies.microwave_task.operations.transfer_scene import FrozenGeometry
 from .macro_planning import candidate_planning_scope
 from .prediction import report_basis, assumption_check
@@ -97,6 +98,8 @@ def validate_retained_stage(scene, stage, *, max_start_error_rad=.02,
 def make_insert_check(scene, case, options, pool):
     """挂到 lift 候选循环：完整 insert/松爪/撤离失败就继续下一 lift。"""
     def check(proposal, request, result, closed, tcp, bowl, output):
+        from gene_agent.realworld.planning import trajectory_end_state
+        output = Path(output).resolve()
         from .insert_planning import plan_observed_bowl_insert_prefix
         data = mujoco.MjData(case.model)
         mujoco.mj_copyData(data, case.model, closed)
@@ -106,7 +109,8 @@ def make_insert_check(scene, case, options, pool):
         lift = SkillStage("lift", "planned", request.target, request, result,
             {"exact_screened_plan": True, "screened_anchor": stage_anchor(start_scene,
                                                                         tcp_bowl=relation)})
-        for name, value in zip(result.goal_state.joint_names, result.goal_state.positions_rad):
+        end = trajectory_end_state(lift)
+        for name, value in zip(end.joint_names, end.positions_rad):
             data.qpos[case.model.joint(name).qposadr[0]] = value
         mujoco.mj_forward(case.model, data)
         site = data.site(case.metadata["robot"]["tcp_sites"]["right"])
@@ -138,11 +142,9 @@ def make_insert_check(scene, case, options, pool):
                     screened_anchor=stage_anchor(lifted_scene, tcp_bowl=relation))
         targets = prefix["targets"]
         insert = retained_stage(prefix["insert_stage"])
-        from .strategy_planning import released_planning_geometry
-        maximum = case.metadata["robot"]["grippers"]["right"]["width_range_m"][1]
-        from gene_agent.realworld.devices.grippers.realman.adapter import bounded_opening_width
-        released = released_planning_geometry(frozen, insert.result.goal_state, relation,
-                                              bounded_opening_width(maximum, maximum))
+        from .strategy_planning import released_planning_geometry, release_width
+        released = released_planning_geometry(frozen, trajectory_end_state(insert), relation,
+                                              release_width(case.metadata["robot"]))
         release_scene = predicted_scene(scene, released, output / "released_scene")
         for row in targets["screened_retreat_stages"].values():
             row["details"].update(exact_screened_plan=True,
@@ -150,33 +152,39 @@ def make_insert_check(scene, case, options, pool):
         bundle = {"schema_version": 1, "selected_candidate_id": proposal.candidate_id,
                   "lift_stage": lift.to_dict(), "prefix": prefix,
                   "microwave_frame_alignment": options["microwave_frame_alignment"]}
-        bind_snapshot_refs(output.parent, [bundle["lift_stage"], *[
-            prefix[k] for k in ("held_turn_stage", "preplace_stage", "insert_stage")
-            if prefix.get(k)], *targets["screened_retreat_stages"].values()])
+        # 持物与松爪快照已在 prefix 中绑定，只补当前抓取分支的 lift 快照。
+        bind_snapshot_refs(output.parent/"collision/collision_snapshot.json",
+                           [bundle["lift_stage"]], request.scene.snapshot_sha256)
         path = output / "accepted_plan.json"
-        write_report(path, bundle)
-        return {"success": True, "insert_lookahead_ref": str(path)}
+        save_optional_json(path, bundle)
+        return {"success": True, "insert_lookahead_ref": str(path), "insert_lookahead": bundle}
     return check
 
 
-def bind_snapshot_refs(root, rows):
-    """跨 pick/insert 宏保留实际规划碰撞世界，预览不能换成当前快照。"""
-    refs = {}
-    for path in Path(root).rglob("collision_snapshot.json"):
-        snapshot = json.loads(path.read_text())
-        refs[snapshot["snapshot_sha256"]] = str(path.resolve())
+def bind_snapshot_refs(path, rows, digest=None):
+    """用本分支生成快照时的摘要绑定轨迹。仅历史文件入口需要读盘。"""
+    path = Path(path).resolve()
+    if digest is None:
+        digest = json.loads(path.read_text(encoding="utf-8"))["snapshot_sha256"]
     for row in rows:
-        digest = row["request"]["scene"]["snapshot_sha256"]
-        if digest not in refs:
-            raise ValueError(f"筛选轨迹缺少原碰撞快照：{row['name']}")
-        row["details"]["screened_collision_snapshot_ref"] = refs[digest]
+        if row["request"]["scene"]["snapshot_sha256"] != digest:
+            raise ValueError(f"筛选轨迹与碰撞快照不一致 {row['name']} {path}")
+        row["details"]["screened_collision_snapshot_sha256"] = digest
+        row["details"]["screened_collision_snapshot_ref"] = str(path)
+
+
+def selected_insert_plan(report):
+    """本次候选结果直接交接；只有显式传入历史记录时才回读归档。"""
+    if "insert_lookahead" in report:
+        return report["insert_lookahead"]
+    return json.loads(Path(report["insert_lookahead_ref"]).read_text(encoding="utf-8"))
 
 
 def reuse_insert_prefix(scene, pick_report, *, microwave_frame_alignment,
                         current_hold_check, output, insert_depth_offset_m,
                         retreat_rotation_local_deg):
     from .insert_planning import build_observed_bowl_insert_targets
-    bundle = json.loads(Path(pick_report["insert_lookahead_ref"]).read_text())
+    bundle = selected_insert_plan(pick_report)
     prefix = deepcopy(bundle["prefix"])
     targets = prefix["targets"]
     if (microwave_frame_alignment != bundle["microwave_frame_alignment"]
@@ -191,5 +199,5 @@ def reuse_insert_prefix(scene, pick_report, *, microwave_frame_alignment,
     stages = {key: retained_stage(prefix[key]) if prefix.get(key) else None
               for key in ("held_turn_stage", "preplace_stage", "insert_stage")}
     validate_retained_stage(scene, stages["held_turn_stage"] or stages["preplace_stage"])
-    write_report(Path(output) / "insert_plan.json", {**prefix, "trajectory_reused": True})
+    save_optional_json(Path(output) / "insert_plan.json", {**prefix, "trajectory_reused": True})
     return {**prefix, **stages, "trajectory_reused": True, "planning_wall_s": 0.}

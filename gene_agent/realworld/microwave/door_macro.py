@@ -1,7 +1,7 @@
 """Plan a complete door macro once before Viser approval; FK prediction only."""
 from dataclasses import replace
 from pathlib import Path
-import json
+from gene_agent.realworld.reporting import save_optional_json
 import mujoco
 import numpy as np
 from .strategy_planning import frozen_geometry,predicted_scene
@@ -63,7 +63,7 @@ def _plan_door_candidate(scene,targets,start_index,*,planner_pool,output_dir,see
             end=data.qpos.copy()
             for alpha in np.linspace(0,1,10):samples.append({'qpos':((1-alpha)*before+alpha*end).tolist(),'group':group,'phase_id':phase.phase_id})
         else:
-            stage=load_planned_door_skill_stage(planned['skill_stage_ref'])
+            stage=load_planned_door_skill_stage(planned.get('skill_stage', planned.get('skill_stage_ref')))
             path=stage.result.trajectory
             moving=phase.name.startswith(('pull_','swing_','push_'))
             adr=int(model.joint('microwave_door_joint').qposadr[0])
@@ -119,5 +119,5 @@ def _plan_door_candidate(scene,targets,start_index,*,planner_pool,output_dir,see
             break
     manifest={'macro':label,'success':True,'motion_phases':list(plans),'samples':samples,
         'prediction_only':True,'physics_stepped':False,'grasp_contact_not_predicted':True}
-    (output/'macro_preview.json').write_text(json.dumps(manifest,indent=2),encoding='utf-8')
+    save_optional_json(output/'macro_preview.json', manifest)
     return {**manifest,'plans':plans,'targets':targets,'wrap':wrap,'clearance':clearance,'selection':selection}

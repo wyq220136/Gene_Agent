@@ -13,7 +13,7 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from gene_agent.motion.curobo.scene import export_collision_scene
+from gene_agent.motion.curobo.scene import export_collision_scene, capture_snapshot_refs
 from .prediction import SOURCE, report_basis, assumption_check
 
 
@@ -102,7 +102,7 @@ class PlanOnlyWorld:
         self.assumptions = []
         self._scene = None
         self._collision_refs = {}
-        self._indexed_snapshots = set()
+        self._snapshot_digests = {}
         self.planning_progress = {}
         write_json(self.output / "initial_scene.json", initial_scene)
 
@@ -169,6 +169,8 @@ class PlanOnlyWorld:
         snapshot = export_collision_scene(
             self.model, self.data, self.robot, self.group,
             self.output / "prediction_scenes" / f"{self.revision:04d}")
+        self._record_snapshot(self.output/"prediction_scenes"/f"{self.revision:04d}"/"collision_snapshot.json",
+                              snapshot["snapshot_sha256"])
         source = deepcopy(self.initial["provenance"])
         source.update(state_source=SOURCE, prediction_step=self.revision,
             all_objects_same_frame=False,
@@ -226,14 +228,30 @@ class PlanOnlyWorld:
                 str(self.output / "prediction_scenes" / f"{self.revision:04d}" / "collision_snapshot.json"),
             "planned_replay_samples": [before, self.sample(max(.001, float(duration_s)))]})
 
+    def _record_snapshot(self, path, digest):
+        ref = str(Path(path).resolve())
+        old = self._snapshot_digests.get(ref)
+        if old != digest and self._collision_refs.get(old) == ref:
+            del self._collision_refs[old]
+        self._snapshot_digests[ref] = digest
+        self._collision_refs[digest] = ref
+
+    def capture_snapshots(self):
+        return capture_snapshot_refs(self._record_snapshot)
+
     def collision_ref(self, snapshot_sha256):
-        if snapshot_sha256 in self._collision_refs:
-            return self._collision_refs[snapshot_sha256]
-        for path in self.output.rglob("collision_snapshot.json"):
-            if path not in self._indexed_snapshots:
-                record = json.loads(path.read_text(encoding="utf-8"))
-                self._collision_refs[record["snapshot_sha256"]] = str(path)
-                self._indexed_snapshots.add(path)
+        if snapshot_sha256 not in self._collision_refs:
+            # 兼容在本上下文以外导出的旧规划，损坏的无关分支不能中止本轮。
+            for path in self.output.rglob("collision_snapshot.json"):
+                if str(path.resolve()) in self._snapshot_digests:
+                    continue
+                try:
+                    digest = json.loads(path.read_text(encoding="utf-8"))["snapshot_sha256"]
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+                if digest == snapshot_sha256:
+                    self._record_snapshot(path, digest)
+                    break
         if snapshot_sha256 not in self._collision_refs:
             raise ValueError("预览缺少本段实际使用的碰撞快照，不能用完整场景冒充")
         return self._collision_refs[snapshot_sha256]
@@ -297,7 +315,12 @@ class PlanOnlyWorld:
                                                  float(positions[:,index].max())]})
         collision_ref = (collision_ref or stage.details.get("screened_collision_snapshot_ref")
                          or self.collision_ref(request.scene.snapshot_sha256))
-        if json.loads(Path(collision_ref).read_text(encoding="utf-8"))["snapshot_sha256"] != request.scene.snapshot_sha256:
+        digest = self._snapshot_digests.get(str(Path(collision_ref).resolve()))
+        if digest is None and collision_ref == stage.details.get("screened_collision_snapshot_ref"):
+            digest = stage.details.get("screened_collision_snapshot_sha256")
+        if digest is None:
+            digest = json.loads(Path(collision_ref).read_text(encoding="utf-8"))["snapshot_sha256"]
+        if digest != request.scene.snapshot_sha256:
             raise ValueError("预览碰撞显示层与本阶段实际规划请求不一致")
         samples = []
         initial_angle = self.joint(articulation[0]) if articulation else None

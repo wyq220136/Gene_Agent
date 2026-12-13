@@ -51,10 +51,17 @@ def write_selection_report(path, report):
     """内存仍交付完整计划供执行；磁盘 selection 只保留一份必要阶段。"""
     from gene_agent.motion.recording import current_motion_recording
     from gene_agent.feedback.realworld_diagnostics import write_json
+    def archive(value):
+        try:
+            return write_json(path, value)
+        except OSError as exc:
+            print(f"[archive] 抓取筛选记录写入失败：{path}：{exc}", flush=True)
+            return None
+
     recording = current_motion_recording()
     policy = getattr(recording, "curobo_logs", None)
     if policy is None:
-        return write_json(path, report)
+        return archive(report)
     value = {key: val for key, val in report.items() if key != "plan"}
     value["runtime_timing_event_id"] = current_stage_timing_event_id()
     value["timing_scope"] = "planning_wall_s is local preparation/planning; full stage including output uses runtime_timing_event_id"
@@ -68,7 +75,7 @@ def write_selection_report(path, report):
         value = {"schema_version": 2, "selection_ref": "selection.json",
                  "selected_candidate_id": report.get("selected_candidate_id"),
                  "pregrasp_search_summary": report.get("pregrasp_search_summary")}
-    return write_json(path, value)
+    return archive(value)
 
 
 class FailureOnlyCuroboLogs:

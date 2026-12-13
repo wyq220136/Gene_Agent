@@ -1,11 +1,19 @@
 """真机取碗子任务逐段执行同一 Skill；未知夹持不能继续。"""
 
+from types import SimpleNamespace
 import numpy as np
 import pytest
 
 from gene_agent.realworld.microwave import extract as module
 from gene_agent.skills.runtime.planning import SkillStage
 from gene_agent.tasks.checks import CheckResult
+
+
+def _planned(name):
+    # 当前前缀一次返回各段的正式请求，各段按自己的碰撞快照执行。
+    request = SimpleNamespace(scene=SimpleNamespace(snapshot_sha256=f"planned-{name}"))
+    return SimpleNamespace(name=name, request=request, details={},
+                           to_dict=lambda: {"name": name, "status": "planned"})
 
 
 def _scene(frame, width):
@@ -83,10 +91,18 @@ def test_extract_plan_only_stops_after_first_preflight(tmp_path, monkeypatch):
 @pytest.mark.parametrize("final_evidence_frame, expected_success", [
     (None, True),
     (27, False),
+    ("inside", False),
 ])
 def test_extract_execute_reobserves_each_stage_and_checks_hold(
     tmp_path, monkeypatch, final_evidence_frame, expected_success,
 ):
+    from gene_agent.realworld.microwave import strategy_planning
+    from gene_agent.tasks.policies.microwave_task.operations import transfer_scene
+    monkeypatch.setattr(strategy_planning, "frozen_geometry", lambda scene: scene)
+    def exterior(scene):
+        assert scene["provenance"]["source_frame_number"] == 28
+        return {"clearance_m": .004 if final_evidence_frame == "inside" else .006}
+    monkeypatch.setattr(transfer_scene, "bowl_exterior_clearance", exterior)
     actions = []
     widths = (.007, .041, .041, .041, .041, .007, .007, .007, .007)
     observed = []
@@ -110,15 +126,10 @@ def test_extract_execute_reobserves_each_stage_and_checks_hold(
     def prefix(scene, **kwargs):
         assert scene["provenance"]["source_frame_number"] == 21
         return {"success": True, "targets": targets,
-                "pre_extract_1_stage": SkillStage(
-                    "pre_extract_1", "planned", details={"operation": "plan"})}
+                **{name+"_stage": _planned(name) for name in ("pre_extract_1", "pre_extract_2", "grasp")}}
 
-    def motion(scene, initial, *, stage_name, **kwargs):
-        assert scene["provenance"]["source_frame_number"] in (22, 23)
-        return {"success": True,
-                "stage_collision_snapshot_sha256": f"planned-{stage_name}",
-                "stage": SkillStage(stage_name, "planned",
-                                    details={"operation": "linear_tcp"})}
+    def motion(*args, **kwargs):
+        pytest.fail("不应重新规划已筛选的取碗前缀")
 
     def retreat(scene, initial, grasp, *, stage_name, current_hold_check, **kwargs):
         assert current_hold_check.passed
@@ -141,6 +152,7 @@ def test_extract_execute_reobserves_each_stage_and_checks_hold(
         # “已经完整取出”的终点证据。
         return CheckResult("pass", "vision", {
             "source_frame_number": final_evidence_frame,
+            "collision_snapshot_sha256": f"scene-{final_evidence_frame}",
         })
     report = module.run_observed_bowl_extract(
         **_kwargs(tmp_path, observe, lambda hash: _Runtime(actions, True), True),
@@ -151,7 +163,9 @@ def test_extract_execute_reobserves_each_stage_and_checks_hold(
     assert report["shared_flow"]["success"] is expected_success
     assert report["shared_flow"]["stages"][-1] == "extract_check"
     assert report["extract_success"] is expected_success
-    if not expected_success:
+    if final_evidence_frame == "inside":
+        assert report["first_failure"]["code"] == "bowl_not_fully_outside"
+    elif not expected_success:
         assert "现场检查证据与当前观测帧不一致" in report["first_failure"]["message"]
     assert actions == ["open", "pre_extract_1", "pre_extract_2", "grasp",
                        "close", "post_extract_1", "post_extract_2"]
@@ -175,15 +189,8 @@ def test_extract_unknown_grasp_stops_before_attachment(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "plan_observed_bowl_extract_prefix",
                         lambda *args, **kwargs: {
                             "success": True, "targets": targets,
-                            "pre_extract_1_stage": SkillStage(
-                                "pre_extract_1", "planned",
-                                details={"operation": "plan"})})
-    monkeypatch.setattr(module, "plan_observed_bowl_extract_motion_stage",
-                        lambda scene, initial, *, stage_name, **kwargs: {
-                            "success": True,
-                            "stage_collision_snapshot_sha256": f"planned-{stage_name}",
-                            "stage": SkillStage(stage_name, "planned",
-                                                details={"operation": "linear_tcp"})})
+                            **{name+"_stage": _planned(name)
+                               for name in ("pre_extract_1", "pre_extract_2", "grasp")}})
     monkeypatch.setattr(module, "plan_observed_bowl_extract_retreat_stage",
                         lambda *args, **kwargs: (_ for _ in ()).throw(
                             AssertionError("夹持未知不能规划携物撤离")))

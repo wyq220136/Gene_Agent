@@ -203,6 +203,10 @@ def predict_released_insert_state(
                    else 'predicted_insert_endpoint_without_contact_check'),
     }
 
+class InsufficientRetreatClearance(ValueError):
+    """共用的撤离高度不足，换方向无法解决。"""
+
+
 def raise_retreat_for_released_pad_clearance(
     model, data, robot_metadata, targets: dict, inward_world: np.ndarray, *,
     clearance_margin_m: float = .005,
@@ -291,9 +295,9 @@ def raise_retreat_for_released_pad_clearance(
     required_lift = max(geometric_required_lift, float(minimum_lift_m))
     available_lift = float(poses['preplace'][2, 3] - poses['insert'][2, 3])
     if available_lift < -1e-9:
-        raise ValueError('preplace 高度低于 insert，无法构造向上撤离通道')
+        raise InsufficientRetreatClearance('preplace 高度低于 insert，无法构造向上撤离通道')
     if required_lift > available_lift + 1e-9:
-        raise ValueError(
+        raise InsufficientRetreatClearance(
             f'实际指垫清碗沿需要抬升 {required_lift:.6f}m，超过已验证通道 '
             f'{available_lift:.6f}m')
     retreat_lift = poses['insert'].copy()
@@ -465,7 +469,7 @@ def horizontal_insert_direction(world_microwave):
 def insert_candidate_families(runtime, world_bowl, tcp_bowl, *,
         insert_depth_offset_m=.02, insert_tcp_table_angle_max_deg=70.,
         insert_max_bowl_tilt_deg=14., retreat_clearance_margin_m=.005,
-        retreat_rotation_local_deg=(0., 0., 0.)):
+        retreat_rotation_local_deg=(0., 0., 0.), release_width_m=None):
     """同仿真候选顺序：必要预倾斜、支撑内净空修正、两侧45度持碗转向。"""
     microwave_body = runtime.data.body("microwave")
     world_microwave = np.eye(4)
@@ -552,13 +556,19 @@ def insert_candidate_families(runtime, world_bowl, tcp_bowl, *,
     # 原候选优先；为顶板前沿卡腕的持物姿态补充几何推导的支撑内目标。
     # 不改抓取、不降低转盘净空，也不把碰撞检查失败直接当成可执行目标。
     from gene_agent.motion.curobo.core import load_realman_motion_config
-    motion_config = load_realman_motion_config('right', runtime.robot_metadata)
-    tcp_from_link = np.linalg.inv(np.asarray(motion_config['link_from_tcp']))
-    wrist_spheres = motion_config['robot_config']['kinematics']['collision_spheres']['link_7']
-    spheres_tcp = [
-        [*(tcp_from_link[:3, :3] @ sphere['center'] + tcp_from_link[:3, 3]), sphere['radius']]
-        for sphere in wrist_spheres if sphere['radius'] > 0
-    ]
+    from gene_agent.motion.curobo.gripper import export_gripper_snapshot, tool_spheres_tcp
+    # 用撤离时的开口生成末端包络，覆盖腕相机、夹爪底座和两指。只改副本。
+    robot = runtime.robot_metadata
+    gripper = robot["grippers"]["right"]
+    opened = runtime.copy_data()
+    width = gripper["width_range_m"][1] if release_width_m is None else release_width_m
+    _set_frozen_gripper_width(runtime.model, opened, robot, "right", width)
+    snapshot = export_gripper_snapshot(runtime.model, opened, robot, "right")
+    motion_config = load_realman_motion_config("right", robot, gripper_snapshot=snapshot)
+    spheres = motion_config["robot_config"]["kinematics"]["collision_spheres"]
+    spheres_tcp = tool_spheres_tcp("right", robot, spheres)
+    # 保留旧腕部修正位置作为补充采样点。它也必须按完整末端评估并复核实际终点。
+    wrist_tcp = tool_spheres_tcp("right", robot, {"link_7": spheres["link_7"]})
     ceiling_id = runtime.model.geom('microwave_ceiling_collision').id
     world_ceiling = np.eye(4)
     world_ceiling[:3, :3] = runtime.data.geom_xmat[ceiling_id].reshape(3, 3)
@@ -587,16 +597,38 @@ def insert_candidate_families(runtime, world_bowl, tcp_bowl, *,
                 runtime.model.geom_size[ceiling_id] + runtime.model.geom_margin[ceiling_id],
                 margin_m=retreat_clearance_margin_m, max_outward_m=maximum_outward,
             )
-            family['clearance_policy'] = {**clearance_policy, 'adjusted': False,
-                                          'outward_distance_m': 0., 'candidate_variant': 'nominal'}
+            # 原目标与修正目标各自判定，不能把修正后的可行性赋给原目标。
+            clearance_policy.update(release_width_m=float(width), tool_sphere_count=len(spheres_tcp))
+            family['clearance_policy'] = {
+                **clearance_policy, 'adjusted': False, 'outward_distance_m': 0.,
+                'feasible': clearance_policy['initial_expanded_ceiling_gap_m'] >= 0.,
+                'candidate_variant': 'nominal'}
+            variants = []
             if clearance_policy['adjusted']:
+                variants.append((adjusted_goal, {**clearance_policy, 'candidate_variant': 'released_tool'}))
+            if clearance_policy['initial_expanded_ceiling_gap_m'] < 0.:
+                half = runtime.model.geom_size[ceiling_id] + runtime.model.geom_margin[ceiling_id]
+                previous, wrist = clearance_adjusted_insert_goal(
+                    goal, tcp_bowl, inward, wrist_tcp, world_ceiling, half,
+                    margin_m=retreat_clearance_margin_m, max_outward_m=maximum_outward)
+                if wrist['adjusted'] and not any(
+                        np.allclose(previous, other, atol=1e-10, rtol=0) for other, _ in variants):
+                    _, measured = clearance_adjusted_insert_goal(
+                        previous, tcp_bowl, inward, spheres_tcp, world_ceiling, half,
+                        margin_m=retreat_clearance_margin_m, max_outward_m=0.)
+                    gap = measured['initial_expanded_ceiling_gap_m']
+                    variants.append((previous, {**family['clearance_policy'],
+                        'adjusted': True, 'candidate_variant': 'previous_outward_sample',
+                        'outward_distance_m': wrist['outward_distance_m'],
+                        'adjusted_expanded_ceiling_gap_m': gap, 'feasible': gap >= 0.}))
+            for adjusted_goal, variant in variants:
                 adjusted_targets = object_relative_insert_targets(adjusted_goal, tcp_bowl, inward)
                 adjusted_targets = rotate_retreat_keyposes(adjusted_targets, {
                     'retreat_1': retreat_rotation, 'retreat_2': retreat_rotation})
                 adapted_families.append({
                     'object_goal': adjusted_goal, 'targets': adjusted_targets,
                     'orientation_policy': family['orientation_policy'],
-                    'clearance_policy': {**clearance_policy, 'support_check': cavity},
+                    'clearance_policy': {**variant, 'support_check': cavity},
                 })
         return [*families, *adapted_families]
 

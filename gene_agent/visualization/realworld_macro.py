@@ -13,6 +13,7 @@ import sys
 import time
 
 import numpy as np
+from gene_agent.realworld.reporting import save_optional_json
 
 
 def command_samples(scene, group, stage, payload):
@@ -58,19 +59,22 @@ class ViserMacroApproval:
             pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL, start_new_session=True)
         child.close()
         try:
-            self._receive("ready", timeout=45.)
+            ready = self._receive("ready", timeout=45.)
         except BaseException:
             self.connection.close()
             if self.process.poll() is None:
                 self.process.terminate()
             self.process.wait(timeout=10.)
             raise
-        self.url = f"http://{host}:{int(port)}"
-        (self.output/"viser_server.json").write_text(json.dumps({
-            "pid": self.process.pid, "host": host, "port": int(port), "url": self.url,
+        self.port = int(ready["port"])
+        self.url = f"http://{host}:{self.port}"
+        save_optional_json(self.output/"viser_server.json", {
+            "pid": self.process.pid, "host": host, "port": self.port,
+            "requested_port": int(port), "url": self.url,
             "transport": "local_pipe", "planner_called_by_viewer": False,
-            "retained_after_execution": True}, indent=2)+"\n", encoding="utf-8")
-        print(f"[viser] 真机分段规划/审批：{self.url}；显示进程 PID={self.process.pid}", flush=True)
+            "retained_after_execution": True})
+        print(f"[viser] 真机分段规划/审批：{self.url}；显示进程 PID={self.process.pid}；"
+              "本轮所有阶段共用此页面，只需打开一次。", flush=True)
 
     def _send(self, kind, **payload):
         if self.process.poll() is not None:
@@ -106,19 +110,26 @@ class ViserMacroApproval:
     def __call__(self, scene, macro, samples):
         from gene_agent.feedback.runtime_timing import measure_runtime
         self.sequence += 1
+        self.approved_stages.clear()
         self._send("approve", scene=scene, macro=macro, samples=samples, sequence=self.sequence)
-        print(f"[approval] {macro}：在 Viser 查看完整规划，再选择批准执行或取消。", flush=True)
+        print(f"[approval] {macro}：阻塞等待人工批准或取消，不设审批超时；"
+              "请在已打开的同一 Viser 页面操作。", flush=True)
         started = time.monotonic()
         with measure_runtime("manual_wait", "viser_macro_approval", metadata={"macro": macro}):
-            reply = self._receive("decision")
-        approved = reply.get("sequence") == self.sequence and reply.get("approved") is True
+            while True:
+                reply = self._receive("decision")
+                # 旧阶段点击或不完整消息不是取消；未收到本阶段的明确决定就继续等待。
+                if (type(reply.get("sequence")) is int and reply["sequence"] == self.sequence
+                        and type(reply.get("approved")) is bool):
+                    approved = reply["approved"]
+                    break
         if approved:
             self.approved_stages = {s["phase_id"] for s in samples if "phase_id" in s}
-        (self.output/f"{self.sequence:03d}_{macro.replace('/', '_')}.json").write_text(json.dumps({
+        save_optional_json(self.output/f"{self.sequence:03d}_{macro.replace('/', '_')}.json", {
             "macro": macro, "approved": approved, "preview_samples": len(samples),
             "wait_s": time.monotonic()-started, "planner_called_by_viewer": False,
             "source_snapshot": scene["snapshot"]["snapshot_sha256"],
-            "viewer": "viser", "trajectory_source": "selected_macro_plan"}, indent=2)+"\n", encoding="utf-8")
+            "viewer": "viser", "trajectory_source": "selected_macro_plan"})
         return approved
 
     def approve_command(self, runtime, stage, payload):
@@ -393,7 +404,7 @@ class MacroPreviewApp:
             self.show(entry)
             self.status.content = {"begin": f"正在规划：**{macro}**；未发送本阶段命令。",
                 "progress": f"正在规划：**{macro}**；显示已完成的规划前缀。",
-                "approve": f"**{macro}** 规划完成，等待批准。",
+                "approve": f"**{macro}** 规划完成，阻塞等待批准或取消；未操作将持续等待。",
                 "failed": f"**{macro}** 规划失败；本阶段未执行，后续阶段停止。"}[kind]
         elif kind == "executing":
             self.status.content = f"真机执行：`{message['phase']}`；复用已批准轨迹。"
@@ -443,11 +454,9 @@ def serve(connection, *, host, port):
     connected = True
     try:
         server = create_scene_server(host=host, port=port)
-        # Viser 遇到端口占用会自动改端口；审批不能把用户指向错误的服务。
-        if server.get_port() != port:
-            raise RuntimeError(f"端口 {port} 已占用，请指定其他 --viser-port")
         app = MacroPreviewApp(server, connection)
-        connection.send(dict(kind="ready"))
+        # 沿用纯视觉端的自动避让；主进程必须使用实际绑定端口发布审批地址。
+        connection.send(dict(kind="ready", port=server.get_port()))
         while True:
             if connected and connection.poll():
                 try:

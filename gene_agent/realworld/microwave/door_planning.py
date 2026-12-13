@@ -37,6 +37,7 @@ from gene_agent.motion.model import (
     motion_result_from_dict,
 )
 from gene_agent.realworld.planning import prepare_plan_only_context
+from gene_agent.realworld.reporting import save_optional_json
 from gene_agent.realworld.devices.grippers.realman.adapter import bounded_opening_width
 from gene_agent.skills.library.door.sequence import door_phases
 from gene_agent.skills.runtime.planning import SkillStage
@@ -387,9 +388,9 @@ def _json_value(value):
     raise TypeError(f"无法保存的规划结果类型：{type(value).__name__}")
 
 
-def load_planned_door_skill_stage(path: str | Path) -> SkillStage:
-    """把保存的单阶段公共契约交给真机 runtime 做二次实测预检。"""
-    row = json.loads(Path(path).read_text(encoding="utf-8"))
+def load_planned_door_skill_stage(path: str | Path | dict) -> SkillStage:
+    """当前运行直接消费内存契约；路径仅用于读取历史归档。"""
+    row = path if isinstance(path, dict) else json.loads(Path(path).read_text(encoding="utf-8"))
     if row.get("status") != "planned":
         raise ValueError("只允许加载已成功规划的门阶段")
     return SkillStage(
@@ -705,19 +706,11 @@ def plan_observed_door_stage(
                      "claim": "仅规划；真机 runtime 仍需从实测起点二次预检"},
         )
         contract_path = output / "skill_stage.json"
-        contract_path.write_text(
-            json.dumps(stage.to_dict(), ensure_ascii=False, indent=2,
-                       default=_json_value) + "\n", encoding="utf-8",
-        )
+        result["skill_stage"] = stage.to_dict()
         result["skill_stage_ref"] = str(contract_path)
-    (output / "plan.json").write_text(
-        json.dumps(raw, ensure_ascii=False, indent=2, default=_json_value) + "\n",
-        encoding="utf-8",
-    )
-    (output / "result.json").write_text(
-        json.dumps(result, ensure_ascii=False, indent=2, default=_json_value) + "\n",
-        encoding="utf-8",
-    )
+        save_optional_json(contract_path, result["skill_stage"], default=_json_value)
+    save_optional_json(output / "plan.json", raw, default=_json_value)
+    save_optional_json(output / "result.json", result, default=_json_value)
     emit_lazy('planning_result', lambda:dict(phase=phase.phase_id, success=success, status=result['status'],
          planning_role=result['planning_role'],
          elapsed_s=result['timing']['stage_wall_s'], result_ref=str(output/'result.json'),

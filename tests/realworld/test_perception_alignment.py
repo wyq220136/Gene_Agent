@@ -171,4 +171,5 @@ def test_frozen_scene_and_planner_use_configured_initial_state_without_sdk(
             pytest.fail('offline preview imported hardware SDK')
         return original_import(name, *args, **kwargs)
     monkeypatch.setattr(builtins, '__import__', guarded)
+    (tmp_path / 'preview').mkdir()
     assert preview.plan_frozen_perception(tmp_path, tmp_path / 'preview')['status'].startswith('wiring_verified')

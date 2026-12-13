@@ -171,7 +171,8 @@ def test_knob_skill_executes_same_stages_and_requires_observed_rotation(
         settings["make_runtime"] = settled_runtime
     if rotation_evidence_frame is not None:
         settings["check_rotation"] = lambda _scene: CheckResult(
-            "pass", "vision", {"source_frame_number": rotation_evidence_frame},
+            "pass", "vision", {"source_frame_number": rotation_evidence_frame,
+                               "collision_snapshot_sha256": f"frame-{rotation_evidence_frame}"},
             "旧画面显示旋钮已转动",
         )
     result = module.run_observed_knob_skill(**settings)
@@ -205,13 +206,14 @@ def test_knob_skill_stops_when_robot_moves_but_knob_does_not(tmp_path, monkeypat
         _scene(3, q=(.1, .1)), _scene(4, q=(.2, .2)),
         _scene(5, q=(.2, .2), width=0.), _scene(6, q=(.2, .2), width=0.),
         _scene(7, q=(.3, .3), width=0., angle=0.),
+        _scene(8, q=(.3, .3)), _scene(9, q=(.3, .3)), _scene(10, q=(.4, .4)),
     ]
     result = module.run_observed_knob_skill(
         **_settings(tmp_path, scenes, execute=True, calls=calls),
     )
     assert result["status"] == "failed"
     assert result["first_failure"]["code"] == "knob_angle_not_reached"
-    assert "execute_release" not in calls
+    assert "execute_release" in calls  # 撤离后的关键帧判断最终旋钮角
 
 
 def test_knob_skill_preview_stops_after_open_without_predicting_later_stages(tmp_path, monkeypatch):

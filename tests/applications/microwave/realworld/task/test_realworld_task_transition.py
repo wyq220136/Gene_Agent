@@ -21,7 +21,8 @@ def _scene(frame, *, q=(.1, .2), width=.06, door=1.57):
             "gripper_widths_m": {"right": width}, "door_angle_rad": door,
             "aligned_object_poses_world": {"Microwave/Microwave_0": np.eye(4).tolist()},
         },
-        "robot_metadata": {"joint_groups": {"right": ["j1", "j2"]}},
+        "robot_metadata": {"joint_groups": {"right": ["j1", "j2"]},
+                           "home_joint_positions": {"j1": .3, "j2": .4}},
     }
 
 
@@ -42,9 +43,11 @@ def _options(tmp_path, observe, runtime, *, execute):
     )
 
 
-def test_transition_uses_home_tcp_linear_and_door_contact(tmp_path, monkeypatch):
+def test_transition_uses_home_tcp_linear_after_door_clearance(tmp_path, monkeypatch):
     pose = np.eye(4)
     pose[0, 3] = .3
+    monkeypatch.setattr(module, "_open_door_return_targets", lambda scene, target, config:
+                        (target, target, {"clearance_outward_m": 0.}))
     monkeypatch.setattr(module, "_home_tcp_pose", lambda scene: pose)
     plans = []
 
@@ -53,10 +56,9 @@ def test_transition_uses_home_tcp_linear_and_door_contact(tmp_path, monkeypatch)
         plans.append((scene, targets, phase_id))
         assert phase.skill_id == "task_transition"
         assert phase.motion_kind == "linear_tcp"
-        assert phase.contact_policy == "door_contact"
+        assert phase.contact_policy == "avoid_door"
         assert np.allclose(phase.tcp_pose_world, pose)
-        assert door_stage_collision_options(phase)["moving_body_names"] == (
-            "microwave_door",)
+        assert door_stage_collision_options(phase)["moving_body_names"] == ()
         return {"success": True, "stage_collision_snapshot_sha256": "stage-collision",
                 "skill_stage_ref": "planned-stage.json", "operation": "linear_tcp"}
 
@@ -84,6 +86,8 @@ def test_transition_uses_home_tcp_linear_and_door_contact(tmp_path, monkeypatch)
 
 
 def test_transition_executes_then_checks_new_observed_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(module, "_open_door_return_targets", lambda scene, target, config:
+                        (target, target, {"clearance_outward_m": 0.}))
     monkeypatch.setattr(module, "_home_tcp_pose", lambda scene: np.eye(4))
     monkeypatch.setattr(module, "plan_observed_door_stage", lambda *args, **kwargs: {
         "success": True, "stage_collision_snapshot_sha256": "stage-collision",
@@ -111,6 +115,8 @@ def test_transition_executes_then_checks_new_observed_state(tmp_path, monkeypatc
 
 
 def test_transition_stops_when_door_moves_during_retreat(tmp_path, monkeypatch):
+    monkeypatch.setattr(module, "_open_door_return_targets", lambda scene, target, config:
+                        (target, target, {"clearance_outward_m": 0.}))
     monkeypatch.setattr(module, "_home_tcp_pose", lambda scene: np.eye(4))
     monkeypatch.setattr(module, "plan_observed_door_stage", lambda *args, **kwargs: {
         "success": True, "stage_collision_snapshot_sha256": "stage-collision",
@@ -159,75 +165,53 @@ def test_home_tcp_target_comes_from_robot_home_fk_not_current_arm_pose(tmp_path)
     np.testing.assert_allclose(actual, expected, atol=1e-8)
 
 
-def test_before_reopen_return_uses_full_collision_and_regular_plan(tmp_path, monkeypatch):
-    """旧完整 Task 在第二次开门前回默认 TCP，必须保留所有场景碰撞。"""
+def _reopen_plans(monkeypatch):
+    from gene_agent.realworld import scene as observed
+    from gene_agent.realworld.microwave import strategy_planning
     monkeypatch.setattr(module, "_home_tcp_pose", lambda scene: np.eye(4))
+    monkeypatch.setattr(observed, "observed_tcp_pose", lambda scene: np.eye(4))
     phases = []
 
-    def plan(_scene, targets, *, phase_id, **_kwargs):
-        phase = targets["phases"][0]
-        phases.append(phase)
-        assert phase_id == "task/before_reopen/return_default_tcp"
-        assert phase.motion_kind == "plan"
-        assert phase.contact_policy == "avoid_door"
-        assert door_stage_collision_options(phase)["moving_body_names"] == ()
-        assert door_stage_collision_options(phase)["disabled_body_names"] == ()
+    def plan(scene, name, target, **kwargs):
+        phases.append((scene["provenance"]["source_frame_number"], name))
+        if name.endswith("retreat_from_door"):
+            assert kwargs["linear"] and kwargs["hold_orientation"]
+            assert target[2, 3] == .02
+        else:
+            assert kwargs["joint_target"].positions_rad == (.3, .4)
         return {"success": True, "stage_collision_snapshot_sha256": "full-scene",
-                "skill_stage_ref": "planned-stage.json", "operation": "plan"}
+                "stage": SimpleNamespace(name=name, to_dict=lambda: {"name": name})}
 
-    monkeypatch.setattr(module, "plan_observed_door_stage", plan)
-    monkeypatch.setattr(module, "load_planned_door_skill_stage",
-                        lambda path: SimpleNamespace(name="return_default_tcp"))
-
-    class Runtime:
-        def __init__(self, scene_hash):
-            assert scene_hash == "full-scene"
-
-        def run_motion_stage(self, stage, *, execute):
-            assert execute is False
-            return {"source_format": "realworld_motion_stage", "success": True,
-                    "status": "validated", "measured_end": None}
-
-    result = module.run_observed_door_return_default_tcp(
-        **_options(tmp_path, lambda: _scene(1, door=0.), Runtime, execute=False),
-        phase_id="task/before_reopen/return_default_tcp",
-        motion_kind="plan", contact_policy="avoid_door",
-    )
-    assert result["status"] == "validated_prefix"
-    assert result["stage_id"] == "task/before_reopen/return_default_tcp"
-    assert len(phases) == 1
+    monkeypatch.setattr(strategy_planning, "plan_stage", plan)
+    return phases
 
 
-def test_before_reopen_waits_after_verified_execution(tmp_path, monkeypatch):
-    """旧 Task1 的五秒停顿只能发生在本段实际完成之后。"""
-    monkeypatch.setattr(module, "_home_tcp_pose", lambda scene: np.eye(4))
-    monkeypatch.setattr(module, "plan_observed_door_stage", lambda *args, **kwargs: {
-        "success": True, "stage_collision_snapshot_sha256": "full-scene",
-        "skill_stage_ref": "planned-stage.json", "operation": "plan"})
-    monkeypatch.setattr(module, "load_planned_door_skill_stage",
-                        lambda path: SimpleNamespace(name="return_default_tcp"))
-    waits = []
-    monkeypatch.setattr(module.time, "sleep", waits.append)
+def test_before_reopen_preflight_stops_after_lift_and_execution_reobserves(tmp_path, monkeypatch):
+    phases = _reopen_plans(monkeypatch)
+    for execute in (False, True):
+        phases.clear()
+        motions = []
+        def run(stage, *, execute):
+            motions.append(stage.name)
+            return {"success": True, "status": "executed" if execute else "validated"}
 
-    class Runtime:
-        def __init__(self, scene_hash):
-            assert scene_hash == "full-scene"
+        def runtime(digest):
+            assert digest == "full-scene"
+            return SimpleNamespace(run_motion_stage=run)
 
-        def run_motion_stage(self, stage, *, execute):
-            assert execute is True
-            return {"source_format": "realworld_motion_stage", "success": True,
-                    "status": "executed", "measured_end": {
-                        "joint_names": ["j1", "j2"], "positions_rad": [.3, .4]}}
-
-    scenes = iter((_scene(1, door=0.), _scene(2, q=(.3, .4), door=0.)))
-    result = module.run_observed_door_return_default_tcp(
-        **_options(tmp_path, lambda: next(scenes), Runtime, execute=True),
-        phase_id="task/before_reopen/return_default_tcp",
-        motion_kind="plan", contact_policy="avoid_door",
-    )
-    assert result["success"] is True
-    assert result["settle_wait_s"] == 5.0
-    assert waits == [5.0]
+        scenes = iter(_scene(i, door=0.) for i in (1, 2, 3))
+        result = module.run_observed_door_return_default_tcp(
+            **_options(tmp_path, lambda: next(scenes), runtime, execute=execute),
+            phase_id="task/before_reopen/return_default_tcp",
+            motion_kind="plan", contact_policy="avoid_door")
+        assert result["success"] is execute, result.get("first_failure")
+        assert result["status"] == ("executed" if execute else "validated_prefix")
+        expected = [(1, "task/before_reopen/retreat_from_door")]
+        if execute:
+            expected.append((2, "task/before_reopen/return_default_tcp"))
+            assert result["postcondition"]["evidence"]["source_frame_number"] == 3
+        assert phases == expected
+        assert motions == [name for _, name in expected]
 
 
 def test_before_reopen_collision_snapshot_keeps_door_body_and_table(tmp_path):

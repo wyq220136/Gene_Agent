@@ -419,7 +419,7 @@ def run_observed_door_skill(
                     })
                     return save()
                 runtime = make_runtime(planned["stage_collision_snapshot_sha256"])
-                stage = load_planned_door_skill_stage(planned["skill_stage_ref"])
+                stage = load_planned_door_skill_stage(planned.get("skill_stage", planned.get("skill_stage_ref")))
                 row["execution"] = runtime.run_motion_stage(stage, execute=execute)
             execution = row["execution"]
             if not execution.get("success"):

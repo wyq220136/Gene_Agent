@@ -266,6 +266,15 @@ def test_real_entry_wires_viser_and_retains_results_when_task_returns_or_raises(
         def clear(self):
             events.append(("pool_cleared",))
 
+    class Video:
+        def __init__(self, endpoint, serial, output, *, fps):
+            assert fps == 15.
+        def __enter__(self):
+            events.append(("video_started",))
+            return self
+        def __exit__(self, *args):
+            events.append(("video_closed",))
+
     monkeypatch.setattr("gene_agent.realworld.devices.arms.realman.connection.connect_realman",
                         lambda ip, *, group, **kwargs: ArmConnection(group))
     monkeypatch.setattr("gene_agent.realworld.microwave.gripper_preparation.prepare_right_gripper",
@@ -275,6 +284,7 @@ def test_real_entry_wires_viser_and_retains_results_when_task_returns_or_raises(
     monkeypatch.setattr("gene_agent.perception_modules.pose_est.pose_client.PoseClient", lambda _: object())
     monkeypatch.setattr("gene_agent.motion.curobo.session.CuroboPlannerPool", Pool)
     monkeypatch.setattr("gene_agent.visualization.realworld_macro.ViserMacroApproval", Viewer)
+    monkeypatch.setattr("gene_agent.realworld.camera_video.RealCameraVideo", Video)
 
     def task(**kwargs):
         approval = kwargs["observe_collision_scene"].approve_macro
@@ -294,6 +304,7 @@ def test_real_entry_wires_viser_and_retains_results_when_task_returns_or_raises(
             cli.run_site(config, **options)
     else:
         assert cli.run_site(config, **options)["success"]
-    assert events == [("viewer", "127.0.0.1", 18234), ("task",),
+    assert events == [("video_started",), ("viewer", "127.0.0.1", 18234), ("task",),
         ("finished", "failed" if raises else "completed"), ("pool_cleared",),
-        ("viewer_control_closed",), ("arm_closed", "left"), ("arm_closed", "right")]
+        ("viewer_control_closed",), ("arm_closed", "left"), ("arm_closed", "right"),
+        ("video_closed",)]

@@ -1276,3 +1276,21 @@ def test_in_motion_reader_tracks_only_handle_without_sdk_or_mutating_final_reade
     assert calls[0]['fresh_estimation'] is False and 'recover_session' not in calls[0]
     assert calls[0]['pose_client'] is not client and calls[0]['pose_client'].timeout==2.
     assert client.timeout==30. and main_reader.door_plane_angle==math.radians(25)
+
+
+@pytest.mark.parametrize("args, expected", [([], 0.6), (["--speed-scale", "0.25"], 0.25)])
+def test_task1_cli_speed_matches_runtime_and_allows_override(prepared_no_knob, monkeypatch, args, expected):
+    from tools.run import run_microwave_task1_realworld as cli
+    source, _ = prepared_no_knob
+    direct = runtime_configuration(perception=source, left_ip="192.168.1.1", right_ip="192.168.1.2")
+    assert direct["runtime"]["motion_speed_scale"] == 0.6
+    captured = []
+    def configure(**kwargs):
+        config = runtime_configuration(**kwargs)
+        captured.append(config["runtime"])
+        return config
+    monkeypatch.setattr(cli, "runtime_configuration", configure)
+    assert cli.main(["--perception", str(source), "--subtask", "all", "--left-ip", "192.168.1.1",
+                     "--right-ip", "192.168.1.2", "--check-config", *args]) == 0
+    assert captured[0]["motion_speed_scale"] == expected
+    assert captured[0]["max_tcp_speed_mps"] == .1

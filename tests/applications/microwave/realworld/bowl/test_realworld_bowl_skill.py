@@ -201,6 +201,7 @@ def test_executed_grasp_replans_each_motion_from_fresh_measured_scene(
     evidence = {"answer": "y"}
     if grasp_evidence_frame is not None:
         evidence["source_frame_number"] = grasp_evidence_frame
+        evidence["collision_snapshot_sha256"] = "after_approach"
     report = bowl_skill.run_observed_bowl_grasp(
         **_options(tmp_path, observe, Runtime, execute=True,
                    check_grasp=lambda _scene: CheckResult(
@@ -236,12 +237,21 @@ def test_joint_handoff_mismatch_stops_before_approach(tmp_path, monkeypatch):
         _scene("initial", 1), _scene("after_open", 2, width=.041),
         _scene("wrong_after_pregrasp", 3, q=(.8, .8), width=.041),
     ]
-    planned = []
+    from gene_agent.realworld.microwave import insert_lookahead
+    anchor = dict(environment="fixed", scene_config_sha256="scene", robot_metadata_sha256="robot",
+                  skill_profile_sha256="profile")
+    monkeypatch.setattr(insert_lookahead, "stage_anchor", lambda scene: anchor)
+    scenes[-1]["provenance"].update(physics_stepped=False, pose_frame_verified=True,
+                                     collision_snapshot_sha256="wrong_after_pregrasp")
+    executed = []
 
     def plan(_scene, _selection, *, stage_name, **_kwargs):
-        planned.append(stage_name)
-        return {"success": True, "stage_collision_snapshot_sha256": "strict",
-                "stage": SimpleNamespace(name=stage_name, to_dict=lambda: {"name": stage_name})}
+        stage = SimpleNamespace(name=stage_name, to_dict=lambda: {"name": stage_name})
+        if stage_name == "approach":
+            stage.details = {"exact_screened_plan": True, "screened_anchor": anchor}
+            stage.request = SimpleNamespace(group="right", start=SimpleNamespace(
+                joint_names=("j1", "j2"), positions_rad=(.1, .2)))
+        return {"success": True, "stage_collision_snapshot_sha256": "strict", "stage": stage}
 
     monkeypatch.setattr(bowl_skill, "plan_observed_bowl_motion_stage", plan)
 
@@ -252,6 +262,7 @@ def test_joint_handoff_mismatch_stops_before_approach(tmp_path, monkeypatch):
                     "measured_joint_start": kwargs["planned_start"].to_dict()}
 
         def run_motion_stage(self, stage, *, execute):
+            executed.append(stage.name)
             return {"source_format": "realworld_motion_stage", "status": "executed",
                     "success": True, "measured_end": {"joint_names": ["j1", "j2"],
                                                       "positions_rad": [.1, .2]}}
@@ -260,9 +271,9 @@ def test_joint_handoff_mismatch_stops_before_approach(tmp_path, monkeypatch):
         **_options(tmp_path, lambda: scenes.pop(0), lambda _hash: Runtime(), execute=True)
     )
     assert report["status"] == "failed"
-    assert report["first_failure"]["code"] == "observed_state_discontinuity"
+    assert "实测起点偏离筛选轨迹" in report["first_failure"]["message"]
     assert report['shared_flow']['end_state']['state_id'] == 'wrong_after_pregrasp:3'
-    assert planned == ["pregrasp"]
+    assert executed == ["pregrasp"]
 
 
 def test_unknown_grasp_check_cannot_claim_success(tmp_path, monkeypatch):

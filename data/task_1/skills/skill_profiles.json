@@ -20,10 +20,8 @@
     "max_approach_joint_travel_rad": 1.5707963267948966
   },
   "pick_bowl_attachment_proxy": {
-    "sphere_centers_object_m": [[0.0, 0.045, 0.0], [0.045, 0.045, 0.0],
-                                [-0.045, 0.045, 0.0], [0.0, 0.045, 0.045],
-                                [0.0, 0.045, -0.045]],
-    "sphere_radius_m": 0.04,
-    "coverage": "碗上半部的简化代理；碗底与桌面支撑接触未纳入附着球，不能宣称完整碗碰撞覆盖"
+    "geometry": "bowl_wall_boxes_and_bottom",
+    "bottom_rings": 4,
+    "coverage": "碗壁盒外接球和碗底分环球。lift 覆盖上半底板，保留桌面支撑接触空间。insert 覆盖完整底板。"
   }
 }

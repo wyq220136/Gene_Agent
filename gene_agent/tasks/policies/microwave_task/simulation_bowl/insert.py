@@ -770,10 +770,9 @@ def run_physical_insert_bowl(runtime, output_dir: Path, visual_recorder,
             raise ValueError(f"{stage} 之前没有有效物理夹持或显式仿真固定")
         pose = np.asarray(runtime.query(object_names=("bowl",))[
             "objects"]["bowl"]["T_world_object"], dtype=float)
-        local = np.asarray(profile["sphere_centers_object_m"], dtype=float)
-        centers = (pose[:3, :3] @ local.T).T + pose[:3, 3]
-        spheres = np.column_stack((centers, np.full(len(centers),
-                                                   float(profile["sphere_radius_m"]))))
+        from gene_agent.tasks.policies.microwave_task.planning.bowl_proxy import bowl_attachment_spheres
+        spheres = bowl_attachment_spheres(runtime.model, profile, stage="insert")
+        spheres[:, :3] = spheres[:, :3] @ pose[:3, :3].T + pose[:3, 3]
         return {
             "object_instance_id": "bowl", "spheres_world_m": spheres.tolist(),
             "coverage": profile["coverage"],

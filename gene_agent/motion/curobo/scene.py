@@ -4,12 +4,41 @@ import hashlib
 import json
 from pathlib import Path
 import copy
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 import trimesh
 from ..configuration import CollisionMode, resolve_collision_mode
+
+
+_SNAPSHOT_SINK = ContextVar("collision_snapshot_sink", default=None)
+
+
+@contextmanager
+def capture_snapshot_refs(callback):
+    """只在当前规划上下文发布快照来源，避免扫描其他候选或历史目录。"""
+    token = _SNAPSHOT_SINK.set(callback)
+    try:
+        yield
+    finally:
+        _SNAPSHOT_SINK.reset(token)
+
+
+def write_collision_snapshot(output, result):
+    path = Path(output) / "collision_snapshot.json"
+    sink = _SNAPSHOT_SINK.get()
+    if sink is not None:
+        sink(path, result["snapshot_sha256"])
+    try:
+        path.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+                        encoding="utf-8")
+    except OSError as exc:
+        if sink is None:
+            raise
+        print(f"[archive] 碰撞快照归档失败：{path}：{exc}", flush=True)
 
 
 def planner_scene_options(snapshot: dict) -> dict:
@@ -79,10 +108,7 @@ def export_self_collision_only_snapshot(
     }
     output = Path(output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    (output / "collision_snapshot.json").write_text(
-        json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
+    write_collision_snapshot(output, result)
     return result
 
 
@@ -157,10 +183,7 @@ def filter_collision_snapshot(
     ).hexdigest()
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    (output / "collision_snapshot.json").write_text(
-        json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
+    write_collision_snapshot(output, result)
     return result
 
 
@@ -175,8 +198,7 @@ def _write_robot_only_derived(source: dict, output_dir: Path, *, gripper_snapsho
         result["gripper_snapshot"] = copy.deepcopy(gripper_snapshot)
         payload = {"parent_sha256": source["snapshot_sha256"], "gripper_snapshot": gripper_snapshot}
         result["snapshot_sha256"] = hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
-    (output / "collision_snapshot.json").write_text(
-        json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)+"\n", encoding="utf-8")
+    write_collision_snapshot(output, result)
     return result
 
 
@@ -468,5 +490,5 @@ def export_collision_scene(model, data, robot_metadata: dict, active_group: str,
                                *( ["运动关节几何不在 cuRobo 静态障碍内；仅逐帧 MuJoCo 接触复核，未证明连续扫掠无碰撞。"]
                                   if moving_body_names else [] ),
                                "非活动组内部显式pair逐对验证并记录，非零margin按max(geom,pair)保守膨胀；gap、活动组pair或双零mask pair仍拒绝。"])
-    (output_dir / "collision_snapshot.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_collision_snapshot(output_dir, result)
     return result

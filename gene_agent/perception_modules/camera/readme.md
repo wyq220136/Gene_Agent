@@ -27,6 +27,11 @@ PYTHONPATH= PYTHONNOUSERSITE=1 /home/ubuntu/miniconda3/envs/robotwin_full/bin/py
 
 客户端接口：`health()`、`info()`、`get_frame()`。`get_frame()` 返回 RGB、
 米制 float32 depth、帧号、时间戳、序列号和内参矩阵。
+新版服务同时提供 `start_recording(output_dir, recording_id=..., expected_serial=..., fps=15)`
+和 `stop_recording(recording_id)`。真机执行默认通过这两个接口录制 RGB MP4，
+由服务内部复用原采集流并后台编码，不占用 `get_frame()` 的响应频率。
+相机环境需要 OpenCV 及 MP4 编码支持；更新后需重启服务。输出路径须与执行端共享。
+用法和输出说明见[真机操作指南](../../../docs/user/microwave/realworld_task1_operation_guide.md#真机连续相机录像2026-12-13)。
 单物体拍一帧、反复试 prompt、重建并查看 FoundationPose 对齐的入口见 [实景单物体流程](../../../docs/user/scenes/realworld_single_object_perception.md)。
 任务采集脚本会按项目规范保存到 `rgbs/rgb_0.png`、`depths/depth_0.png` 和
 `camera/camera_parameters_0.json`；深度 PNG 使用毫米单位。相机参数中的

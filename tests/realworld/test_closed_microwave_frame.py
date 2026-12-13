@@ -24,7 +24,7 @@ def test_plane_and_up_rebuild_root_while_preserving_actual_handle_center(prepare
     expected_rotation=table_rotation@Rotation.from_euler("z",8,degrees=True).as_matrix()
     asset_normal=np.linalg.inv(alignment)[:3,:3]@observer.door.pose[:3,2]
     normal=expected_rotation@asset_normal
-    monkeypatch.setattr(observer,"correct",lambda *args:(pose.copy(),{
+    monkeypatch.setattr(observer,"measure",lambda *args:(pose.copy(),{
         "applied":True,"normal_sdk":normal.tolist(),"yaw_correction_deg":-7.}))
     actual_handle=(pose@alignment@np.asarray(assets["T_asset_handle"]))[:3,3]
     result,diagnostic=observer.reconstruct_closed(pose,tmp_path,np.eye(4),table_rotation[:,2])
@@ -41,7 +41,7 @@ def test_plane_and_up_rebuild_root_while_preserving_actual_handle_center(prepare
     updated=deepcopy(record)
     updated["closed_reference_poses_sdk"][MICROWAVE]=result.tolist()
     updated["microwave_frame_reconstruction"]=diagnostic
-    monkeypatch.setattr(module.DoorPlaneObserver,"correct",lambda *args:pytest.fail("重复修正闭门参考"))
+    monkeypatch.setattr(module.DoorPlaneObserver,"measure",lambda *args:pytest.fail("重复修正闭门参考"))
     scope=OperationPerception(updated)
     np.testing.assert_allclose(scope.reader.root,root,atol=1e-12)
     np.testing.assert_allclose(scope.anchor["T_world_scene_asset"],root,atol=1e-12)
@@ -50,7 +50,7 @@ def test_plane_and_up_rebuild_root_while_preserving_actual_handle_center(prepare
     np.testing.assert_allclose(axis,-table_rotation[:,2],atol=1e-12)
 
 
-def test_task17_angle_above_existing_fifteen_degree_limit_still_falls_back(prepared_no_knob,monkeypatch,tmp_path):
+def test_task17_initial_plane_rebuild_and_tracking_yaw_limit_are_distinct(prepared_no_knob,monkeypatch,tmp_path):
     _,record=prepared_no_knob
     alignment=np.asarray(record["assets"]["alignment"])
     observer=module.DoorPlaneObserver(record["assets"])
@@ -62,8 +62,11 @@ def test_task17_angle_above_existing_fifteen_degree_limit_still_falls_back(prepa
     (tmp_path/"camera.json").write_text("{}")
     (tmp_path/"rgb.png").touch();(tmp_path/"depth.png").touch()
     result,diagnostic=observer.reconstruct_closed(pose,tmp_path,np.eye(4),[0.,0.,1.])
-    assert not diagnostic["applied"]
-    assert diagnostic["door_plane"]["max_yaw_correction_deg"]==15.
+    assert diagnostic["applied"]
+    assert not np.allclose(result, pose)
+    result, tracking = observer.correct(pose, tmp_path, np.eye(4))
+    assert not tracking["applied"]
+    assert tracking["max_yaw_correction_deg"] == 15.
     assert abs(diagnostic["door_plane"]["yaw_correction_deg"])==pytest.approx(15.926160484612913,abs=.001)
     np.testing.assert_array_equal(result,pose)
 
@@ -73,7 +76,7 @@ def test_auxiliary_reconstruction_error_retains_pose_without_new_exit(prepared_n
     observer=module.DoorPlaneObserver(record["assets"])
     pose=np.asarray(record["closed_reference_poses_sdk"][MICROWAVE])
     def broken(*args):raise RuntimeError("auxiliary fit unavailable")
-    monkeypatch.setattr(observer,"correct",broken)
+    monkeypatch.setattr(observer,"measure",broken)
     result,diagnostic=observer.reconstruct_closed(pose,tmp_path,np.eye(4),[0.,0.,1.])
     np.testing.assert_array_equal(result,pose)
     assert not diagnostic["applied"]
@@ -87,6 +90,6 @@ def test_saved_prepare_result_does_not_repeat_reference_rgbd_processing(prepared
     record["microwave_frame_reconstruction"]={
         "applied":applied,"door_plane":{"applied":applied,"normal_sdk":[0.,-1.,0.]}}
     monkeypatch.setattr(module.DoorPlaneObserver,"reference_capture",lambda *args:pytest.fail("重复读取参考RGB-D"))
-    monkeypatch.setattr(module.DoorPlaneObserver,"correct",lambda *args:pytest.fail("重复参考拟合"))
+    monkeypatch.setattr(module.DoorPlaneObserver,"measure",lambda *args:pytest.fail("重复参考拟合"))
     scope=OperationPerception(record)
     assert scope.reference_plane["applied"] is applied

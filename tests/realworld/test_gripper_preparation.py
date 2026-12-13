@@ -80,7 +80,7 @@ def test_entry_prepares_before_left_connection_and_observer(tmp_path, monkeypatc
     monkeypatch.setattr('gene_agent.realworld.microwave.scene.make_live_microwave_observer', observer)
     with pytest.raises(ObserverReached):
         cli.run_site(config, subtask=subtask, output_dir=tmp_path/'run', execute=execute,
-                     prepare_held_bowl=prepare_held)
+                     prepare_held_bowl=prepare_held, record_video=False)
     if execute:
         assert events == ['connect_right', 'command800', 'connect_left', 'observer']
     else:
@@ -103,8 +103,8 @@ def test_entry_failure_never_reaches_other_devices_or_observer(tmp_path, monkeyp
     monkeypatch.setattr('gene_agent.realworld.microwave.scene.make_live_microwave_observer',
                         lambda **kw: pytest.fail('must not construct observer'))
     with pytest.raises(RuntimeError, match='SDK17'):
-        cli.run_site(config, subtask='pick_bowl', output_dir=tmp_path/'run', execute=True)
+        cli.run_site(config, subtask='pick_bowl', output_dir=tmp_path/'run', execute=True,
+                     record_video=False)
     assert events == ['right']
     report = json.loads((tmp_path/'run/entry_result.json').read_text())
     assert report['failure']['code'] == 'right_gripper_preparation_failed'
-

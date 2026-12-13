@@ -15,10 +15,15 @@ from .plan_only import plan_microwave_task1
 
 
 def plan_frozen_perception(perception, output_dir, *, include_knob=False,
-                           on_preview_ready=None, placement_world=None):
-    source, setup = load_perception_setup(perception)
+                           on_preview_ready=None, placement_world=None, loaded_setup=None):
+    if loaded_setup is None:
+        source, setup = load_perception_setup(perception)
+    else:
+        source, setup = Path(perception), loaded_setup
     output = Path(output_dir).resolve()
-    output.mkdir(parents=True, exist_ok=False)
+    if output.exists() and any(output.iterdir()):
+        raise ValueError("本次输出目录已有内容，不能覆盖已有纯视觉规划记录")
+    output.mkdir(parents=True, exist_ok=True)
     # 与真机启动共用参考修正、柜体锚点和闭门状态，不能直接拿注册 pose
     # 绕过 OperationPerception，也不能在显示端另拟合一套柜体姿态。
     initial = OperationPerception(setup, include_knob=include_knob)

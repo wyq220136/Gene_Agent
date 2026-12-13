@@ -1,11 +1,11 @@
 """所有现场任务执行前的显式右夹爪初始化；不依赖起点开口读取。"""
 from __future__ import annotations
 
-import json
 import math
 from pathlib import Path
 
 from gene_agent.realworld.gripper_state import invalidate_endpoint
+from gene_agent.realworld.reporting import save_optional_json
 
 
 def prepare_right_gripper(gripper, *, output_dir):
@@ -19,14 +19,13 @@ def prepare_right_gripper(gripper, *, output_dir):
         raise ValueError('夹爪最大开口配置无效')
     target = maximum * .8
     path = Path(output_dir) / 'right_gripper_preparation.json'
-    path.parent.mkdir(parents=True, exist_ok=True)
     report = dict(status='command_pending', target_sdk_position=800,
                   target_width_m=target, group='right', readings=[],
                   endpoint_verified=False, feedback_method="disabled",
                   measured_end_width_m=None)
 
     def save():
-        path.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str) + '\n', encoding='utf-8')
+        save_optional_json(path, report, default=str)
 
     save()
     try:

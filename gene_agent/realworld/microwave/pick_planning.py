@@ -7,6 +7,7 @@ from .prediction import is_prediction, predicted_report, reject_assumption_on_li
 from gene_agent.motion.configuration import CollisionMode, resolve_collision_mode
 
 import hashlib
+from gene_agent.realworld.reporting import save_optional_json
 import json
 import math
 import time
@@ -307,9 +308,7 @@ def plan_observed_bowl_grasp_stages(
     except Exception as error:
         evidence["failure"] = {"type": type(error).__name__, "message": str(error)}
         write_candidate_inventory(output, case.candidates, candidate_order=candidate_order, error=evidence["failure"])
-        evidence_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2,
-                                             allow_nan=False) + "\n",
-                                 encoding="utf-8")
+        save_optional_json(evidence_path, evidence, allow_nan=False)
         raise
     finally:
         if downstream_pool is not None:
@@ -400,9 +399,10 @@ def plan_observed_bowl_grasp_stages(
         if planned_prefix and not accepted:
             raise RuntimeError("已选抓取缺少完整 insert 前瞻，停止执行")
         if accepted:
-            report["insert_lookahead_ref"] = accepted[-1]["insert_lookahead_ref"]
-    (output / "planning_work_summary.json").write_text(
-        json.dumps(report["planning_work_summary"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            for key in ("insert_lookahead", "insert_lookahead_ref"):
+                if key in accepted[-1]:
+                    report[key] = accepted[-1][key]
+    save_optional_json(output / "planning_work_summary.json", report["planning_work_summary"])
     write_selection_report(output / "selection.json", report)
     return report
 
@@ -628,10 +628,7 @@ def plan_observed_bowl_motion_stage(
         "claim": "当前观测对应的单阶段轨迹；复用保留原规划起点，发令前核对实测关节；未执行机器人运动",
         "stage": stage.to_dict(),
     }
-    (output / "stage.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
+    save_optional_json(output / "stage.json", report, allow_nan=False)
     return {**report, "stage": stage}
 
 
@@ -698,14 +695,14 @@ def plan_observed_bowl_lift(
     old_result = motion_result_from_dict(actual_row["result"])
     if not old_result.success or old_result.trajectory is None or old_request.operation.value != "linear_tcp":
         raise ValueError("已执行 approach 的原始直线规划事实不完整")
-    if selection_report.get("insert_lookahead_ref"):
-        from .insert_lookahead import retained_stage, validate_retained_stage
-        bundle = json.loads(Path(selection_report["insert_lookahead_ref"]).read_text())
+    if "insert_lookahead" in selection_report or selection_report.get("insert_lookahead_ref"):
+        from .insert_lookahead import retained_stage, validate_retained_stage, selected_insert_plan
+        bundle = selected_insert_plan(selection_report)
         lift = retained_stage(bundle["lift_stage"])
         validate_retained_stage(collision_scene, lift)
         report = {"success": True, "lift_stage": lift.to_dict(),
             "attached_collision_snapshot_sha256": lift.request.scene.snapshot_sha256,
-            "insert_lookahead_ref": selection_report["insert_lookahead_ref"],
+            "insert_lookahead_ref": selection_report.get("insert_lookahead_ref"),
             "trajectory_reused": True, "planning_wall_s": 0.}
         from .strategy_planning import write_report
         write_report(Path(output_dir) / "lift_plan.json", report)
@@ -768,10 +765,7 @@ def plan_observed_bowl_lift(
         "lift_stage": lift.to_dict(),
     }
     output.mkdir(parents=True, exist_ok=True)
-    (output / "lift_plan.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
+    save_optional_json(output / "lift_plan.json", report, allow_nan=False)
     return {**report, "lift_stage": lift}
 
 

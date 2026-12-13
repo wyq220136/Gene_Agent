@@ -14,6 +14,9 @@ from gene_agent.realworld.scene_drift import SceneDriftLimits
 from .perception_setup import ROOT, BOWL, MICROWAVE, KNOB, load_perception_setup, sha256
 
 
+DEFAULT_SPEED_SCALE = 0.6
+
+
 def _positive(value, name):
     value = float(value)
     if not math.isfinite(value) or value <= 0:
@@ -63,7 +66,7 @@ def planning_options(setup, source, *, include_knob=False):
 
 
 def runtime_configuration(*, perception: str | Path, left_ip: str, right_ip: str,
-                          left_port=8080, right_port=8080, max_age_s=5., speed_scale=.2,
+                          left_port=8080, right_port=8080, max_age_s=5., speed_scale=DEFAULT_SPEED_SCALE,
                           gripper_config=None, no_knob=True) -> dict:
     """默认值属于设备适配层；操作 profile 和阶段算法保持原样。"""
     source, setup = load_perception_setup(perception)

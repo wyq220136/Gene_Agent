@@ -204,9 +204,11 @@ def run_observed_bowl_grasp(
             insert_lookahead_options=insert_lookahead_options,
         )
         report["selection_ref"] = selection.get("selection_ref", str(output / "selection/selection.json"))
+        report["selection"] = selection
         report["selected_candidate_id"] = selection.get("selected_candidate_id")
-        if selection.get("insert_lookahead_ref"):
-            report["insert_lookahead_ref"] = selection["insert_lookahead_ref"]
+        for key in ("insert_lookahead", "insert_lookahead_ref"):
+            if key in selection:
+                report[key] = selection[key]
         if not selection.get("grasp_prefix_planned"):
             report.update(status="failed", first_failure=_grasp_selection_failure(selection))
             return save()
@@ -421,8 +423,9 @@ def run_observed_bowl_pick(
             insert_lookahead_options=insert_lookahead_options,
         )
         report["grasp"] = grasp
-        if grasp.get("insert_lookahead_ref"):
-            report["insert_lookahead_ref"] = grasp["insert_lookahead_ref"]
+        for key in ("insert_lookahead", "insert_lookahead_ref"):
+            if key in grasp:
+                report[key] = grasp[key]
         report["grasp_result_ref"] = str(output / "grasp/grasp_result.json")
         if not grasp.get("grasp_success"):
             report.update(status=grasp.get("status", "failed"),
@@ -450,7 +453,7 @@ def run_observed_bowl_pick(
                 observed = _operation_state(scene)
                 source = scene["provenance"]
                 report["post_grasp_scene_snapshot_sha256"] = scene["snapshot"]["snapshot_sha256"]
-                selection = json.loads(Path(grasp["selection_ref"]).read_text(encoding="utf-8"))
+                selection = grasp["selection"]
                 attachment = prepare_observed_bowl_attachment(
                     scene, grasp, output_dir=output / "attachment",
                 )
@@ -463,8 +466,14 @@ def run_observed_bowl_pick(
                     scene, selection, grasp, attachment,
                     planner_pool=planner_pool, output_dir=output / "lift",
                 )
-                report["lift_plan_ref"] = str(output / "lift/lift_plan.json")
                 report["lift_plan"] = {**lift, "lift_stage": lift["lift_stage"].to_dict()}
+                path = output / "lift/lift_plan.json"
+                if lift.get("macro_plan_reused"):
+                    # 审批缓存跳过规划函数，执行目录按实际复用的轨迹补存归档。
+                    from gene_agent.realworld.reporting import save_optional_json
+                    save_optional_json(path, report["lift_plan"])
+                if path.is_file():
+                    report["lift_plan_ref"] = str(path)
                 if not lift["success"]:
                     report.update(status="failed", first_failure={
                         "code": "lift_planning_failed",

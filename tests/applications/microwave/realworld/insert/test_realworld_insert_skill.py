@@ -9,6 +9,13 @@ from gene_agent.realworld.microwave import insert as module
 from gene_agent.tasks.checks import CheckResult
 
 
+def _planned(name):
+    # 当前前缀一次返回各段的正式请求，各段按自己的碰撞快照执行。
+    request = SimpleNamespace(scene=SimpleNamespace(snapshot_sha256=f"planned-{name}"))
+    return SimpleNamespace(name=name, request=request, details={},
+                           to_dict=lambda: {"name": name, "status": "planned"})
+
+
 def _scene(frame, q, width):
     return {
         "snapshot": {"snapshot_sha256": f"scene-{frame}", "active_group": "right"},
@@ -62,7 +69,8 @@ def _settings(tmp_path, scenes, runtime, *, execute, check_hold=None):
 def _fake_planners(monkeypatch, calls):
     def prefix(scene, pick, *, output_dir, current_hold_check, **kwargs):
         assert scene["snapshot"]["snapshot_sha256"] == "scene-1"
-        assert current_hold_check is None
+        if current_hold_check is not None:
+            assert current_hold_check['evidence']['collision_snapshot_sha256'] == 'scene-1'
         calls.append("plan_preplace")
         return {"success": True, "targets": {
                     "source_frame_number": 1,
@@ -74,14 +82,10 @@ def _fake_planners(monkeypatch, calls):
                                            "retreat_2": np.eye(4).tolist()},
                 },
                 "attached_collision_snapshot_sha256": "attached-pre",
-                "preplace_stage": SimpleNamespace(name="preplace", to_dict=lambda: {"name": "preplace"})}
+                "preplace_stage": _planned("preplace"), "insert_stage": _planned("insert")}
 
-    def linear(scene, targets, pick, *, hold_check, output_dir, **kwargs):
-        assert scene["snapshot"]["snapshot_sha256"] == "scene-2"
-        assert hold_check["status"] == "pass"
-        calls.append("plan_insert")
-        return {"success": True, "stage_collision_snapshot_sha256": "self-insert",
-                "stage": SimpleNamespace(name="insert", to_dict=lambda: {"name": "insert"})}
+    def linear(*args, **kwargs):
+        pytest.fail("已筛选 insert 不应再次规划")
 
     def retreat(scene, targets, release, *, stage_name, output_dir, **kwargs):
         assert release["release_success"] is True
@@ -111,11 +115,12 @@ def test_insert_executes_original_stage_order_from_fresh_measurements(
         _scene(3, (.5, .6), .007),
         _scene(4, (.5, .6), .08),
         _scene(5, (.5, .6), .08),
-        _scene(6, (.7, .8), .08),
-        _scene(7, (.9, 1.), .08),
+        _scene(6, (.6, .7), .08),
+        _scene(7, (.7, .8), .08),
+        _scene(8, (.9, 1.), .08),
     ]
     expected_end = {"preplace": (.3, .4), "insert": (.5, .6),
-                    "retreat_1": (.7, .8), "retreat_2": (.9, 1.)}
+                    "retreat_lift": (.6, .7), "retreat_1": (.7, .8), "retreat_2": (.9, 1.)}
 
     class Runtime:
         def run_motion_stage(self, stage, *, execute):
@@ -143,7 +148,8 @@ def test_insert_executes_original_stage_order_from_fresh_measurements(
     )
     if place_evidence_frame is not None:
         settings["check_place"] = lambda _scene: CheckResult(
-            "pass", "vision", {"source_frame_number": place_evidence_frame},
+            "pass", "vision", {"source_frame_number": place_evidence_frame,
+                               "collision_snapshot_sha256": f"scene-{place_evidence_frame}"},
             "旧画面显示 Bowl 在炉内",
         )
     report = module.run_observed_bowl_insert(**settings)
@@ -152,14 +158,15 @@ def test_insert_executes_original_stage_order_from_fresh_measurements(
     if not expected_success:
         assert "现场检查证据与当前观测帧不一致" in report["first_failure"]["message"]
     assert calls == [
-        "plan_preplace", "execute_preplace", "plan_insert", "execute_insert",
-        "release", ("settle", .5), "plan_retreat_1", "execute_retreat_1",
+        "plan_preplace", "execute_preplace", "execute_insert",
+        "release", ("settle", .5), "plan_retreat_lift", "execute_retreat_lift",
+        "plan_retreat_1", "execute_retreat_1",
         "plan_retreat_2", "execute_retreat_2",
     ]
     assert scenes == []
     if expected_success:
         assert report["postcondition"]["status"] == "pass"
-        assert report["postcondition"]["evidence"]["source_frame_number"] == 7
+        assert report["postcondition"]["evidence"]["source_frame_number"] == 8
     assert (tmp_path / "insert/insert_result.json").is_file()
 
 
@@ -221,8 +228,9 @@ def test_insert_stops_when_hold_is_unknown_after_preplace(tmp_path, monkeypatch)
 
     report = module.run_observed_bowl_insert(
         **_settings(tmp_path, scenes, lambda _hash: Runtime(), execute=True,
-                    check_hold=lambda _scene: CheckResult(
-                        "unknown", "vision", {}, "无法确认仍持碗"))
+                    check_hold=lambda scene: (CheckResult("pass", "manual_terminal", {"answer": "y"})
+                        if scene["provenance"]["source_frame_number"] == 1 else
+                        CheckResult("unknown", "vision", {}, "无法确认仍持碗")))
     )
     assert report["insert_success"] is False
     assert report["status"] == "unknown"
@@ -255,7 +263,7 @@ def test_manual_prepared_bowl_uses_same_insert_subtask_without_fake_pick(tmp_pat
     assert "initial_hold_check" not in report
 
 
-def test_insert_rejects_stale_observation_after_release(tmp_path, monkeypatch):
+def test_insert_rejects_unconfirmed_release_on_repeated_observation(tmp_path, monkeypatch):
     calls = []
     _fake_planners(monkeypatch, calls)
     scenes = [_scene(1, (.1, .2), .007), _scene(2, (.3, .4), .007),
@@ -275,13 +283,13 @@ def test_insert_rejects_stale_observation_after_release(tmp_path, monkeypatch):
                     "measured_joint_start": {"joint_names": ["j1", "j2"],
                                              "positions_rad": [.5, .6]}}
 
-    report = module.run_observed_bowl_insert(
-        **_settings(tmp_path, scenes, lambda _hash: Runtime(), execute=True,
-                    check_hold=lambda _scene: CheckResult(
-                        "pass", "manual_terminal", {"answer": "y"})),
-    )
-    assert report["status"] == "failed"
-    assert report["first_failure"]["code"] == "observed_state_discontinuity"
+    settings = _settings(tmp_path, scenes, lambda _hash: Runtime(), execute=True,
+                         check_hold=lambda scene: CheckResult("pass", "manual_terminal", {"answer": "y"}))
+    settings["check_release"] = lambda scene: CheckResult("unknown", "vision", {}, "未能确认松爪")
+    report = module.run_observed_bowl_insert(**settings)
+    assert report["status"] == "unknown"
+    assert report["first_failure"]["code"] == "release_not_confirmed"
+    assert "plan_retreat_lift" not in calls
     assert "plan_retreat_1" not in calls
 
 
@@ -341,7 +349,7 @@ def test_stale_release_check_cannot_enable_detached_retreat(tmp_path, monkeypatc
                          execute=True, check_hold=lambda scene: CheckResult(
                              'pass', 'manual_terminal', {'answer': 'yes'}))
     settings['check_release'] = lambda scene: CheckResult(
-        'pass', 'vision', {'source_frame_number': 1}, '旧图像显示 Bowl 离爪')
+        'pass', 'vision', {'source_frame_number': 1, 'collision_snapshot_sha256': 'scene-1'}, '旧图像显示 Bowl 离爪')
     report = module.run_observed_bowl_insert(**settings)
     assert not report['insert_success']
     assert '现场检查证据与当前观测帧不一致' in report['first_failure']['message']

@@ -19,9 +19,11 @@ from test_microwave_plan_only import observed_scene, stage_for
 
 
 @pytest.mark.parametrize("lift_failures,insert_passed", [
-    ((), (1,)), ((0,), (1,)), ((1,), (0, 2)), ((0, 1, 2), ()), ((), ()),
+    ((), (1,)), ((0,), (1,)), ((1,), (0, 2)), ((), (2,)),
+    ((0, 1), (2,)), ((0, 1, 2), ()), ((), ()),
+    ((), None), ((0,), None),
 ])
-def test_lift_collection_is_complete_before_insert_screening(
+def test_lift_search_stops_at_first_complete_branch(
         observed_scene, tmp_path, monkeypatch, lift_failures, insert_passed):
     from gene_agent.realworld.microwave.pick_planning import _observed_case
     from gene_agent.tasks.policies.microwave_task.planning import bowl_lift_screen as screen
@@ -57,7 +59,8 @@ def test_lift_collection_is_complete_before_insert_screening(
     def check(*args):
         index = calls.index(args[1])
         saved_lifts = json.loads((tmp_path / "lift/lift_screen.json").read_text())
-        assert saved_lifts["passed_indices"] == [i for i in range(3) if i not in lift_failures]
+        assert saved_lifts["passed_indices"] == [i for i in range(index + 1) if i not in lift_failures]
+        assert len(saved_lifts["attempts"]) == index + 1
         assert saved_lifts["attempts"][index]["result"] == results[index].to_dict()
         events.append(("insert", index))
         # insert 必须消费这一条 lift 的原请求、原轨迹及其各自终点。
@@ -68,23 +71,40 @@ def test_lift_collection_is_complete_before_insert_screening(
                 "insert_lookahead_ref": f"accepted_{index}.json"}
     report = screen.screen_bowl_lift(case, SimpleNamespace(candidate_id="b", closing_width_m=.007),
         approach, fk=lambda _: world.tcp(), distance_m=.1, base_position_world=[0, 0, 0],
-        attachment_profile={"sphere_centers_object_m": [[0, 0, 0]], "sphere_radius_m": .01},
-        pool=pool, seed=123, output=tmp_path / "lift", downstream_check=check)
-    lift_passed = [i for i in range(3) if i not in lift_failures]
-    assert events == [("lift", i) for i in range(3)] + [("insert", i) for i in lift_passed]
-    assert len(calls) == 3
-    assert len(downstream) == len(lift_passed)
-    assert report["success"] is bool(insert_passed)
-    selected = insert_passed[0] if insert_passed else None
+        attachment_profile=json.loads((Path(__file__).resolve().parents[2] /
+            "data/task_1/skills/skill_profiles.json").read_text(encoding="utf-8"))["pick_bowl_attachment_proxy"],
+        pool=pool, seed=123, output=tmp_path / "lift",
+        downstream_check=check if insert_passed is not None else None)
+    passing = [i for i in range(3) if i not in lift_failures
+               and (insert_passed is None or i in insert_passed)]
+    selected = passing[0] if passing else None
+    checked_count = selected + 1 if selected is not None else 3
+    lift_passed = [i for i in range(checked_count) if i not in lift_failures]
+    expected_events = []
+    for i in range(checked_count):
+        expected_events.append(("lift", i))
+        if insert_passed is not None and i in lift_passed:
+            expected_events.append(("insert", i))
+    assert events == expected_events
+    assert len(calls) == report["candidates_checked"] == checked_count
+    assert len(downstream) == (len(lift_passed) if insert_passed is not None else 0)
+    assert report["success"] is (selected is not None)
     assert report["selected_index"] == selected
     evidence = json.loads(Path(report["evidence_ref"]).read_text())
     assert evidence["lift_passed_indices"] == lift_passed
-    assert evidence["insert_passed_indices"] == list(insert_passed)
-    assert len(evidence["attempts"]) == 3
-    assert report["execution_must_reobserve_and_replan"] is False
+    if insert_passed is not None:
+        assert evidence["insert_passed_indices"] == ([selected] if selected is not None else [])
+    else:
+        assert "insert_passed_indices" not in evidence
+    assert len(evidence["attempts"]) == checked_count
+    saved_lifts = json.loads((tmp_path / "lift/lift_screen.json").read_text())
+    assert saved_lifts["passed_indices"] == lift_passed
+    assert saved_lifts["attempts"] == evidence["attempts"]
+    assert report["execution_must_reobserve_and_replan"] is (insert_passed is None)
     if selected is not None:
         assert report["selected_lift"]["result"] == results[selected].to_dict()
-        assert report["selected_lift"]["downstream"]["insert_lookahead_ref"] == f"accepted_{selected}.json"
+        if insert_passed is not None:
+            assert report["selected_lift"]["downstream"]["insert_lookahead_ref"] == f"accepted_{selected}.json"
     else:
         assert report["selected_lift"] is None
 
@@ -116,6 +136,51 @@ def test_downstream_failure_uses_existing_pregrasp_then_grasp_backtracking():
     assert len(checked) > 2
     assert checked[:-1] == ["a"] * (len(checked)-1)
     assert checked[-1] == "b"
+
+
+def test_pick_reused_lift_writes_execution_record_without_selection_file(observed_scene, tmp_path, monkeypatch):
+    from gene_agent.realworld.microwave import pick
+    world = PlanOnlyWorld(observed_scene, tmp_path / "world", max_start_error_rad=.02)
+    scene = world.scene()
+    stage = replace(stage_for(world, offset=0.), name="lift")
+    selection = {"selected_candidate_id": "b"}
+    def grasp(**kwargs):
+        return {"grasp_success": True, "selection": selection,
+                "selection_ref": str(tmp_path/"not_written.json"),
+                "stages": [{"observed_after": {"source_frame_number": 1}}]}
+    def lift(current, selected, *args, **kwargs):
+        assert selected is selection
+        return {"macro_plan_reused": True, "success": True, "lift_stage": stage,
+                "attached_collision_snapshot_sha256": stage.request.scene.snapshot_sha256}
+    def flow(report, *, perform, **kwargs):
+        assert perform("establish_hold")["success"]
+        perform("lift")
+        return SimpleNamespace(success=False)
+    monkeypatch.setattr(pick, "run_observed_bowl_grasp", grasp)
+    monkeypatch.setattr(pick, "_run_observed_pick_flow", flow)
+    monkeypatch.setattr(pick, "prepare_observed_bowl_attachment", lambda *a, **kw: {
+        "snapshot": scene["snapshot"]})
+    monkeypatch.setattr(pick, "plan_observed_bowl_lift", lift)
+    runtime = SimpleNamespace(run_motion_stage=lambda stage, execute: {"success": not execute})
+    report = pick.run_observed_bowl_pick(observe_collision_scene=lambda: scene,
+        make_runtime=lambda _: runtime, planner_pool=object(), output_dir=tmp_path/"execution",
+        execute=False, max_bowl_translation_m=.02, max_bowl_rotation_rad=.3,
+        max_start_error_rad=.02, max_gripper_width_error_m=.005)
+    assert report["status"] == "validated_prefix", report.get("first_failure")
+    path = Path(report["lift_plan_ref"])
+    assert path == tmp_path/"execution/lift/lift_plan.json"
+    assert json.loads(path.read_text())["lift_stage"]["result"]["trajectory"] == stage.result.trajectory.to_dict()
+
+
+def test_snapshot_binding_fails_closed_on_missing_or_mismatched_source(tmp_path):
+    path = tmp_path/"collision_snapshot.json"
+    stage = {"name": "retreat_lift", "request": {"scene": {"snapshot_sha256": "selected"}}, "details": {}}
+    with pytest.raises(FileNotFoundError):
+        look.bind_snapshot_refs(path, [stage])
+    path.write_text(json.dumps({"snapshot_sha256": "another_candidate"}))
+    with pytest.raises(ValueError, match="retreat_lift"):
+        look.bind_snapshot_refs(path, [stage])
+    assert not stage["details"]
 
 
 def test_rejected_candidate_does_not_overwrite_macro_cache():
@@ -240,8 +305,9 @@ def test_accepted_bundle_keeps_all_original_trajectories_and_reuses_prefix(
             output=tmp_path / "bad", insert_depth_offset_m=.03, retreat_rotation_local_deg=(0., 0., 0.))
 
 
+@pytest.mark.parametrize("archive", [True, False])
 def test_full_screen_handoff_replays_every_stage_without_solver(
-        observed_scene, tmp_path, monkeypatch):
+        observed_scene, tmp_path, monkeypatch, archive):
     from gene_agent.motion.model import JointState, MotionRequest, PlanningSceneRef, PoseTarget
     from gene_agent.realworld.microwave import insert_planning as ins, strategy_planning as strategy
     from gene_agent.realworld.microwave.pick_planning import _observed_case
@@ -253,6 +319,18 @@ def test_full_screen_handoff_replays_every_stage_without_solver(
     lift_path = tmp_path / "screen/collision/collision_snapshot.json"
     lift_path.parent.mkdir(parents=True)
     lift_path.write_text(json.dumps(scene["snapshot"]))
+    # 同级旧分支中断留下的损坏文件不能影响选中分支。
+    stale = tmp_path / "screen/other/insert/collision_snapshot.json"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("{")
+    if not archive:
+        monkeypatch.setattr(look, "save_optional_json", lambda *a, **kw: None)
+        original_read = Path.read_text
+        def read(path, *args, **kwargs):
+            if path.name == "collision_snapshot.json":
+                pytest.fail("本轮筛选和运动回放不能回读快照归档")
+            return original_read(path, *args, **kwargs)
+        monkeypatch.setattr(Path, "read_text", read)
     calls = []
     def fake_plan(scene, name, target, **kwargs):
         calls.append(name)
@@ -266,6 +344,7 @@ def test_full_screen_handoff_replays_every_stage_without_solver(
                                                         (start.positions_rad, start.positions_rad)))
         return {"success": True, "stage": SkillStage(name, "planned", request.target, request, result)}
     monkeypatch.setattr(strategy, "plan_stage", fake_plan)
+    monkeypatch.setattr(strategy, "check_release_start", lambda *a, **kw: {"valid": True})
     options = {"microwave_frame_alignment": {"accepted_for_planning": True,
         "source": "fixture", "T_scene_asset_profile": np.eye(4).tolist()}}
     check = look.make_insert_check(scene, case, options, object())
@@ -274,7 +353,24 @@ def test_full_screen_handoff_replays_every_stage_without_solver(
     assert accepted["success"]
     original_calls = list(calls)
     monkeypatch.setattr(strategy, "plan_stage", lambda *a, **k: pytest.fail("二次规划"))
-    bundle = json.loads(Path(accepted["insert_lookahead_ref"]).read_text())
+    ref = Path(accepted["insert_lookahead_ref"])
+    assert ref.is_file() == archive
+    if archive:
+        # 仅保留路径，覆盖跨进程读取历史归档。
+        accepted.pop("insert_lookahead")
+    else:
+        accepted.pop("insert_lookahead_ref")
+    bundle = look.selected_insert_plan(accepted)
+    targets = bundle["prefix"]["targets"]
+    idx = targets["selected_candidate_index"]
+    folder = ref.parent / "insert/sequence_screen" / f"candidate_{idx:03d}" / "release_clearance"
+    assert json.loads((folder/"start_check.json").read_text())["valid"]
+    assert json.loads((ref.parent/"insert/insert_plan.json").read_text())["success"]
+    assert Path(bundle["lift_stage"]["details"]["screened_collision_snapshot_ref"]) == lift_path
+    for row in targets["screened_retreat_stages"].values():
+        assert Path(row["details"]["screened_collision_snapshot_ref"]) == folder / "collision_snapshot.json"
+    for row in targets["screened_held_stages"].values():
+        assert Path(row["details"]["screened_collision_snapshot_ref"]) == ref.parent / "insert/attachment/collision/collision_snapshot.json"
     lift = look.retained_stage(bundle["lift_stage"])
     look.validate_retained_stage(world.scene(), lift)
     world.motion("lift", lift)

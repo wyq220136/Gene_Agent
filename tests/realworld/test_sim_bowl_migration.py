@@ -266,6 +266,7 @@ def test_insert_release_fk_uses_dispatched_last_sample(scene, tmp_path, monkeypa
         return {"success":True, "rows":[], "stages":{
             name: SimpleNamespace(result=result, details={}) for name,_ in sequence}}
     monkeypatch.setattr(strategy_planning, "plan_sequence", plan)
+    monkeypatch.setattr(strategy_planning, "check_release_start", lambda *a, **kw: {"valid": True})
     monkeypatch.setattr(strategy_planning, "raise_retreat_for_released_pad_clearance", lambda *a, **kw: (
         {**family["targets"], "retreat_lift":np.eye(4)}, {}))
     outcome = strategy_planning.screen_insert(scene, {**scene,"spheres_tool_m":[]}, [family],

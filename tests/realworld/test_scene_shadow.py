@@ -464,7 +464,8 @@ def test_confirmed_bowl_grasp_transfers_world_obstacle_to_tool_spheres(tmp_path)
     assert "bowl" in snapshot["transferred_objects"]
     world = np.asarray(result["spheres_world_m"])
     tool = np.asarray(result["spheres_tool_m"])
-    assert world.shape == tool.shape == (5, 4)
+    assert world.shape == tool.shape == (209, 4)
+    assert result["proxy_stage"] == "lift"
     T_world_tool = np.asarray(result["T_world_tool"])
     np.testing.assert_allclose(
         (T_world_tool[:3, :3] @ tool[:, :3].T).T + T_world_tool[:3, 3],

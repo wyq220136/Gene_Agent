@@ -62,8 +62,8 @@ def _options(tmp_path, observe, make_runtime, *, execute):
 
 @pytest.mark.parametrize('skill,target_deg,actual_deg,expected_success',[
     ('handle_pull',25.,32.0011337809,True),
-    ('push_open',90.,97.,False),('push_close',0.,7.,False)])
-def test_only_handle_completion_uses_measured_handoff_instead_of_nominal_angle(
+    ('push_open',90.,97.,True),('push_close',0.,7.,False)])
+def test_opening_uses_measured_handoff_while_closing_checks_angle(
         tmp_path,monkeypatch,skill,target_deg,actual_deg,expected_success):
     target=np.deg2rad(target_deg);actual=np.deg2rad(actual_deg)
     phase=DoorPhase(f'{skill}/08_release',skill,'release',np.eye(4),target,.08,'gripper','avoid_door')
@@ -85,6 +85,8 @@ def test_only_handle_completion_uses_measured_handoff_instead_of_nominal_angle(
         assert report['postcondition']['evidence']['nominal_pull_target_rad']==target
         assert report['postcondition']['evidence']['completion_semantics']=='measured_angle_handoff'
         assert door_skill.has_realworld_success_evidence(report['postcondition'])
+    elif skill == 'push_open':
+        assert report['door_angle_handoff']['actual_rad'] == actual
     else:assert report['first_failure']['code']=='door_postcondition_failed'
 
 

@@ -424,11 +424,10 @@ def run_experiment(
         if not contact["success"] and not active_weld:
             raise ValueError("lift不能建立附着代理：当前没有有效双侧指垫接触或已验证仿真固定")
         object_pose = np.asarray(runtime.query(object_names=("bowl",))["objects"]["bowl"]["T_world_object"])
-        local = np.asarray(attachment_profile["sphere_centers_object_m"], dtype=float)
-        centers = (object_pose[:3, :3] @ local.T).T + object_pose[:3, 3]
-        radius = float(attachment_profile["sphere_radius_m"])
-        spheres = np.column_stack((centers, np.full(len(centers), radius))).tolist()
-        return {"object_instance_id": "bowl", "spheres_world_m": spheres,
+        from gene_agent.tasks.policies.microwave_task.planning.bowl_proxy import bowl_attachment_spheres
+        spheres = bowl_attachment_spheres(runtime.model, attachment_profile, stage="lift")
+        spheres[:, :3] = spheres[:, :3] @ object_pose[:3, :3].T + object_pose[:3, 3]
+        return {"object_instance_id": "bowl", "spheres_world_m": spheres.tolist(),
                 "physical_hold_evidence": (
                     {"mode": "simulation_privileged_weld",
                      "activation_contact": active_weld[0]["activation_contact"]}

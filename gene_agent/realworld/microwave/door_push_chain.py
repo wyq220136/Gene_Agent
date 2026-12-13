@@ -1,10 +1,10 @@
 """推门宏一次规划、原路径拼接与单次执行；不生成未经规划的连接动作。"""
 from dataclasses import replace
 from pathlib import Path
-import json
 import numpy as np
 from gene_agent.motion.model import JointTrajectory, MotionOperation
 from gene_agent.skills.runtime.planning import SkillStage
+from gene_agent.realworld.reporting import save_optional_json
 from .door_planning import load_planned_door_skill_stage
 
 
@@ -92,11 +92,13 @@ def prepare_push_chain(scene, targets, start_index, *, planner_pool, output_dir,
         planned=macro['plans'].get(phase.phase_id)
         if planned is None or not planned.get('success'):
             raise ValueError('连续推门缺少成功规划：'+phase.phase_id)
-        phases.append(phase);stages.append(load_planned_door_skill_stage(planned['skill_stage_ref']))
+        phases.append(phase);stages.append(load_planned_door_skill_stage(
+            planned.get('skill_stage', planned.get('skill_stage_ref'))))
         if checkpoint is not None and phase.phase_id == checkpoint.phase_id:
             break
     combined=combine_push_stages(stages)
     if targets.get('resolved_config',{}).get('push_open_checkpoint_deg') is not None:
         combined=replace(combined,name=f"push_open/continuous_push_to_{np.rad2deg(phases[-1].door_angle_rad):g}")
-    path=output/'continuous_push_stage.json';path.write_text(json.dumps(combined.to_dict(),ensure_ascii=False,indent=2),encoding='utf-8')
+    path=output/'continuous_push_stage.json'
+    save_optional_json(path, combined.to_dict())
     return {**macro,'chain_phases':phases,'continuous_stage_ref':str(path)},combined

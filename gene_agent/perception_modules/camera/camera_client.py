@@ -34,13 +34,17 @@ class CameraClient:
         self.socket.close()
         self._connect()
 
-    def _request_json(self, command: str) -> dict:
+    def _request_json(self, command: str, **fields) -> dict:
         try:
-            self.socket.send_json({"command": command})
+            self.socket.send_json({"command": command, **fields})
             result = self.socket.recv_json()
         except self._zmq.Again as exc:
             self._reset_socket()
             raise TimeoutError(f"camera server 请求超时: {command}") from exc
+        except BaseException:
+            # 请求在等待响应时被 Ctrl+C 打断，仍允许同一客户端发送录像停止请求。
+            self._reset_socket()
+            raise
         if not result.get("ok"):
             raise RuntimeError(result.get("error", "camera server 请求失败"))
         return result
@@ -50,6 +54,13 @@ class CameraClient:
 
     def info(self) -> dict:
         return self._request_json("info")
+
+    def start_recording(self, output_dir, *, recording_id, expected_serial, fps=15.):
+        return self._request_json("start_recording", output_dir=str(output_dir),
+            recording_id=recording_id, expected_serial=expected_serial, fps=fps)
+
+    def stop_recording(self, recording_id):
+        return self._request_json("stop_recording", recording_id=recording_id)
 
     def get_frame(self) -> FramePacket:
         try:

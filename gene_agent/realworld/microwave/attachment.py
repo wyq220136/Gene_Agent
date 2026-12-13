@@ -6,6 +6,7 @@ from .prediction import is_prediction, predicted_report, reject_assumption_on_li
 from gene_agent.motion.configuration import CollisionMode, resolve_collision_mode
 
 import hashlib
+from gene_agent.realworld.reporting import save_optional_json
 import json
 from pathlib import Path
 from typing import Mapping
@@ -15,6 +16,7 @@ import numpy as np
 import trimesh
 
 from gene_agent.tasks.policies.microwave_task.planning.attachment import BOWL_MESH
+from gene_agent.tasks.policies.microwave_task.planning.bowl_proxy import bowl_attachment_spheres
 from gene_agent.knowledge.geometry import validate_pose
 from gene_agent.motion.curobo.attachment import (
     build_attachment_surface_spheres_from_mesh,
@@ -165,14 +167,14 @@ _BOWL_INSTANCE = "Bowl/Bowl_0"
 def prepare_observed_bowl_attachment(
     collision_scene: dict, grasp_report: dict, *, output_dir: str | Path,
     hold_evidence: dict | None = None,
-    sphere_source: str = "pick_profile_5",
+    sphere_source: str = "pick_profile", stage: str = "lift",
 ) -> dict:
     """按显式来源构造 Bowl 的规划碰撞球，不模拟物理粘连。
 
     抓取检查须通过且含可审计的真机或人工证据。Bowl 从规划 world
     移除，再按当前实测 Bowl pose 和 TCP FK 转到末端工具坐标；机械臂
     执行 lift 后仍需通过新的实测/人工后置条件，不可把附着代理当成功。
-    默认保留原抓碗 5 球；取碗撤离显式选择旧 mesh 表面 32 球。
+    抓碗和放入按各阶段使用碗壁与底板球。取碗撤离显式选择旧 mesh 表面 32 球。
     """
     preview = predicted_report(collision_scene, grasp_report, "hold")
     manual = grasp_report.get("source_format") == "manual_prepared_held_bowl"
@@ -235,12 +237,11 @@ def prepare_observed_bowl_attachment(
     if robot_only:
         local, radii = np.empty((0,3)), np.empty(0)
         coverage, profile_sha256, removed_mesh_component = "disabled_by_robot_only", None, None
-    elif sphere_source == "pick_profile_5":
+    elif sphere_source == "pick_profile":
         profile_bytes = _PROFILE_PATH.read_bytes()
         profile = json.loads(profile_bytes)["pick_bowl_attachment_proxy"]
-        local = np.asarray(profile["sphere_centers_object_m"], dtype=float)
-        radius = float(profile["sphere_radius_m"])
-        radii = np.full(len(local), radius)
+        proxy = bowl_attachment_spheres(model, profile, stage=stage)
+        local, radii = proxy[:, :3], proxy[:, 3]
         coverage = profile["coverage"]
         profile_sha256 = hashlib.sha256(profile_bytes).hexdigest()
         removed_mesh_component = None
@@ -290,6 +291,7 @@ def prepare_observed_bowl_attachment(
         "profile_sha256": profile_sha256,
         "coverage": coverage,
         "sphere_source": sphere_source,
+        "proxy_stage": stage if sphere_source == "pick_profile" else None,
         "planning_attachment_enabled": not robot_only,
         "removed_mesh_component": removed_mesh_component,
         "spheres_world_m": spheres_world.tolist(),
@@ -298,10 +300,7 @@ def prepare_observed_bowl_attachment(
         "claim": "只有规划碰撞代理转移；尚未执行 lift 或验证 Bowl 随机械臂运动",
     }
     output.mkdir(parents=True, exist_ok=True)
-    (output / "attachment.json").write_text(
-        json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
+    save_optional_json(output / "attachment.json", record, allow_nan=False)
     return {
         **record,
         "snapshot": transferred,

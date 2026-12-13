@@ -150,6 +150,55 @@ def _open_door_return_targets(scene: dict, home_tcp: np.ndarray, config: Mapping
     }
 
 
+def _transition_targets(scene, config_path, phase_id):
+    """两条路径使用相同的门外净空、相机净空和回位碰撞策略。"""
+    config_source = Path(config_path).expanduser().resolve()
+    config_bytes = config_source.read_bytes()
+    config = json.loads(config_bytes)
+    if config.get("schema_version") != 1:
+        raise ValueError("门 Task 过渡配置版本必须为 1")
+    default_tcp = _home_tcp_pose(scene)
+    override = (config.get("task_transition_overrides_world") or {}).get(phase_id)
+    target = (default_tcp if override is None else validate_pose(
+        override, field_name=phase_id))
+    clearance_target = None
+    return_geometry = None
+    if phase_id == _PHASE_ID:
+        clearance_target, target, return_geometry = _open_door_return_targets(
+            scene, target, config)
+    source = scene["provenance"]
+    group = scene["snapshot"]["active_group"]
+    phase = default_tcp_transition(
+        target, phase_id=phase_id,
+        door_angle_rad=float(source["door_angle_rad"]),
+        gripper_width_m=float(source["gripper_widths_m"][group]),
+    )
+    if phase_id == _PHASE_ID:
+        phase = replace(phase, contact_policy="avoid_door")
+    report = {}
+    report["target_tcp_pose_world"] = target.tolist()
+    report["target_source"] = ("robot_home_fk" if override is None
+                               else "task_transition_overrides_world")
+    report["config_sha256"] = hashlib.sha256(config_bytes).hexdigest()
+    if return_geometry is not None:
+        report["open_door_return_geometry"] = return_geometry
+    targets = {
+        "skill_id": "task_transition", "phases": (phase,),
+        "collision_snapshot_sha256": scene["snapshot"]["snapshot_sha256"],
+        "config_path": str(config_source),
+        "config_sha256": report["config_sha256"],
+    }
+    clearance_phase = None
+    if return_geometry and return_geometry["clearance_outward_m"] > 0.:
+        clearance_phase = replace(
+            phase,
+            phase_id="task/open_to_close/clearance_outward",
+            tcp_pose_world=clearance_target,
+            contact_policy="door_contact",
+        )
+    return targets, clearance_phase, report
+
+
 def run_observed_door_return_default_tcp(
     *, observe_collision_scene: Callable[[], dict],
     make_runtime: Callable[[str], object], planner_pool,
@@ -199,41 +248,10 @@ def run_observed_door_return_default_tcp(
     try:
         scene = observe_collision_scene()
         report["observed_start"] = _scene_state_summary(scene)
-        config_source = Path(config_path).expanduser().resolve()
-        config_bytes = config_source.read_bytes()
-        config = json.loads(config_bytes)
-        if config.get("schema_version") != 1:
-            raise ValueError("门 Task 过渡配置版本必须为 1")
-        default_tcp = _home_tcp_pose(scene)
-        override = (config.get("task_transition_overrides_world") or {}).get(phase_id)
-        target = (default_tcp if override is None else validate_pose(
-            override, field_name=phase_id))
-        clearance_target = None
-        return_geometry = None
-        if phase_id == _PHASE_ID:
-            clearance_target, target, return_geometry = _open_door_return_targets(
-                scene, target, config)
-        source = scene["provenance"]
+        targets, clearance_phase, geometry = _transition_targets(scene, config_path, phase_id)
+        report.update(geometry)
+        target = targets["phases"][0].tcp_pose_world
         group = scene["snapshot"]["active_group"]
-        phase = default_tcp_transition(
-            target, phase_id=phase_id,
-            door_angle_rad=float(source["door_angle_rad"]),
-            gripper_width_m=float(source["gripper_widths_m"][group]),
-        )
-        if phase_id == _PHASE_ID:
-            phase = replace(phase, contact_policy="avoid_door")
-        report["target_tcp_pose_world"] = target.tolist()
-        report["target_source"] = ("robot_home_fk" if override is None
-                                   else "task_transition_overrides_world")
-        report["config_sha256"] = hashlib.sha256(config_bytes).hexdigest()
-        if return_geometry is not None:
-            report["open_door_return_geometry"] = return_geometry
-        targets = {
-            "skill_id": "task_transition", "phases": (phase,),
-            "collision_snapshot_sha256": scene["snapshot"]["snapshot_sha256"],
-            "config_path": str(config_source),
-            "config_sha256": report["config_sha256"],
-        }
         if phase_id == _BEFORE_REOPEN_PHASE_ID:
             from .strategy_planning import plan_stage
             from gene_agent.realworld.scene import observed_tcp_pose
@@ -269,13 +287,7 @@ def run_observed_door_return_default_tcp(
                 geometry_check=lambda raw: {"success": True,
                     "source": "curobo_full_world_validation"})
         else:
-            if return_geometry["clearance_outward_m"] > 0.:
-                clearance_phase = replace(
-                    phase,
-                    phase_id="task/open_to_close/clearance_outward",
-                    tcp_pose_world=clearance_target,
-                    contact_policy="door_contact",
-                )
+            if clearance_phase is not None:
                 clearance_targets = {
                     **targets,
                     "phases": (clearance_phase,),
@@ -299,7 +311,7 @@ def run_observed_door_return_default_tcp(
                     clearance["stage_collision_snapshot_sha256"])
                 clearance_stage = (
                     clearance["stage"] if "stage" in clearance else
-                    load_planned_door_skill_stage(clearance["skill_stage_ref"]))
+                    load_planned_door_skill_stage(clearance.get("skill_stage", clearance.get("skill_stage_ref"))))
                 clearance_execution = clearance_runtime.run_motion_stage(
                     clearance_stage, execute=execute)
                 report["clearance_outward_execution"] = clearance_execution
@@ -331,7 +343,7 @@ def run_observed_door_return_default_tcp(
                         planned.get("message") or "开门后无法安全撤回默认 TCP")
         runtime = make_runtime(planned["stage_collision_snapshot_sha256"])
         stage = (planned["stage"] if "stage" in planned else
-                 load_planned_door_skill_stage(planned["skill_stage_ref"]))
+                 load_planned_door_skill_stage(planned.get("skill_stage", planned.get("skill_stage_ref"))))
         execution = runtime.run_motion_stage(stage, execute=execute)
         report["execution"] = execution
         if not execution.get("success"):

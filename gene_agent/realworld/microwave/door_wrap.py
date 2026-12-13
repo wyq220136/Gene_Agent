@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
-import json
+from gene_agent.realworld.reporting import save_optional_json
 import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
@@ -157,7 +157,7 @@ def plan_push_open_wrap(scene, targets, *, planner_pool, output_dir, seed=123, p
             rows.append(planned)
             if not planned['success']:
                 break
-            stage=load_planned_door_skill_stage(planned['skill_stage_ref'])
+            stage=load_planned_door_skill_stage(planned.get('skill_stage', planned.get('skill_stage_ref')))
             steps.append({'phase':phase,'plan':planned,'stage':stage})
             frozen=frozen_geometry(current)
             endpoint = trajectory_end_state(stage)
@@ -169,10 +169,10 @@ def plan_push_open_wrap(scene, targets, *, planner_pool, output_dir, seed=123, p
         attempts.append({'route':label,'success':success,'stages':rows})
         report={'success':success,'selected':label if success else None,'evidence':evidence,
             'attempts':attempts,'departure_candidates':departures}
-        (output/'wrap_strategy.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+        save_optional_json(output/'wrap_strategy.json', report)
         if success:
             return {**report,'steps':steps[:-1],'precontact_plan':steps[-1]['plan']}
-    (output/'wrap_strategy.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+    save_optional_json(output/'wrap_strategy.json', report)
     return {**report,'steps':[]}
 
 
@@ -195,9 +195,11 @@ def execute_push_open_wrap(scene, targets, *, observe, make_runtime, planner_poo
         if not planned['success']:
             report.update(success=False,failure_stage=phase.phase_id);break
         runtime=make_runtime(planned['stage_collision_snapshot_sha256'])
-        row['execution']=runtime.run_motion_stage(load_planned_door_skill_stage(planned['skill_stage_ref']),execute=True)
+        stage=step.get('stage') or load_planned_door_skill_stage(
+            planned.get('skill_stage', planned.get('skill_stage_ref')))
+        row['execution']=runtime.run_motion_stage(stage,execute=True)
         if not row['execution'].get('success'):
             report.update(success=False,failure_stage=phase.phase_id);break
         scene=observe()
-    (output/'wrap_execution.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+    save_optional_json(output/'wrap_execution.json', report)
     return scene,report

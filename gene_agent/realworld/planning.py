@@ -75,7 +75,7 @@ def prepare_plan_only_context(
     # AffordToolAct真机普通直线段不启用路径形状硬复核；需要时由具体阶段显式传入。
     # 配置进入pool身份；不会把真机关闭策略复用到仿真默认或其他启用阶段。
     settings["linear_path_limits"] = None if linear_path_limits is None else dict(linear_path_limits)
-    # 真机仅使用cuRobo求解内的避障；不追加起点/轨迹碰撞拒绝。
+    # 常规请求沿用求解器内避障。放碗的共用撤离起点由 check_release_start 显式复核。
     settings["independent_collision_checks"] = False
     collision_mode = resolve_collision_mode(snapshot.get("collision_mode"))
     if attachment_spheres_tool is not None and collision_mode is CollisionMode.FULL:

@@ -115,7 +115,8 @@ def test_computed_table_height_and_afford_geometry_reach_collision_export(tmp_pa
     assets = asset_geometry()
     K = np.array([[100, 0, 50], [0, 100, 50], [0, 0, 1]])
     transform = np.eye(4)
-    transform[2, 3] = -1.2
+    transform[:3, :3] = np.diag([1., -1., -1.])  # 相机在桌面上方，光轴朝下
+    transform[2, 3] = .8
     table = table_from_scene_geometry(np.ones((100, 100)), K, transform,
                                      assets["table_geometry"], thickness_m=assets["table_thickness_m"])
     for key in ("table_pose_world", "table_size_xy_m", "accepted_table_thickness_m"):
@@ -416,7 +417,7 @@ def test_changed_camera_calibration_rejects_same_aligned_poses(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("bad", ["stale", "future", "width_source"])
-def test_parallel_robot_sample_rejects_stale_or_misattributed_data(tmp_path, monkeypatch, bad):
+def test_parallel_robot_sample_records_times_and_rejects_misattributed_data(tmp_path, monkeypatch, bad):
     from gene_agent.realworld.microwave import scene as module
     from gene_agent.realworld.state_sampling import RobotStateSampler
     monkeypatch.setattr(module.time, "time", lambda: 1000.)
@@ -434,7 +435,7 @@ def test_parallel_robot_sample_rejects_stale_or_misattributed_data(tmp_path, mon
         return build_live_microwave_collision_scene(observed=observed,robots=robots,grippers=grippers,
             angles=angles,scene_parameters=static,max_age_s=2.,
             microwave_pose_mesh_path="microwave/meshes/obj_mesh.obj",robot_samples=samples)
-    if bad=='stale':
+    if bad in ('stale', 'future'):
         result=run()
         live=result['provenance']['live_state']
         assert live['robot_sample_age_policy']=='record_only'

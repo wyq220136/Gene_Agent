@@ -42,7 +42,7 @@ from gene_agent.feedback.runtime_timing import (
 from gene_agent.tasks.policies.microwave_task.subtasks import SUBTASK_NAMES
 from gene_agent.knowledge.geometry import validate_pose
 from gene_agent.realworld.scene_drift import SceneDriftLimits
-from gene_agent.realworld.microwave.configuration import runtime_configuration
+from gene_agent.realworld.microwave.configuration import DEFAULT_SPEED_SCALE, runtime_configuration
 
 
 class _TimedExitStack(ExitStack):
@@ -492,82 +492,29 @@ def _start_plan_viser(output: Path, planning_scene: dict, *, host: str = "127.0.
     return record
 
 
-def _perception_visual_inputs(perception: str | Path, *, include_knob: bool) -> tuple[Path, dict, dict]:
-    """Translate one accepted frozen perception record into pure-visual inputs."""
-    from gene_agent.realworld.microwave.perception_setup import (
-        BOWL, MICROWAVE, load_perception_setup,
-    )
-    setup_path, setup, placement = _load_visual_perception(perception)
-    from gene_agent.realworld.microwave.configuration import preview_robot_initial_state
-    robot_joints, robot_widths = preview_robot_initial_state()
-    if include_knob and not setup.get("include_knob", False):
-        raise ValueError("当前感知记录未包含旋钮；纯视觉规划启用旋钮需使用含旋钮的感知记录")
-    source = Path("data/task_1/simulation/mujoco_task1_physical.json")
-    config = json.loads(source.read_text(encoding="utf-8"))
-    world_sdk = np.eye(4)
-    bowl_pose = world_sdk @ validate_pose(setup["closed_reference_poses_sdk"][BOWL])
-    microwave_pose = (world_sdk
-                      @ validate_pose(setup["closed_reference_poses_sdk"][MICROWAVE])
-                      @ validate_pose(setup["assets"]["alignment"]))
-    if placement is not None:
-        bowl_pose = validate_pose(placement["bowl_pose_world"])
-        microwave_pose = validate_pose(placement["microwave_pose_world"])
-    table = setup["table"]
-    config["table"] = {
-        "center_xy_m": list(map(float, table["top_center_world_m"][:2])),
-        "size_xy_m": list(map(float, table["table_size_xy_m"])),
-        "top_z_m": float(table["table_top_z_m"]),
-        "thickness_m": float(table["accepted_table_thickness_m"]),
-    }
-    frozen = {
-        "schema_version": 1,
-        "task": "microwave",
-        "source": str(source),
-        "config": config,
-        "evidence_mode": "saved_perception_pure_visual_plan",
-        "physics_stepped": False,
-        "object_poses_world": {
-            "bowl": bowl_pose.tolist(), "microwave": microwave_pose.tolist(),
-        },
-        "object_joint_positions": {
-            "microwave": {"door_hinge": 0., "power_knob_rotation": 0.,
-                           "timer_knob_rotation": 0.},
-        },
-        "robot_start_positions_rad": robot_joints,
-        "robot_gripper_widths_m": robot_widths,
-        "placement": {
-            "source": "virtual_perception_run_placement" if placement is not None else "saved_perception",
-            "perception_setup": str(setup_path.relative_to(PROJECT_ROOT)),
-            "placement_source": placement.get("source") if placement is not None else None,
-            "robot_start_source": "configured_initial_pose",
-            "physics_settling_checked": False,
-        },
-    }
-    return setup_path.parent, setup, frozen
-
-
-def _load_visual_perception(perception: str | Path):
-    """Load a normal frozen perception or a lightweight virtual-placement wrapper."""
+def _load_visual_perception(perception: str | Path, *, include_knob=False, placement_json=None):
+    """静态检查与规划共用相同的感知记录和可选虚拟摆位。"""
     from gene_agent.realworld.microwave.perception_setup import load_perception_setup
-
     path = Path(perception).expanduser().resolve()
     manifest_path = path / "virtual_perception.json" if path.is_dir() else path
-    if manifest_path.name != "virtual_perception.json" or not manifest_path.is_file():
-        setup_path, setup = load_perception_setup(path)
-        return setup_path, setup, None
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("format") != "microwave_virtual_perception_v1":
-        raise ValueError(f"不支持的虚拟 perception 格式: {manifest_path}")
-    base_path = (manifest_path.parent / manifest["base_perception"]).resolve()
-    placement_path = (manifest_path.parent / manifest["placement_json"]).resolve()
-    setup_path, setup = load_perception_setup(base_path)
-    placement_data = json.loads(placement_path.read_text(encoding="utf-8"))
-    placement = {
-        "microwave_pose_world": validate_pose(placement_data["microwave_pose_world"]),
-        "bowl_pose_world": validate_pose(placement_data["bowl_pose_world"]),
-        "source": str(placement_path),
-    }
-    return setup_path, setup, placement
+    if manifest_path.name == "virtual_perception.json" and manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("format") != "microwave_virtual_perception_v1":
+            raise ValueError(f"不支持的虚拟 perception 格式: {manifest_path}")
+        path = manifest_path.parent / manifest["base_perception"]
+        if placement_json is None:
+            placement_json = manifest_path.parent / manifest["placement_json"]
+    source, setup = load_perception_setup(path)
+    if include_knob and not setup.get("include_knob", False):
+        raise ValueError("当前感知记录未包含旋钮；纯视觉规划启用旋钮需使用含旋钮的感知记录")
+    placement = None
+    if placement_json is not None:
+        placement_path = Path(placement_json).expanduser().resolve()
+        data = json.loads(placement_path.read_text(encoding="utf-8"))
+        placement = {"microwave_pose_world": validate_pose(data["microwave_pose_world"]),
+                     "bowl_pose_world": validate_pose(data["bowl_pose_world"]),
+                     "source": str(placement_path)}
+    return source, setup, placement
 
 
 def _start_visual_plan_viser(output: Path, *, host: str, port: int) -> dict:
@@ -599,21 +546,13 @@ def run_perception_visual_preview(perception: str | Path, output_dir: str | Path
     output.parent.mkdir(parents=True, exist_ok=True)
     from gene_agent.realworld.microwave.frozen_preview import plan_frozen_perception
     from gene_agent.motion.configuration import motion_configuration
-    setup_path, _, placement = _load_visual_perception(perception)
-    # Give the frozen planner the underlying accepted perception record; the
-    # wrapper contributes only the synthetic object placement.
-    perception = setup_path
-    if placement_json is not None:
-        placement_path = Path(placement_json).expanduser().resolve()
-        placement_data = json.loads(placement_path.read_text(encoding="utf-8"))
-        placement = {"microwave_pose_world": placement_data["microwave_pose_world"],
-                     "bowl_pose_world": placement_data["bowl_pose_world"],
-                     "source": str(placement_path)}
+    source, setup, placement = _load_visual_perception(
+        perception, include_knob=include_knob, placement_json=placement_json)
     def ready(world):
         world.save_replay()
         _start_plan_viser(output, world.scene(), host=viser_host, port=viser_port)
     with motion_configuration({"collision_mode": collision_mode}):
-        return plan_frozen_perception(perception, output,
+        return plan_frozen_perception(source, output, loaded_setup=setup,
             include_knob=include_knob, on_preview_ready=ready,
             placement_world=placement)
 
@@ -650,9 +589,10 @@ def _record_entry_errors(output: Path, site_config_sha256: str):
     try:
         yield
     except Exception as error:
+        from gene_agent.realworld.reporting import save_optional_json
         result_path = output / "entry_result.json"
         if not result_path.exists():
-            result_path.write_text(json.dumps({
+            save_optional_json(result_path, {
                 "schema_version": 1, "status": "failed", "success": False,
                 "site_config_sha256": site_config_sha256,
                 "failure": {
@@ -660,8 +600,7 @@ def _record_entry_errors(output: Path, site_config_sha256: str):
                     "message": f"{type(error).__name__}: {error}",
                     "traceback": traceback.format_exc(),
                 },
-            }, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-            encoding="utf-8")
+            }, allow_nan=False)
         raise
 
 
@@ -690,7 +629,8 @@ def _planning_acceleration(config, output):
 def run_site(config: dict, *, subtask: str, output_dir: str | Path,
              execute: bool, prepare_held_bowl: bool = False, plan_only: bool = False,
              viser_preview: bool = False, viser_host: str = "127.0.0.1",
-             viser_port: int = 8120) -> dict:
+             viser_port: int = 8120, record_video: bool = True,
+             record_video_fps: float = 15.) -> dict:
     """接通设备并调用现有子任务/Task；只在 execute=True 时允许 SDK 运动。"""
     if viser_preview and not plan_only:
         raise ValueError("--viser-preview 只能与完整 Task1 --plan-only 模式一起使用")
@@ -780,6 +720,11 @@ def run_site(config: dict, *, subtask: str, output_dir: str | Path,
                       "plan_only": bool(plan_only), "active_group": config["active_group"],
                       "motion": current_motion_config().to_dict()}))
         stack.enter_context(_planning_acceleration(config, output))
+        if execute and record_video:
+            from gene_agent.realworld.camera_video import RealCameraVideo
+            stack.enter_context(RealCameraVideo(config["camera"]["endpoint"],
+                config["camera"]["serial"], output/"video", fps=record_video_fps))
+        connection_failure_code = "connection_failed"
         try:
             gripper_payload = json.loads(
                 Path(config["gripper_config"]).read_text(encoding="utf-8")
@@ -814,23 +759,23 @@ def run_site(config: dict, *, subtask: str, output_dir: str | Path,
                     from gene_agent.realworld.microwave.gripper_preparation import prepare_right_gripper
                     connections["right"] = stack.enter_context(connect_side("right"))
                     with measure_runtime("robot_execution", "prepare_right_gripper"):
+                        connection_failure_code = "right_gripper_preparation_failed"
                         prepare_right_gripper(connections["right"].gripper, output_dir=output)
+                        connection_failure_code = "connection_failed"
                 for side in ("left", "right"):
                     if side not in connections:
                         connections[side] = stack.enter_context(connect_side(side))
         except Exception as error:
-            (output / "entry_result.json").write_text(json.dumps({
+            from gene_agent.realworld.reporting import save_optional_json
+            save_optional_json(output / "entry_result.json", {
                 "schema_version": 1, "status": "failed", "success": False,
                 "site_config_sha256": config["source_sha256"],
                 "failure": {
-                    "code": ("right_gripper_preparation_failed"
-                             if (output / "right_gripper_preparation.json").exists()
-                             and json.loads((output / "right_gripper_preparation.json").read_text())["status"] == "failed"
-                             else "connection_failed"),
+                    "code": connection_failure_code,
                     "message": f"{type(error).__name__}: {error}",
                     "traceback": traceback.format_exc(),
                 },
-            }, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+            }, allow_nan=False)
             raise
         robots = {side: connection.robot for side, connection in connections.items()}
         grippers = {side: connection.gripper for side, connection in connections.items()}
@@ -991,8 +936,9 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--left-port", type=int, default=8080)
     parser.add_argument("--right-port", type=int, default=8080)
     parser.add_argument("--gripper-config", default=str(_DEFAULT_GRIPPER_CONFIG))
-    parser.add_argument("--max-age-s", type=float, default=5., help="真实采集帧有效期；不刷新旧时间戳")
-    parser.add_argument("--speed-scale", type=float, default=.6)
+    parser.add_argument("--max-age-s", type=float, default=5., help="缓存复用时效参数；新采集帧保留原始时间戳")
+    parser.add_argument("--speed-scale", type=float, default=DEFAULT_SPEED_SCALE,
+                        help="真机速度系数，默认 %(default)s")
     parser.add_argument("--collision-mode", choices=("full", "robot_only"))
     parser.add_argument("--curobo-optimization", choices=("baseline", "single_reuse"),
                         help="默认右臂full碰撞复用任务内引擎；baseline用于性能对照")
@@ -1017,9 +963,11 @@ def _main(argv: list[str] | None = None) -> int:
     mode.add_argument("--viser-preview", dest="viser_preview", action="store_true",
                       help="感知后模拟规划完整 Task1 并启动实时 Viser；不执行真机动作")
     parser.add_argument("--viser-host", default="127.0.0.1", help="纯视觉预览/真机执行前审批的 Viser 绑定地址")
-    parser.add_argument("--viser-port", type=int, default=8120, help="纯视觉预览/真机执行前审批的 Viser 端口")
+    parser.add_argument("--viser-port", type=int, default=8120, help="纯视觉预览/真机执行前审批的 Viser 首选端口；占用时自动选择空闲端口")
     parser.add_argument("--placement-json", help="纯视觉预览可用旧 run 的 resolved_settings.json 覆盖物体 world 位姿")
     parser.add_argument("--video", action="store_true", help="plan_only 后导出 planned 预览 MP4")
+    parser.add_argument("--no-record-video", action="store_true", help="关闭真机执行默认开启的真实相机录像")
+    parser.add_argument("--record-video-fps", type=float, default=15., help="真实相机录像目标帧率，默认15")
     parser.add_argument("--yes", action="store_true", help="确认执行模式；仍需现场后置检查")
     parser.add_argument("--prepare-held-bowl", action="store_true",
                         help="独立放碗/桌面 Place：观察当前持碗场景并由操作者确认")
@@ -1037,13 +985,19 @@ def _main(argv: list[str] | None = None) -> int:
         raise ValueError("--prepare-held-bowl 只适用于独立放碗或桌面 Place")
     if args.subtask in {"insert_bowl", "place_bowl_on_table"} and not args.prepare_held_bowl:
         raise ValueError("独立放碗/桌面 Place 需要 --prepare-held-bowl 现场确认")
+    if args.placement_json and not args.viser_preview:
+        raise ValueError("--placement-json 只适用于 --viser-preview")
     if args.viser_preview:
         if args.video:
             raise ValueError("纯视觉 --viser-preview 使用 Viser 实时/事后回放，不使用真机 plan-only 视频导出")
         # This branch deliberately precedes runtime_configuration: that function
         # owns robot/network profiles and is outside a pure visual simulation.
         if args.check_config:
-            _perception_visual_inputs(args.perception, include_knob=not args.no_knob)
+            from gene_agent.realworld.microwave.configuration import preview_robot_initial_state, planning_options
+            source, setup, _ = _load_visual_perception(args.perception,
+                include_knob=not args.no_knob, placement_json=args.placement_json)
+            preview_robot_initial_state()
+            planning_options(setup, source, include_knob=not args.no_knob)
             print("纯视觉配置检查通过：只读取冻结 perception；不需要 RealMan SDK、相机或 Pose 服务")
             return 0
         output = (Path(args.output) if args.output else Path("runs/realworld") /
@@ -1110,7 +1064,9 @@ def _main(argv: list[str] | None = None) -> int:
                                   **({"viser_preview": True, "viser_host": args.viser_host,
                                       "viser_port": args.viser_port}
                                      if args.viser_preview else
-                                     {"viser_host": args.viser_host, "viser_port": args.viser_port}
+                                     {"viser_host": args.viser_host, "viser_port": args.viser_port,
+                                      "record_video": not args.no_record_video,
+                                      "record_video_fps": args.record_video_fps}
                                      if args.execute else {}))
         finally:
             if bootstrap is not None and bootstrap_output_available and output.is_dir():

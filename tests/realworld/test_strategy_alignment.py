@@ -79,7 +79,7 @@ def test_extract_targets_equal_reference_and_follow_object_translation(yaw):
         np.testing.assert_allclose(moved[name][:3,3]-actual[0][name][:3,3],
                                   [.01,-.02,.005],atol=1e-12)
 
-def test_insert_candidate_order_and_targets_equal_reference(scene):
+def test_nominal_insert_candidate_order_and_targets_equal_reference(scene):
     if not REFERENCE.exists():
         pytest.skip("缺少独立参考目录")
     frozen=planning.frozen_geometry(scene)
@@ -91,17 +91,22 @@ def test_insert_candidate_order_and_targets_equal_reference(scene):
     # 以语义边界抽取纯目标生成段，避免仿真函数增删行后切进另一段代码。
     start=source.index('    microwave_body = runtime.data.body("microwave")',
                        source.index('def run_physical_insert_bowl('))
-    end=source.index('    place_delta = world_microwave',start)
+    # 参考仓后续为独立的转盘支撑和 link_7 修正策略，仅比较共享的原始目标。
+    end=source.index('    from gene_agent.motion.curobo.core import load_realman_motion_config',start)
     original_code=("\ndef original(runtime, world_bowl, tcp_bowl, *, "
         "insert_depth_offset_m=.02, insert_tcp_table_angle_max_deg=70., "
         "insert_max_bowl_tilt_deg=14., retreat_clearance_margin_m=.005,"
         "retreat_rotation_local_deg=(0.,0.,0.)):\n"
-        +source[start:end]+"\n    return list(insertion_families())\n")
+        +source[start:end]+"\n    return candidate_families\n")
     namespace=dict(vars(geometry))
     exec(compile(original_code,str(path),"exec"),namespace)
     original=namespace["original"](frozen,bowl,tcp_bowl)
     actual=geometry.insert_candidate_families(frozen,bowl,tcp_bowl)
-    compare(actual,original)
+    nominal = [{k:v for k,v in f.items() if k != "clearance_policy"}
+               for f in actual if "held_turn" not in f and not f["clearance_policy"]["adjusted"]
+               and "lateral_shift_m" not in f["orientation_policy"]
+               and "terminal_yaw_offset_deg" not in f["orientation_policy"]]
+    compare(nominal,original)
     assert len(actual)>=3
     first_turn=next(i for i,f in enumerate(actual) if "held_turn" in f)
     assert first_turn>0 and all("held_turn" not in f for f in actual[:first_turn])
@@ -180,7 +185,41 @@ def test_geometry_adapter_has_no_execution_or_step_interface(scene):
     np.testing.assert_array_equal(frozen.data.qpos,original)
     assert scene["provenance"]["physics_stepped"] is False
 
-def test_full_insert_screen_retries_after_retreat_planning_failure(scene,tmp_path,monkeypatch):
+def test_clearance_uses_released_tool_and_separates_nominal_from_adjusted(scene,monkeypatch):
+    from gene_agent.realworld.scene import observed_tcp_pose
+    frozen = planning.frozen_geometry(scene)
+    qpos = frozen.data.qpos.copy()
+    bowl = np.asarray(scene["provenance"]["aligned_object_poses_world"]["Bowl/Bowl_0"])
+    relation = np.linalg.inv(observed_tcp_pose(scene)) @ bowl
+    envelopes = []
+    def clearance(goal, tcp_bowl, inward, spheres, *args, **kwargs):
+        if len(spheres) == 65:
+            envelopes.append(np.asarray(spheres))
+        adjusted = goal.copy()
+        adjusted[:3,3] -= .002 * inward
+        return adjusted, dict(initial_expanded_ceiling_gap_m=-.001, adjusted=True,
+                              adjusted_expanded_ceiling_gap_m=.001, feasible=True, outward_distance_m=.002)
+    monkeypatch.setattr(geometry, "clearance_adjusted_insert_goal", clearance)
+    for width in (.04, planning.release_width(frozen.robot_metadata)):
+        families = geometry.insert_candidate_families(frozen, bowl, relation, release_width_m=width)
+        policies = [f["clearance_policy"] for f in families]
+        assert {p["feasible"] for p in policies} == {True, False}
+        assert all(p["feasible"] == p["adjusted"] and p["release_width_m"] == width for p in policies)
+    # 当前右臂冻结资产含腕、相机、夹爪底座及动态双指。
+    assert envelopes[0].shape == envelopes[-1].shape == (65, 4)
+    assert not np.allclose(envelopes[0], envelopes[-1])
+    np.testing.assert_array_equal(qpos, frozen.data.qpos)
+
+
+@pytest.mark.parametrize("stage,invalid", [("retreat_lift", True), ("retreat_1", False), ("retreat_2", False)])
+def test_only_first_retreat_start_is_shared(stage,invalid):
+    metrics = {"failure_evidence": {"classification": "confirmed_invalid_start"}}
+    assert planning.invalid_retreat_start({"failure_stage": stage,
+        "rows": [{"stage": {"result": {"metrics": metrics}}}]}) is invalid
+
+
+@pytest.mark.parametrize("invalid_start", [False, True, "height"])
+def test_full_insert_screen_retries_after_retreat_planning_failure(scene,tmp_path,monkeypatch,invalid_start):
     cabinet = np.asarray(scene["provenance"]["aligned_object_poses_world"][
         "Microwave/Microwave_0"]).copy()
     cabinet[:3, :3] = Rotation.from_euler("xyz", [3., -2., 35.], degrees=True).as_matrix()
@@ -188,7 +227,7 @@ def test_full_insert_screen_retries_after_retreat_planning_failure(scene,tmp_pat
     held = ("preplace", "insert")
     retreat = ("retreat_lift", "retreat_1", "retreat_2")
     families = [{"targets": {n: np.eye(4) for n in (*held, *retreat)}, "object_goal":np.eye(4)}
-                for _ in range(3)]
+                for _ in range(2)]
     frozen = planning.frozen_geometry(scene)
     names = frozen.robot_metadata["joint_groups"]["right"]
     end = SimpleNamespace(joint_names=names, positions_rad=[
@@ -204,18 +243,43 @@ def test_full_insert_screen_retries_after_retreat_planning_failure(scene,tmp_pat
         ok = stages == held or calls.count(held) == 2
         return {"success":ok,"rows": [], "stages":{n:stage for n in stages}}
     monkeypatch.setattr(planning,"plan_sequence",sequence)
+    checks = []
+    def preflight(current, **kwargs):
+        checks.append(current["snapshot"])
+        assert checks[-1]["prediction_ceiling_clearance_margin_m"] == pytest.approx(.005)
+        assert checks[-1]["gripper_snapshot"]["width_m"] == pytest.approx(planning.release_width(frozen.robot_metadata))
+        return {"valid": not (invalid_start is True and len(checks) == 1)}
+    monkeypatch.setattr(planning, "check_release_start", preflight)
+    # 目标估计有 1 mm 重叠，实际插入末帧却通过。首选失败后必须回到此候选。
+    families[0]["clearance_policy"] = {"feasible": False, "initial_expanded_ceiling_gap_m": -.001,
+                                        "release_width_m": .0792}
     directions = []
     def clearance(model, data, metadata, targets, direction, **kwargs):
+        if invalid_start == "height" and len(checks) == 1:
+            raise geometry.InsufficientRetreatClearance("insufficient lift")
         directions.append(np.asarray(direction).copy())
-        return families[0]["targets"], {"outward_fraction": kwargs["outward_fraction"]}
+        return families[1]["targets"], {"outward_fraction": kwargs["outward_fraction"]}
     monkeypatch.setattr(planning,"raise_retreat_for_released_pad_clearance", clearance)
     attachment={**scene,"spheres_tool_m":[[0.,0.,0.,.01]]}
     result=planning.screen_insert(scene,attachment,families,planner_pool=object(),output=tmp_path/"screen")
-    assert result["success"] and result["index"]==1
-    assert calls == [held, *([retreat] * len(planning.RETREAT_FRACTIONS)), held, retreat]
+    assert result["success"] and result["index"] == 0
+    assert len(checks) == 2
+    attempts = 0 if invalid_start else len(planning.RETREAT_FRACTIONS)
+    assert calls == [held, *([retreat] * attempts), held, retreat]
+    first, selected = result["candidate_screen"]
+    assert [first["index"], selected["index"]] == [1, 0]
+    assert first["retreat_candidate_count"] == attempts
+    saved = json.loads((tmp_path/"screen/insert_sequence_screen.json").read_text())
+    assert saved["candidate_screen"] == result["candidate_screen"]
+    if invalid_start == "height":
+        assert first["failure_stages"][0]["failure"]["kind"] == "insufficient_retreat_clearance"
+    if invalid_start is True:
+        evidence = Path(first["failure_stages"][0]["failure"]["evidence_ref"])
+        assert json.loads(evidence.read_text())["valid"] is False
+        assert first["failure_stages"][0]["failure"]["kind"] == "confirmed_invalid_start"
     assert all(row["release_state_source"] == "insert_endpoint_fk_and_observed_attachment"
-               for row in result["candidate_screen"])
-    assert len(directions) == len(planning.RETREAT_FRACTIONS) + 1
+               for row in (first, selected))
+    assert len(directions) == attempts + 1
     for direction in directions:
         np.testing.assert_array_equal(direction, cabinet[:3, 1])
 

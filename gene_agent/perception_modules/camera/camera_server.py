@@ -34,14 +34,47 @@ class CameraServer:
         self.stop_event = threading.Event()
         self.capture_error: Exception | None = None
         self._last_response_time = 0.0
+        self.recorder = None
+        self.last_recording = None
 
     def _capture_loop(self):
         try:
             while not self.stop_event.is_set():
-                self.buffer.publish(self.stream.read())
+                packet = self.stream.read()
+                self.buffer.publish(packet)
+                recorder = self.recorder
+                if recorder is not None:
+                    recorder.offer(packet)
         except Exception as exc:
             self.capture_error = exc
             self.buffer.fail(exc)
+
+    def _start_recording(self, request):
+        from .video_recording import CameraVideoRecorder
+        packet = self.buffer.get_latest()
+        if packet.serial != request["expected_serial"]:
+            raise ValueError("录像相机序列号与真机配置不一致")
+        if self.recorder is not None:
+            if self.recorder.recording_id == request["recording_id"]:
+                return self.recorder.report()
+            raise RuntimeError("该相机正在录制另一运行，不能覆盖")
+        recorder = CameraVideoRecorder(request["output_dir"], recording_id=request["recording_id"],
+            serial=packet.serial, shape=packet.depth.shape, fps=request.get("fps", 15.))
+        recorder.start()
+        self.recorder = recorder
+        return recorder.report()
+
+    def _stop_recording(self, recording_id):
+        if self.recorder is None:
+            if self.last_recording and self.last_recording["recording_id"] == recording_id:
+                return self.last_recording
+            raise ValueError("该运行没有活动录像")
+        if self.recorder.recording_id != recording_id:
+            raise ValueError("录像编号不匹配，不能停止其他运行的录像")
+        result = self.recorder.stop(capture_error=self.capture_error)
+        self.recorder = None
+        self.last_recording = result
+        return result
 
     def _wait_rate_limit(self):
         interval = 1.0 / self.max_fps
@@ -93,7 +126,12 @@ class CameraServer:
                             "shape": list(packet.depth.shape),
                             "intrinsic_matrix": packet.intrinsic_matrix.tolist(),
                             "max_fps": self.max_fps,
+                            "rgb_video_recording": True,
                         })
+                    elif command == "start_recording":
+                        socket.send_json({"ok": True, **self._start_recording(request)})
+                    elif command == "stop_recording":
+                        socket.send_json({"ok": True, **self._stop_recording(request["recording_id"])})
                     elif command == "frame":
                         self._wait_rate_limit()
                         last_frame = int(request.get("last_frame_number", -1))
@@ -107,6 +145,11 @@ class CameraServer:
             self.stop_event.set()
             if capture_thread is not None:
                 capture_thread.join(timeout=16)
+            if self.recorder is not None:
+                try:
+                    self._stop_recording(self.recorder.recording_id)
+                except Exception as error:
+                    print(f"[camera-video] 录像收尾失败：{error}", flush=True)
             self.stream.close()
             socket.close()
             if owns_context:

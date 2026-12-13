@@ -110,13 +110,14 @@ def build_observed_bowl_insert_targets(
         "retreat_1": old.post_place_1_tcp, "retreat_2": old.post_place_2_tcp,
     }
     angles = np.asarray(retreat_rotation_local_deg, dtype=float)
-    from .strategy_planning import frozen_geometry, strategy_settings
+    from .strategy_planning import frozen_geometry, strategy_settings, release_width
     from gene_agent.tasks.policies.microwave_task.operations.transfer_scene import insert_candidate_families
     settings = strategy_settings()
     families = insert_candidate_families(frozen_geometry(scene), T_world_bowl, T_tcp_bowl,
         insert_depth_offset_m=insert_depth_offset_m,
         insert_tcp_table_angle_max_deg=settings["insert_tcp_table_angle_max_deg"],
         insert_max_bowl_tilt_deg=settings["insert_max_bowl_tilt_deg"],
+        release_width_m=release_width(scene["robot_metadata"]),
         retreat_clearance_margin_m=settings["retreat_clearance_margin_m"],
         retreat_rotation_local_deg=angles)
     targets, object_goal = families[0]["targets"], families[0]["object_goal"]
@@ -154,7 +155,7 @@ def plan_observed_bowl_insert_prefix(
     """按持物进入与开爪撤出全序列筛选；前瞻只使用运动学状态。"""
     output = Path(output_dir).resolve()
     started = time.perf_counter()
-    if pick_report.get("insert_lookahead_ref"):
+    if "insert_lookahead" in pick_report or pick_report.get("insert_lookahead_ref"):
         from .insert_lookahead import reuse_insert_prefix
         return reuse_insert_prefix(collision_scene, pick_report,
             microwave_frame_alignment=microwave_frame_alignment,
@@ -174,7 +175,7 @@ def plan_observed_bowl_insert_prefix(
              else pick_report["grasp"])
     attachment = prepare_observed_bowl_attachment(
         collision_scene, grasp, output_dir=output / "attachment",
-        hold_evidence=current_hold_check,
+        hold_evidence=current_hold_check, stage="insert",
     )
 
     from .strategy_planning import screen_insert, write_report
@@ -212,8 +213,12 @@ def plan_observed_bowl_insert_prefix(
             screened_retreat_targets={n: np.asarray(p).tolist() for n, p in screen["retreat_targets"].items()},
             release_retreat_preflight=screen["retreat_evidence"])
         from .insert_lookahead import bind_snapshot_refs
-        bind_snapshot_refs(output, [*targets_report["screened_retreat_stages"].values(),
-                                   *targets_report["screened_held_stages"].values()])
+        bind_snapshot_refs(output/"attachment/collision/collision_snapshot.json",
+                           targets_report["screened_held_stages"].values(),
+                           attachment["snapshot"]["snapshot_sha256"])
+        bind_snapshot_refs(screen["release_snapshot_ref"],
+                           targets_report["screened_retreat_stages"].values(),
+                           screen["release_snapshot_sha256"])
     write_report(output/"insert_plan.json", report)
     return {**report, "preplace_stage": stages.get("preplace"),
             "held_turn_stage": stages.get("held_turn"), "insert_stage": stages.get("insert")}
@@ -276,7 +281,7 @@ def plan_observed_bowl_insert_linear(
              else pick_report["grasp"])
     attachment = prepare_observed_bowl_attachment(
         collision_scene, grasp,
-        output_dir=output / "attachment", hold_evidence=hold_check,
+        output_dir=output / "attachment", hold_evidence=hold_check, stage="insert",
     )
 
     from .strategy_planning import plan_stage
@@ -357,10 +362,19 @@ def plan_observed_bowl_detached_retreat_stage(
                 "stage_collision_snapshot_sha256": stage.request.scene.snapshot_sha256}
 
     from .strategy_planning import (plan_stage, plan_sequence, frozen_geometry,
-        strategy_settings, RETREAT_FRACTIONS, write_report)
+        strategy_settings, RETREAT_FRACTIONS, write_report, preflight_released_scene,
+        invalid_retreat_start)
     from gene_agent.tasks.policies.microwave_task.operations.transfer_scene import raise_retreat_for_released_pad_clearance
     settings = strategy_settings()
     if stage_name == "retreat_lift":
+        _, start_check = preflight_released_scene(
+            collision_scene, settings["retreat_clearance_margin_m"], planner_pool=planner_pool,
+            seed=seed, output=output/"release_clearance")
+        if not start_check["valid"]:
+            write_report(output/"actual_released_retreat_sequence_screen.json", {
+                "success": False, "candidates": [], "failure": "confirmed_invalid_start",
+                "source": "observed_state_after_release_detach_settle", "start_check": start_check})
+            raise ValueError("开爪撤离起点未通过碰撞检查，停止尝试撤离方向")
         frozen = frozen_geometry(collision_scene); candidates = []
         nominal = {n: np.asarray(p) for n, p in targets_report["keyposes_world_tcp"].items()
                    if n in {"preplace", "insert", "retreat_1", "retreat_2"}}
@@ -374,6 +388,8 @@ def plan_observed_bowl_detached_retreat_stage(
                 ("retreat_lift", "retreat_1", "retreat_2")], planner_pool=planner_pool,
                 output=output/f"candidate_{fraction}", seed=seed)
             candidates.append({"adjustment": evidence, "stages": screen["rows"]})
+            if invalid_retreat_start(screen):
+                break
             if screen["success"]:
                 targets_report["actual_released_retreat"] = {
                     "keyposes_world_tcp": {n: p.tolist() for n, p in poses.items()},
